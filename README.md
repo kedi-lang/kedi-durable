@@ -36,6 +36,9 @@ pass `journal=` (or `--journal`).
 
 - **Units:** a unit is one model request, one tool call, or one Python execution in the program
   body. Each one is recorded once it finishes. A tool's start is recorded before its body runs.
+- **Approvals** a handler decides (a Python handler, a judge, the CLI's question) are units: a
+  resume replays the decision without asking again. An answer that allowed a tool for the rest
+  of the run still holds after a resume.
 - **Tool calls** record their value, or the error the model read in its place (a `LookupError`
   the model can correct), and how many attempts they made. A replayed call charges those attempts
   against `tool_attempt_limit`, as a replayed request counts against `request_limit`.
@@ -118,8 +121,7 @@ Refused with an error before the first request:
   `early_fields: enabled`, `realtime: enabled`, a `> subagent:`, a `> task`, or a tool capture
   (`[x @tool]`), whose result would replay without its type.
 - **Programs with decisions that are not recorded yet:** `> hooks:` handlers and `> guards:`
-  judges, which would run again on resume, and an `> approval:` handler or judge. `> approval:
-  allow`, `> approval: deny` and `> hooks: disabled` are fine.
+  judges, which would run again on resume. `> hooks: disabled` is fine.
 - The check reads the program and every `.kedi` module it imports. A module it cannot find stops
   the run.
 - **Default adapters** other than `pydantic` and `langchain`.
@@ -129,9 +131,6 @@ Refused when they start inside a durable run:
 - **Package adapters.**
 
 Refused when it happens:
-- **An approval question.** With no `> approval:`, Kedi asks on a terminal; in a durable run the
-  call stops the run instead, since the answer would be asked again on resume. Without a
-  terminal the call is denied, as Kedi denies it.
 - **Two units from the same statement at the same time** (`ConcurrentRepeat`), because their
   names would depend on timing. Loop iterations are told apart by their index, so they are fine.
 - **Two tool calls in one run that reuse a call id at the same statement** (`DuplicateUnit`).
@@ -148,8 +147,8 @@ Known gaps:
 - **Secrets:** the journal holds what units recorded, in the clear: a model's answers, tool
   results, and the values Python computed, a directive's value included (a computed
   `extra_headers` with a key in it). Keep the journal where the secrets may be.
-- **Handlers registered from Python** (`@kedi.on`, `@kedi.approval`, an adapter's
-  `hook_handler=`) are not seen by the check, which reads `.kedi` text: they run again on resume.
+- **Hook handlers registered from Python** (`@kedi.on`, an adapter's `hook_handler=`) are not seen
+  by the check, which reads `.kedi` text: they run again on resume.
 - **Python modules** the prelude imports are not part of the program's digest: an edit to one is
   not `ProgramChanged`.
 - **State outside the program's bindings** (a prelude-level dict a helper changes) is not

@@ -77,6 +77,22 @@ def flaky(city: str) -> str:
     raise LookupError(f"no record for {city}")
 
 
+def approve(request: Any) -> Any:
+    """An approval handler with an effect the tests count: it allows."""
+    from kedi.agent_adapter.approvals.policy import ApprovalDecision
+
+    log("effect", tool="approve")
+    return ApprovalDecision.allow(reason="checked")
+
+
+def refuse(request: Any) -> Any:
+    """An approval handler with an effect the tests count: it denies."""
+    from kedi.agent_adapter.approvals.policy import ApprovalDecision
+
+    log("effect", tool="refuse")
+    return ApprovalDecision.deny(reason="not today")
+
+
 def reset_workdir() -> str:
     """Empty the work folder (a Python effect outside the program)."""
     log("effect", tool="reset_workdir")
@@ -260,6 +276,17 @@ SOURCES = {
         "```\nfrom harness_tools import flaky\n```\n~Weather(summary: str, temp: int)\n"
         "> use: flaky\n[w: Weather] << Weather via flaky for Ankara?\n"
         "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
+    ),
+    # A Python approval handler decides the agent's mutating tool call.
+    "approval_allowed": (
+        "```\nfrom harness_tools import approve, file_report, report_saved\n```\n"
+        "~Weather(summary: str, temp: int)\n> approval: `approve`\n> use: file_report\n"
+        "[w: Weather] << File the Ankara report under work\n" + WORLD_END
+    ),
+    "approval_denied": (
+        "```\nfrom harness_tools import refuse, file_report, report_saved\n```\n"
+        "~Weather(summary: str, temp: int)\n> approval: `refuse`\n> use: file_report\n"
+        "[w: Weather] << File the Ankara report under work\n" + WORLD_END
     ),
     "generator": TOOLS
     + "[n: int] = `0`\n> loop [x]: `(i for i in range(2))`:\n  `n += 1`\n= <n>\n",
@@ -510,6 +537,7 @@ def main() -> None:
     import kedi_durable
 
     STATE.mkdir(parents=True, exist_ok=True)
+    (STATE / "work").mkdir(exist_ok=True)
     sys.modules["harness_tools"] = sys.modules[
         "__main__"
     ]  # the program's Python block imports the tools

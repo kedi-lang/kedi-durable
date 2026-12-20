@@ -375,6 +375,50 @@ class DurableHook:
             raise outcome.retry
         return outcome.value
 
+    def _approval_unit(self, run: DurableRun, call: Any) -> Any:
+        """An approval is named by the tool call it is about, and counted there: several
+        policies, or a second approval after an edit that raised the risk, ask in turn."""
+        site = _site(call.frames)
+        if call.call_id is not None:
+            site = f"{site}:{call.call_id}"
+        subject = {
+            "tool": call.tool,
+            "arguments": to_jsonable_python(call.arguments, fallback=str),
+            "risk": call.risk,
+        }
+        return run.name(
+            "approval", digest_of(subject), f"approval of {call.tool}", site=site, effectful=True
+        )
+
+    def approval(self, call: Any, decide: Any) -> Any:
+        """A decision of a dynamic approval handler: asked once, replayed after."""
+        run = self._active()
+        if run is None:
+            return decide()
+        unit = self._approval_unit(run, call)
+        live: list[Any] = []
+
+        def ask() -> bytes:
+            live.append(decide())
+            return codec.dumps(_decision_record(live[0]), self._runtime, what=unit.label)
+
+        payload = run.run(unit, ask)
+        return live[0] if live else _decision(codec.loads(payload, self._runtime))
+
+    async def approval_async(self, call: Any, decide: Any) -> Any:
+        run = self._active()
+        if run is None:
+            return await decide()
+        unit = self._approval_unit(run, call)
+        live: list[Any] = []
+
+        async def ask() -> bytes:
+            live.append(await decide())
+            return codec.dumps(_decision_record(live[0]), self._runtime, what=unit.label)
+
+        payload = await run.arun(unit, ask)
+        return live[0] if live else _decision(codec.loads(payload, self._runtime))
+
     def python(self, python: Any, execute: Any) -> Any:
         """One Python execution as a unit: run it and record what it returned and what it left in
         the program's bindings, or replay that record without running it."""
@@ -443,6 +487,21 @@ class DurableHook:
             if record["result_alias"] is not None:
                 return current[record["result_alias"]]
         return record["result"]
+
+
+def _decision_record(decision: Any) -> dict[str, Any]:
+    edit = decision.edit_arguments
+    return {
+        "decision": decision.decision,
+        "edit_arguments": None if edit is None else dict(edit),
+        "reason": decision.reason,
+    }
+
+
+def _decision(record: dict[str, Any]) -> Any:
+    from kedi.agent_adapter.approvals.policy import ApprovalDecision
+
+    return ApprovalDecision(**record)
 
 
 _inner_changes: ContextVar[dict[int, tuple[Any, str]] | None] = ContextVar(

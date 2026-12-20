@@ -62,11 +62,6 @@ _NOT_DURABLE_SOURCE = (
         re.compile(r"^[ \t]*> guards:", re.MULTILINE),
         "a `> guards:` judge, which runs again on resume,",
     ),
-    # A handler or a judge decides; its decisions are not recorded yet (P1 owes recording them).
-    (
-        re.compile(r"^[ \t]*> approval:(?![ \t]*(?:allow|deny)[ \t]*$)", re.MULTILINE),
-        "an `> approval:` handler or judge, whose decisions are not recorded yet,",
-    ),
 )
 
 

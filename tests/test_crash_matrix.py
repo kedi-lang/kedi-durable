@@ -267,3 +267,24 @@ def test_a_tool_error_the_model_read_replays_and_the_tool_does_not_run_again(
     assert resumed.outcome.get("result") == "21 / fig-Oslo-resume", resumed.outcome
     assert [e["phase"] for e in harness.effects() if e["tool"] == "flaky"] == ["run"]
     assert harness.requests("resume") == ["fruit"]
+
+
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
+@pytest.mark.parametrize(
+    ("variant", "handler", "saved"),
+    [("approval_allowed", "approve", "true"), ("approval_denied", "refuse", "false")],
+)
+def test_an_approval_handlers_decision_replays_and_is_not_asked_again(
+    harness: Harness, adapter: str, variant: str, handler: str, saved: str
+) -> None:
+    """A Python approval handler allows (or denies) the agent's mutating tool call. On resume its
+    decision replays: the handler is not asked again, and the tool does not run again."""
+    crashed = harness.run(adapter, variant, CRASH="fruit")
+    assert crashed.returncode == 17
+    resumed = harness.run(adapter, variant, PHASE="resume")
+    assert resumed.outcome.get("result") == f"fig-Oslo-resume / report saved: {saved}", (
+        resumed.outcome
+    )
+    effects = [(e["phase"], e["tool"]) for e in harness.effects()]
+    assert (("run", handler) in effects) and ("resume", handler) not in effects, effects
+    assert ("resume", "file_report") not in effects

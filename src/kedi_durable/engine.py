@@ -71,7 +71,7 @@ class DuplicateUnit(DurableError):
 
 @dataclass(frozen=True)
 class Unit:
-    kind: str  # "model", "tool" or "python"
+    kind: str  # "model", "tool", "python" or "approval"
     key: str
     digest: str
     label: str  # what a person reads in a warning, e.g. "tool lookup({"city": "Ankara"})"
@@ -153,7 +153,7 @@ class DurableRun:
             site = self.path()
         parent = _current_unit.get()
         if parent is not None:
-            if parent.kind == "tool" and not parent.reentrant:
+            if parent.kind == "tool" and not parent.reentrant and kind not in _KEDI_STEPS:
                 raise self.stop(
                     DurableError(
                         f"{parent.label} is not a Kedi procedure, and Kedi ran {label} inside "
@@ -407,6 +407,10 @@ class DurableRun:
         finally:
             self._settled(unit, failed=failed)
 
+
+_KEDI_STEPS = frozenset({"approval"})
+"""Units Kedi itself runs around a tool's body (deciding whether it runs), not the tool's code: a
+tool that replays does not reach them, and one that runs again replays them."""
 
 _REENTER: Any = RecordedUnit("tool", "done", "", None, "re-entered")
 """``_before``'s answer for a finished tool with units inside: run it, its inner units replay."""

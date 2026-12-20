@@ -303,8 +303,8 @@ def test_a_replayed_tool_call_charges_the_attempts_it_made(tmp_path: Path) -> No
     against the run's `tool_attempt_limit`, as running it did."""
     from types import SimpleNamespace
 
-    from kedi.run_budget import RunBudget, RunBudgetExceeded, admit_run_operation, run_budget_scope
     from kedi.errors import KediTraceFrame
+    from kedi.run_budget import RunBudget, RunBudgetExceeded, admit_run_operation, run_budget_scope
 
     from kedi_durable.hooks import DurableHook
 
