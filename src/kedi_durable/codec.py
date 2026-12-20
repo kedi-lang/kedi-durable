@@ -93,7 +93,14 @@ class _Pickler(pickle.Pickler):
             return None
         if self._names is None:
             self._names = _program_names(self._runtime)
-        return self._names.get(id(obj))
+        found = self._names.get(id(obj))
+        if found is None and getattr(obj, "__module__", "").startswith(_SYNTHETIC_MODULE):
+            # Pickle would name its module, which only this process has.
+            raise Unrecordable(
+                f"the Kedi type {obj.__qualname__!r} is not bound by that name where the run "
+                "can find it again (a type private to an imported module?); export it"
+            )
+        return found
 
     def reducer_override(self, obj: Any) -> Any:
         from kedi.promise import KediPromise, force
@@ -171,8 +178,15 @@ def snapshot(value: Any, runtime: Any) -> Any:
         return SKIP
     try:
         return _canonical(value, runtime)
-    except Exception:  # noqa: BLE001 - not picklable, recursive, or a pending promise
+    except Exception:  # noqa: BLE001 - not picklable, a pending promise, or a cycle
+        pass
+    # A value that refers to itself has no memo-free pickle; plain pickle still tells a change.
+    buffer = io.BytesIO()
+    try:
+        _Pickler(buffer, runtime, resolve_promises=False).dump(value)
+    except Exception:  # noqa: BLE001 - not picklable, or a pending promise
         return OPAQUE
+    return buffer.getvalue()
 
 
 def fingerprint(snap: bytes) -> str:

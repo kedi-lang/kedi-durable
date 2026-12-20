@@ -247,7 +247,7 @@ def test_a_unit_inside_another_is_named_under_it(journal: Journal) -> None:
         )
         return b"done"
 
-    run.run(run.name("tool", "dt", "tool t()", call_id="c1", site="s"), tool)
+    run.run(run.name("tool", "dt", "tool t()", call_id="c1", site="s", reentrant=True), tool)
     assert inner == ["python:tool:s:c1>p#0"]
 
 
@@ -261,7 +261,7 @@ def test_a_finished_tool_with_units_inside_runs_again_and_they_replay(journal: J
         first.run(inner, lambda: b"inner")
         return b"done"
 
-    first.run(first.name("tool", "dt", "tool t()", call_id="c1", site="s"), tool)
+    first.run(first.name("tool", "dt", "tool t()", call_id="c1", site="s", reentrant=True), tool)
     first._flushed() and first._flushed().result()
     resumed = make_run(journal)
     ran: list[bytes] = []
@@ -274,8 +274,25 @@ def test_a_finished_tool_with_units_inside_runs_again_and_they_replay(journal: J
         return b"done"
 
     assert (
-        resumed.run(resumed.name("tool", "dt", "tool t()", call_id="c1", site="s"), again)
+        resumed.run(
+            resumed.name("tool", "dt", "tool t()", call_id="c1", site="s", reentrant=True), again
+        )
         == b"done"
     )
     assert ran == [b"inner"]  # the tool ran again; the Python inside it replayed
     assert resumed.counts.replayed == 2 and resumed.counts.live == 0
+
+
+def test_kedi_inside_a_tool_that_is_not_a_procedure_stops_the_first_attempt(
+    journal: Journal,
+) -> None:
+    from kedi_durable.engine import DurableError
+
+    run = make_run(journal)
+
+    def tool() -> bytes:
+        run.name("python", "dp", "Python at line 3", site="p", effectful=True, batched=True)
+        return b"done"  # pragma: no cover - refused before
+
+    with pytest.raises(DurableError, match="is not a Kedi procedure"):
+        run.run(run.name("tool", "dt", "tool t()", call_id="c1", site="s"), tool)

@@ -256,6 +256,7 @@ class DurableHook:
             call_id=call.call_id,
             site=_site(call.frames),
             risk=call.risk,
+            reentrant=getattr(call, "procedure", False),
         )
 
     async def tool_call(self, call: Any, send: Any) -> Any:

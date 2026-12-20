@@ -49,7 +49,8 @@ pass `journal=` (or `--journal`).
   program's own classes and functions (a `~Type`, a class from the prelude) are written by name
   and looked up in the program again. A value pickle cannot write (a generator, an open
   connection) stops the first attempt, naming the statement: keep it in the prelude, or make it
-  data (`list(...)`). A journal holds pickles: load only journals you wrote.
+  data (`list(...)`). A `~Type` the run cannot find by name (private to an imported module) is
+  refused the same way. A journal holds pickles: load only journals you wrote.
 - **How units are named:** by the Kedi statement that made them (its call path in the source,
   through imported modules too), and by the loop iteration they ran in, so two statements that
   send the same request keep their own answers, and iterations in flight at once keep theirs.
@@ -61,6 +62,8 @@ pass `journal=` (or `--journal`).
   - A tool that is a Kedi procedure: a finished one runs again on resume with every unit inside
     it replaying, so what they did to the program's values is done again. Nothing in it runs for
     real.
+  - A Python tool inside which Kedi runs a unit (it calls a procedure) stops the first attempt:
+    replaying it would run its own code again.
 - **Order:** map continuations run one after another in source order in a durable run, so their
   changes to shared values are made, and replayed, in one order. Before a change in place
   replays, the value must be in the state the change was made from; otherwise the run stops with

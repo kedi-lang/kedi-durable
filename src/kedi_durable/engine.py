@@ -80,6 +80,7 @@ class Unit:
     occurrence: int | None = None
     risk: str | None = None  # a tool's declared risk, when Kedi passes it
     batched: bool = False  # its records do not wait for the disk (Python)
+    reentrant: bool = False  # a tool that is a Kedi procedure: everything it does is units
 
 
 @dataclass
@@ -134,6 +135,7 @@ class DurableRun:
         risk: str | None = None,
         effectful: bool | None = None,
         batched: bool = False,
+        reentrant: bool = False,
     ) -> Unit:
         """Name a unit at the current call path.
 
@@ -151,6 +153,14 @@ class DurableRun:
             site = self.path()
         parent = _current_unit.get()
         if parent is not None:
+            if parent.kind == "tool" and not parent.reentrant:
+                raise self.stop(
+                    DurableError(
+                        f"{parent.label} is not a Kedi procedure, and Kedi ran {label} inside "
+                        "it. A durable run could replay that tool only by running its own code "
+                        "again; make the tool a Kedi procedure, or keep Kedi calls out of it."
+                    )
+                )
             site = f"{parent.key}>{site}"
             with self._lock:
                 self._parents.add(parent.key)
@@ -165,7 +175,9 @@ class DurableRun:
                         "run at the same Kedi statement, so its recorded result would be replayed "
                         "for a different call"
                     )
-            return Unit(kind, key, digest, label, effectful, risk=risk, batched=batched)
+            return Unit(
+                kind, key, digest, label, effectful, risk=risk, batched=batched, reentrant=reentrant
+            )
         slot = (kind, site)
         with self._lock:
             if self._in_flight.get(slot):
@@ -177,7 +189,9 @@ class DurableRun:
             n = self._occurrences.get(slot, 0)
             self._occurrences[slot] = n + 1
             self._in_flight[slot] = 1
-        return Unit(kind, f"{kind}:{site}#{n}", digest, label, effectful, slot, n, risk, batched)
+        return Unit(
+            kind, f"{kind}:{site}#{n}", digest, label, effectful, slot, n, risk, batched, reentrant
+        )
 
     def _settled(self, unit: Unit, *, failed: bool) -> None:
         with self._lock:
@@ -218,7 +232,7 @@ class DurableRun:
             return None
         if self._live_from is not None and record.seq > self._live_from:
             return None  # it may have been built from a unit that ran live in this attempt
-        if unit.kind == "tool" and unit.key in self._parents:
+        if unit.reentrant and unit.key in self._parents:
             return _REENTER
         return record
 

@@ -194,3 +194,19 @@ def test_a_change_replayed_onto_another_state_stops_the_run(tmp_path: Any) -> No
         target = state["out"]
         hook.python(FakePython(state, "out.append(1)", replay_from_empty), lambda: None)
         assert state["out"] is target and target == [1]  # changed in place, not rebound
+
+
+def test_a_change_to_a_value_that_refers_to_itself_is_seen() -> None:
+    cycle: list[Any] = []
+    cycle.append(cycle)
+    before = codec.snapshot(cycle, None)
+    assert isinstance(before, bytes)
+    cycle.append("x")
+    assert codec.snapshot(cycle, None) != before
+
+
+def test_a_kedi_type_the_run_cannot_find_by_name_is_refused_when_recorded() -> None:
+    private = types.new_class("Hidden")
+    private.__module__ = "_kedi_type_introspection_Hidden_99"
+    with pytest.raises(codec.Unrecordable, match="'Hidden' is not bound by that name"):
+        codec.dumps(private, Runtime({}), what="x")
