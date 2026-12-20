@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kedi-durable"
+version = "0.0.1"
+description = "Durable execution for Kedi programs: a run that crashes resumes where it stopped"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+# PyPI shows the Author field in full but only the first address of Author-email, so names and
+# addresses are separate entries.
+authors = [
+    {name = "Mert Sırakaya"},
+    {name = "Doğukan Yiğit Polat"},
+    {email = "mert@kedi-lang.org"},
+    {email = "yigit@neurograph.net"},
+]
+dependencies = [
+    "kedi>=0.2.5,<0.3",
+]
+
+[project.urls]
+Homepage = "https://github.com/kedi-lang/kedi-durable"
+Repository = "https://github.com/kedi-lang/kedi-durable"
+Issues = "https://github.com/kedi-lang/kedi-durable/issues"
+
+[project.optional-dependencies]
+test = [
+    "kedi[langchain]>=0.2.5,<0.3",
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+]
+
+[project.scripts]
+kedi-durable = "kedi_durable.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kedi_durable"]
+
+[tool.uv.sources]
+kedi = { path = "..", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

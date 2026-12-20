@@ -1,0 +1,330 @@
+"""The journal: one SQLite file that records every unit of every durable run.
+
+All writes go through one writer thread. A caller hands it an operation and gets a
+``concurrent.futures.Future`` that resolves once the operation is committed to disk. Async code
+awaits it with ``asyncio.wrap_future``, so the event loop keeps running during the commit.
+Synchronous code waits on ``.result()``. The future belongs to no event loop, so any of Kedi's
+loops, or a thread with no loop, can wait on it.
+
+Operations that arrive while a commit is in progress are committed together in the next
+transaction. Many concurrent units then share one disk flush, and each caller still continues only
+after its own operation is on disk.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import socket
+import sqlite3
+import threading
+import time
+from concurrent.futures import Future
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+SCHEMA_VERSION = 1
+
+_SCHEMA = """
+CREATE TABLE runs (
+    run_id TEXT PRIMARY KEY,
+    program TEXT NOT NULL,
+    program_digest TEXT NOT NULL,
+    policy TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result TEXT,
+    error TEXT,
+    owner_pid INTEGER,
+    owner_host TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE units (
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    payload TEXT,
+    label TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (run_id, key)
+);
+"""
+
+
+class JournalError(RuntimeError):
+    """The journal cannot be used as asked."""
+
+
+class RunInUse(JournalError):
+    """Another live process owns this run."""
+
+
+@dataclass(frozen=True)
+class RecordedUnit:
+    kind: str
+    status: str  # "started" (a tool began and has no outcome yet) or "done"
+    digest: str
+    payload: str | None
+    label: str
+
+
+@dataclass(frozen=True)
+class RunInfo:
+    run_id: str
+    program: str
+    program_digest: str
+    policy: str
+    status: str  # "running", "finished" or "failed"
+    result: str | None
+    error: str | None
+    owner_pid: int | None
+    owner_host: str | None
+    created_at: float
+    updated_at: float
+
+
+_STOP = object()
+
+
+class Journal:
+    """A durable-run journal in one SQLite file.
+
+    ``fullfsync`` makes macOS flush the disk's own cache on every commit, so a committed unit
+    survives a power loss, not only a crash of the process. It costs a few milliseconds per
+    commit, which is small beside a model request.
+    """
+
+    def __init__(self, path: str | os.PathLike[str], *, fullfsync: bool = True) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._pid = os.getpid()
+        self._queue: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        self._closed = False
+        ready: Future[None] = Future()
+        self._thread = threading.Thread(
+            target=self._writer, args=(fullfsync, ready), name="kedi-durable-writer", daemon=True
+        )
+        self._thread.start()
+        ready.result()
+
+    # The writer thread ---------------------------------------------------------------------
+
+    def _connect(self, fullfsync: bool) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=True)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute(f"PRAGMA fullfsync={'ON' if fullfsync else 'OFF'}")
+        db.execute("PRAGMA busy_timeout=5000")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                # executescript() would commit first, so the statements run one by one here.
+                for statement in _SCHEMA.split(";"):
+                    if statement.strip():
+                        db.execute(statement.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS"))
+                db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            db.execute("COMMIT")
+        elif version > SCHEMA_VERSION:
+            db.close()
+            raise JournalError(
+                f"{self.path} was written by a newer kedi-durable (journal schema {version}; "
+                f"this version reads up to {SCHEMA_VERSION})"
+            )
+        return db
+
+    def _writer(self, fullfsync: bool, ready: Future[None]) -> None:
+        try:
+            db = self._connect(fullfsync)
+        except BaseException as error:  # noqa: BLE001 - handed to the constructor
+            ready.set_exception(error)
+            return
+        ready.set_result(None)
+        stop = False
+        while not stop:
+            batch = [self._queue.get()]
+            while True:
+                try:
+                    batch.append(self._queue.get_nowait())
+                except queue.Empty:
+                    break
+            if any(item is _STOP for item in batch):
+                stop = True
+                batch = [item for item in batch if item is not _STOP]
+            if batch:
+                self._commit(db, batch)
+        db.close()
+
+    def _commit(self, db: sqlite3.Connection, batch: list[tuple[Callable[..., Any], Future[Any]]]) -> None:
+        """Run a batch in one transaction. If the batch fails, run each operation on its own, so
+        one bad operation fails only its own caller."""
+        live = [(op, fut) for op, fut in batch if fut.set_running_or_notify_cancel()]
+        if not live:
+            return
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            results = [op(db) for op, _ in live]
+            db.execute("COMMIT")
+        except BaseException:  # noqa: BLE001 - retried one by one below
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            for op, fut in live:
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    result = op(db)
+                    db.execute("COMMIT")
+                except BaseException as error:  # noqa: BLE001 - handed to the caller
+                    if db.in_transaction:
+                        db.execute("ROLLBACK")
+                    fut.set_exception(error)
+                else:
+                    fut.set_result(result)
+            return
+        for (_, fut), result in zip(live, results):
+            fut.set_result(result)
+
+    def submit(self, op: Callable[[sqlite3.Connection], Any]) -> Future[Any]:
+        """Queue ``op`` for the writer. The future resolves after the commit that includes it."""
+        if os.getpid() != self._pid:
+            raise JournalError(
+                "this journal was opened before a fork; open it again in the child process"
+            )
+        if self._closed:
+            raise JournalError("the journal is closed")
+        future: Future[Any] = Future()
+        self._queue.put((op, future))
+        return future
+
+    def close(self) -> None:
+        if self._closed or os.getpid() != self._pid:
+            return
+        self._closed = True
+        self._queue.put(_STOP)
+        self._thread.join()
+
+    def __enter__(self) -> Journal:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # Runs -----------------------------------------------------------------------------------
+
+    def claim_run(
+        self, run_id: str, *, program: str, program_digest: str, policy: str
+    ) -> tuple[RunInfo | None, dict[str, RecordedUnit]]:
+        """Take ownership of ``run_id`` for this process and load what it recorded.
+
+        Returns the run as it was before this call (None for a new run) and its recorded units.
+        Raises :class:`RunInUse` when a live process on this host owns the run. A run owned by a
+        process on another host is refused too: this host cannot tell whether that process lives.
+        """
+        pid, host, now = os.getpid(), socket.gethostname(), time.time()
+
+        def op(db: sqlite3.Connection) -> tuple[RunInfo | None, dict[str, RecordedUnit]]:
+            row = db.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            before = RunInfo(*row) if row else None
+            if before is not None and before.owner_pid is not None and before.owner_pid != pid:
+                if before.owner_host != host:
+                    raise RunInUse(
+                        f"run {run_id!r} is owned by process {before.owner_pid} on "
+                        f"{before.owner_host}; this host cannot check whether it is still running"
+                    )
+                if _alive(before.owner_pid):
+                    raise RunInUse(f"run {run_id!r} is running in process {before.owner_pid}")
+            if before is None:
+                db.execute(
+                    "INSERT INTO runs VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?)",
+                    (run_id, program, program_digest, policy, pid, host, now, now),
+                )
+            else:
+                db.execute(
+                    "UPDATE runs SET status = 'running', owner_pid = ?, owner_host = ?, "
+                    "updated_at = ? WHERE run_id = ?",
+                    (pid, host, now, run_id),
+                )
+            units = {
+                key: RecordedUnit(kind, status, digest, payload, label)
+                for key, kind, status, digest, payload, label in db.execute(
+                    "SELECT key, kind, status, digest, payload, label FROM units WHERE run_id = ?",
+                    (run_id,),
+                )
+            }
+            return before, units
+
+        return self.submit(op).result()
+
+    def release_run(
+        self, run_id: str, *, status: str, result: str | None = None, error: str | None = None
+    ) -> Future[None]:
+        """Record how the run ended and give up ownership."""
+        now = time.time()
+
+        def op(db: sqlite3.Connection) -> None:
+            db.execute(
+                "UPDATE runs SET status = ?, result = ?, error = ?, owner_pid = NULL, "
+                "owner_host = NULL, updated_at = ? WHERE run_id = ?",
+                (status, result, error, now, run_id),
+            )
+
+        return self.submit(op)
+
+    def update_program(self, run_id: str, *, program_digest: str) -> Future[None]:
+        def op(db: sqlite3.Connection) -> None:
+            db.execute(
+                "UPDATE runs SET program_digest = ?, updated_at = ? WHERE run_id = ?",
+                (program_digest, time.time(), run_id),
+            )
+
+        return self.submit(op)
+
+    def runs(self) -> list[RunInfo]:
+        def op(db: sqlite3.Connection) -> list[RunInfo]:
+            return [RunInfo(*row) for row in db.execute("SELECT * FROM runs ORDER BY created_at")]
+
+        return self.submit(op).result()
+
+    def units(self, run_id: str) -> dict[str, RecordedUnit]:
+        def op(db: sqlite3.Connection) -> dict[str, RecordedUnit]:
+            return {
+                key: RecordedUnit(kind, status, digest, payload, label)
+                for key, kind, status, digest, payload, label in db.execute(
+                    "SELECT key, kind, status, digest, payload, label FROM units "
+                    "WHERE run_id = ? ORDER BY updated_at",
+                    (run_id,),
+                )
+            }
+
+        return self.submit(op).result()
+
+    # Units ----------------------------------------------------------------------------------
+
+    def put_unit(self, run_id: str, key: str, unit: RecordedUnit) -> Future[None]:
+        now = time.time()
+
+        def op(db: sqlite3.Connection) -> None:
+            db.execute(
+                "INSERT OR REPLACE INTO units VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (run_id, key, unit.kind, unit.status, unit.digest, unit.payload, unit.label, now),
+            )
+
+        return self.submit(op)
+
+    def delete_unit(self, run_id: str, key: str) -> Future[None]:
+        def op(db: sqlite3.Connection) -> None:
+            db.execute("DELETE FROM units WHERE run_id = ? AND key = ?", (run_id, key))
+
+        return self.submit(op)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
