@@ -274,8 +274,11 @@ def test_a_copy_is_the_same_in_processes_with_another_hash_seed() -> None:
         "from kedi_durable import codec\n"
         "class R:\n    _prelude_env = {}\n    _import_env = {}\n    _type_env_stack = [{}]\n"
         "class Report(BaseModel):\n    title: str\n    rows: list[int]\n"
+        "class Tags(set):\n    pass\n"
+        "Tags.__module__ = '__main__'\n"
         "values = [{'alpha', 'beta', 'gamma', 'delta'}, Report(title='t', rows=[1, 2]),\n"
-        "          {'nested': [frozenset({'x', 'y', 'z'})], 'plain': list(range(500))}]\n"
+        "          {'nested': [frozenset({'x', 'y', 'z'})], 'plain': list(range(500))},\n"
+        "          [Tags({'alpha', 'beta', 'gamma', 'delta'})]]\n"
         "print([codec.state(value, R()) for value in values])\n"
     )
     src = str(Path(codec.__file__).resolve().parents[1])

@@ -161,7 +161,8 @@ class _SortedSets(_Naming, pickle._Pickler):  # pyright: ignore[reportPrivateUsa
 
     def reducer_override(self, obj: Any) -> Any:
         if isinstance(obj, (set, frozenset)):
-            return type(obj), (sorted(obj, key=lambda item: _canonical(item, self._runtime)),)
+            items = sorted(obj, key=lambda item: _canonical(item, self._runtime))
+            return type(obj), (items,), getattr(obj, "__dict__", None) or None
         if type(obj) in (list, dict) and not _holds_set(obj):
             # Most of a value holds no set: C pickle writes that part, fast and the same anywhere.
             # (Not a tuple: the arguments this returns are one.)
@@ -246,8 +247,10 @@ def _canonical(value: Any, runtime: Any) -> bytes:
     """Equal contents as equal bytes, in any process: no memo, so sharing inside a value does not
     show, and a set's items in a fixed order."""
     data = _fast_pickle(value, runtime)
-    # A set of two or more items starts with these two opcodes; a frozenset ends with one.
-    if (pickle.EMPTY_SET + pickle.MARK in data or pickle.FROZENSET in data) and _holds_set(value):
+    # A set of two or more items starts with these two opcodes, and a frozenset ends with one. A
+    # subclass of either is written by its class's name and its items as a list.
+    maybe = (pickle.EMPTY_SET + pickle.MARK, pickle.FROZENSET, pickle.STACK_GLOBAL)
+    if any(opcode in data for opcode in maybe) and _holds_set(value):
         # The byte can also be part of other data; a set is there. The slower Python pickle writes
         # the value again with every set's items sorted.
         buffer = io.BytesIO()
