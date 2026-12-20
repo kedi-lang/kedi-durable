@@ -300,7 +300,44 @@ def test_hook_results_replay_and_their_handlers_do_not_run_again(
     assert crashed.returncode == 17
     first = [(e["tool"], e.get("city")) for e in harness.effects()]
     assert ("lookup", "ANKARA") in first and ("tool_hook", None) in first
+    assert ("after_hook", None) in first
     resumed = harness.run(adapter, "hooked", PHASE="resume")
     assert resumed.outcome.get("result") == "21 / fig-Oslo-resume", resumed.outcome
     assert [e for e in harness.effects() if e["phase"] == "resume"] == []
     assert harness.requests("resume") == ["fruit"]
+
+
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
+@pytest.mark.parametrize(
+    ("variant", "result", "resume_requests"),
+    [
+        ("guarded", "21 / fig-Oslo-resume", ["fruit", "judge"]),
+        ("judged_approval", "fig-Oslo-resume / report saved: true", ["fruit"]),
+    ],
+)
+def test_judges_that_guard_or_approve_replay_and_are_not_asked_again(
+    harness: Harness, adapter: str, variant: str, result: str, resume_requests: list[str]
+) -> None:
+    """A judge (asking the program's model) rates a tool call, its result and an output
+    (guards), or decides an approval. On resume no judge is asked again: only the unfinished
+    request is sent, and the judge of that request's own output."""
+    crashed = harness.run(adapter, variant, CRASH="fruit")
+    assert crashed.returncode == 17
+    assert "judge" in harness.requests("run")
+    resumed = harness.run(adapter, variant, PHASE="resume")
+    assert resumed.outcome.get("result") == result, resumed.outcome
+    assert harness.requests("resume") == resume_requests
+    assert [e for e in harness.effects() if e["phase"] == "resume"] == []
+
+
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
+def test_the_attempts_a_real_tool_call_made_count_on_resume(harness: Harness, adapter: str) -> None:
+    """A tool call times out once and succeeds on its body retry: two attempts, the whole budget.
+    An uninterrupted run stops at the next tool call; so does the resume, since the replayed call
+    charges its two attempts."""
+    crashed = harness.run(adapter, "attempt_budget", CRASH="fruit")
+    assert crashed.returncode == 17
+    assert [e["tool"] for e in harness.effects()] == ["retry_once", "retry_once"]
+    resumed = harness.run(adapter, "attempt_budget", PHASE="resume")
+    assert "tool_attempt" in resumed.outcome.get("error", ""), resumed.outcome
+    assert [e for e in harness.effects() if e["phase"] == "resume"] == []

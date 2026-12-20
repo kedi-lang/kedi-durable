@@ -93,6 +93,22 @@ def refuse(request: Any) -> Any:
     return ApprovalDecision.deny(reason="not today")
 
 
+@kedi.tool(risk="read_only", retries=1, retry_on=(TimeoutError,))
+def retry_once(city: str) -> str:
+    """Look up a city; the first attempt of a run times out (effects the tests count)."""
+    log("effect", tool="retry_once", city=city)
+    marker = STATE / "timed-out-once"
+    if not marker.exists():
+        marker.write_text("1")
+        raise TimeoutError("slow lookup")
+    return f"{city}: sunny 21"
+
+
+def after_tool(event: Any) -> None:
+    """A post_tool_use hook with an effect the tests count."""
+    log("effect", tool="after_hook")
+
+
 def note_prompt(request: Any) -> None:
     """A user_prompt_submit hook with an effect the tests count."""
     log("effect", tool="prompt_hook")
@@ -141,6 +157,7 @@ WORLD = (
     "```\nfrom harness_tools import file_report, report_saved, reset_workdir\n```\n"
     "~Weather(summary: str, temp: int)\n> approval: allow\n> use: file_report\n"
 )
+JUDGE = "> judge: fine:\n    > question: Is this fine?\n    > verdict: bool\n"
 # The check reads b first, so it runs after the last request, live on resume.
 WORLD_END = (
     "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <b> / report saved: <`report_saved(b)`>\n"
@@ -303,10 +320,34 @@ SOURCES = {
     ),
     # Hooks: one sees every prompt, one edits the tool's arguments.
     "hooked": (
-        "```\nfrom harness_tools import city_upper, lookup, note_prompt\n```\n"
+        "```\nfrom harness_tools import after_tool, city_upper, lookup, note_prompt\n```\n"
         "~Weather(summary: str, temp: int)\n> hooks:\n    user_prompt_submit: `note_prompt`\n"
-        "    pre_tool_use: `city_upper`\n> use: lookup\n[w: Weather] << Weather in Ankara?\n"
+        "    pre_tool_use: `city_upper`\n    post_tool_use: `after_tool`\n> use: lookup\n"
+        "[w: Weather] << Weather in Ankara?\n"
         "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
+    ),
+    # Guards: a judge (asking the program's model) rates the call, its result and the output.
+    "guarded": (
+        TOOLS
+        + "~Weather(summary: str, temp: int)\n"
+        + JUDGE
+        + "> guards:\n    pre_tool_use: fine\n    post_tool_use: fine\n    output: fine\n"
+        "> use: lookup\n[w: Weather] << Weather in Ankara?\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
+    ),
+    # A judge decides the approval of the agent's mutating tool call.
+    "judged_approval": (
+        "```\nfrom harness_tools import file_report, report_saved\n```\n"
+        "~Weather(summary: str, temp: int)\n" + JUDGE + "> approval: fine\n> use: file_report\n"
+        "[w: Weather] << File the Ankara report under work\n" + WORLD_END
+    ),
+    # A tool call makes two attempts; the run's tool attempt budget allows two in all.
+    "attempt_budget": (
+        "```\nfrom harness_tools import lookup, retry_once\n```\n~Weather(summary: str, temp: int)\n"
+        "> budget:\n    tool_attempt_limit: 2\n> use: retry_once\n> use: lookup\n"
+        "[w: Weather] << Weather via retry_once for Ankara?\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n[x: Weather] << Weather in Izmir?\n"
+        "= <`w.temp`> / <b> / <`x.temp`>\n"
     ),
     "generator": TOOLS
     + "[n: int] = `0`\n> loop [x]: `(i for i in range(2))`:\n  `n += 1`\n= <n>\n",
@@ -334,6 +375,8 @@ MODULES = {
 
 
 def reply_kind(user_text: str, has_tool_return: bool) -> str:
+    if "Subject:" in user_text:
+        return "judge"
     if "fruit" in user_text:
         return "fruit"
     if "Say hi" in user_text:
@@ -344,6 +387,8 @@ def reply_kind(user_text: str, has_tool_return: bool) -> str:
 
 
 def tool_for(user_text: str) -> str:
+    if "retry_once" in user_text:
+        return "retry_once"
     if "flaky" in user_text:
         return "flaky"
     if "Note" in user_text:
@@ -444,6 +489,12 @@ def pydantic_adapter() -> Any:
                     ToolCallPart("record", {"id": 2, "usage": "a"}),
                 ]
             )
+        if kind == "judge":
+            # A judge (with no model of its own) asks the program's model; it passes.
+            verdict = {"verdict": True, "reason": "fine"}
+            if info.output_tools:
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, verdict)])
+            return ModelResponse(parts=[TextPart(json.dumps(verdict))])
         if kind in ("hi", "fruit", "done"):
             text = {"hi": "hi", "fruit": fruit_for(user_text), "done": "both recorded"}[kind]
             if info.output_tools:
@@ -497,7 +548,7 @@ def langchain_adapter() -> Any:
             user_text = str(messages[last_human].content)
             tool_return = any(
                 isinstance(m, ToolMessage)
-                and m.name in ("lookup", "record", "file_report", "note", "flaky")
+                and m.name in ("lookup", "record", "file_report", "note", "flaky", "retry_once")
                 for m in messages[last_human + 1 :]
             )
             kind = reply_kind(user_text, tool_return)
@@ -508,6 +559,7 @@ def langchain_adapter() -> Any:
                 "file_report",
                 "note",
                 "flaky",
+                "retry_once",
                 "read_artifact",
                 "search_artifacts",
                 "release_artifact",
@@ -522,6 +574,11 @@ def langchain_adapter() -> Any:
                         {"name": "record", "args": {"id": 2, "usage": "a"}, "id": "r2"},
                     ],
                 )
+            elif kind == "judge":
+                # The verdict as JSON text and, when the request binds an output tool, as its call.
+                verdict = {"verdict": True, "reason": "fine"}
+                calls = [{"name": outputs[0], "args": verdict, "id": "j1"}] if outputs else []
+                reply = AIMessage(json.dumps(verdict), tool_calls=calls)
             elif kind in ("hi", "fruit", "done"):
                 reply = AIMessage(
                     {"hi": "hi", "fruit": fruit_for(user_text), "done": "both recorded"}[kind]
