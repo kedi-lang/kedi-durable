@@ -14,6 +14,10 @@ Kedi internals still used here, for the contract options:
    ``JsonRpcAdapter``) and package adapters (``PackageAdapter``) do not pass the seam, so their
    constructors are wrapped to refuse under an active durable run instead of running undurably.
    P1 wants a whole harness call to be one unit, under the interrupted-tool policy.
+3. ``kedi.app._cli_default_profile``: the approval a program gets when it sets none, a question
+   on a terminal. In a durable run a call that would be asked about stops the run instead: the
+   answer is not recorded yet, so a resume would ask again. Without a terminal it is denied, as
+   Kedi denies it.
 """
 
 from __future__ import annotations
@@ -96,6 +100,8 @@ _NOT_DURABLE = (
 def _install_refusals() -> None:
     import importlib
 
+    _refuse_approval_questions()
+
     for module_name, class_name, what in _NOT_DURABLE:
         try:
             cls = getattr(importlib.import_module(module_name), class_name)
@@ -116,3 +122,41 @@ def _install_refusals() -> None:
 
         __init__.__wrapped__ = original  # type: ignore[attr-defined]
         cls.__init__ = __init__  # type: ignore[method-assign]
+
+
+def _refuse_approval_questions() -> None:
+    from kedi import app
+    from kedi.agent_adapter.approvals.cli import CliApprovalHandler
+    from kedi.agent_adapter.approvals.policy import ApprovalPolicy
+    from kedi.agent_profile import AgentProfile
+
+    class NoQuestion(CliApprovalHandler):
+        """Kedi's terminal approval, except that a question stops a durable run."""
+
+        def _refuse(self, request: Any) -> Any:
+            run = active_run()
+            raise DurableError(
+                f"a call of {request.tool_name} needs approval, and approval decisions are not "
+                f"durable yet: durable run {run.run_id if run else ''!r} would ask again on "
+                "resume. Set > approval: allow or > approval: deny for it."
+            )
+
+        def _ask(self, request: Any) -> Any:
+            if active_run() is not None:
+                self._refuse(request)
+            return super()._ask(request)
+
+        async def _ask_async(self, request: Any) -> Any:
+            if active_run() is not None:
+                self._refuse(request)
+            return await super()._ask_async(request)
+
+    original = app._cli_default_profile
+
+    def _cli_default_profile() -> Any:
+        if active_run() is None:
+            return original()
+        return AgentProfile(approval=ApprovalPolicy.dynamic(NoQuestion()))
+
+    _cli_default_profile.__wrapped__ = original  # type: ignore[attr-defined]
+    app._cli_default_profile = _cli_default_profile  # type: ignore[assignment]

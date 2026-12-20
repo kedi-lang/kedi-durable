@@ -37,8 +37,9 @@ pass `journal=` (or `--journal`).
 - **Units:** a unit is one model request, one tool call, or one Python execution in the program
   body. Each one is recorded once it finishes. A tool's start is recorded before its body runs.
 - **Python** is a unit wherever the program body runs it: an inline expression (a template's
-  `` <`…`> ``, `` [x] = `…` ``, a condition, a loop's values), a value block, and a statement run
-  for its effects. Its record holds the value it returned and what it did to the program's
+  `` <`…`> ``, `` [x] = `…` ``, a condition, a loop's values), a value block, a statement run
+  for its effects, and a directive's value (`> model:`, `> effort:`, `> settings:` and its kin,
+  a profile's condition). Its record holds the value it returned and what it did to the program's
   bindings: what it assigned, and the new contents of what it changed in place. On resume it does
   not run. Its value comes back, assignments are made again, and changes in place are made in
   place again, so an outer list that holds a loop's value sees them too.
@@ -72,16 +73,17 @@ pass `journal=` (or `--journal`).
   it in; otherwise the run stops with `Divergence` instead of losing a write.
 - **Direct and agent mode** are both covered, on the Pydantic AI and LangChain adapters.
 
-What runs on every attempt is what rebuilds the program in memory: the prelude, type
-expressions, defaults and directive values (`> settings:` values in backticks, hooks, MCP
-servers). Their effects outside the program repeat on resume, so they must be safe to repeat: a
-directive value that empties a folder empties it again.
+What runs on every attempt: what rebuilds the program in memory (the prelude, type expressions,
+defaults, a judge's definition), and values that are functions or connections (a history
+processor, MCP servers, an agent's connection). Their effects outside the program repeat on
+resume, so they must be safe to repeat.
 
 ## When a resume finds something different
 
 - **The run's settings changed:** another adapter, model, mode or arguments. The run stops with
   `RunChanged` whatever the divergence mode: its records answer the run it started as.
-- **The program file changed** since the run started: the run stops with `ProgramChanged`. With
+- **The program changed** since the run started (its file, or a `.kedi` module it imports): the
+  run stops with `ProgramChanged`. With
   `divergence="lenient"` (`--lenient`) it continues, and every unit that changed runs live.
   Units below an inserted or deleted line count as changed, because their source position moved.
   Lenient mode after an edit is best effort; strict mode is the one that never mixes old and new.
@@ -111,8 +113,12 @@ Python start is on disk before it runs).
 Refused with an error before the first request:
 - **Programs** that use a `> session`, a `Stream[...]` output, an `Audio` output,
   `early_fields: enabled`, `realtime: enabled`, a `> subagent:`, a `> task`, or a tool capture
-  (`[x @tool]`), whose result would replay without its type. Only the main file's text is
-  scanned, not imported files.
+  (`[x @tool]`), whose result would replay without its type.
+- **Programs with decisions that are not recorded yet:** `> hooks:` handlers and `> guards:`
+  judges, which would run again on resume, and an `> approval:` handler or judge. `> approval:
+  allow`, `> approval: deny` and `> hooks: disabled` are fine.
+- The check reads the program and every `.kedi` module it imports. A module it cannot find stops
+  the run.
 - **Default adapters** other than `pydantic` and `langchain`.
 
 Refused when they start inside a durable run:
@@ -120,13 +126,15 @@ Refused when they start inside a durable run:
 - **Package adapters.**
 
 Refused when it happens:
+- **An approval question.** With no `> approval:`, Kedi asks on a terminal; in a durable run the
+  call stops the run instead, since the answer would be asked again on resume. Without a
+  terminal the call is denied, as Kedi denies it.
 - **Two units from the same statement at the same time** (`ConcurrentRepeat`), because their
   names would depend on timing. Loop iterations are told apart by their index, so they are fine.
 - **Two tool calls in one run that reuse a call id at the same statement** (`DuplicateUnit`).
 
 Known gaps:
 - **Decision models** (`decide`): their requests are refused.
-- **Approvals:** a decision is not recorded, so an approval may be asked again on resume.
 - **Tool calls at the same time:** two calls of a tool that is a Kedi procedure, made by one
   model response, run together. If both write one value, a resume may replay the writes in
   another order, and then stops with `Divergence`.
@@ -136,8 +144,8 @@ Known gaps:
   replays as a copy, so a later change through it does not reach the original.
 - **State outside the program's bindings** (a prelude-level dict a helper changes) is not
   recorded, and a replayed unit leaves it as the rerun prelude made it.
-- **Hooks and tool attempts:** hook handlers run again on resume, and the `tool_attempt_limit`
-  budget is not checked across a resume yet. The request budget is: a replayed request counts.
+- **Tool attempts:** the `tool_attempt_limit` budget is not checked across a resume yet. The
+  request budget is: a replayed request counts.
 
 ## How it connects to Kedi
 

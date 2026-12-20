@@ -18,32 +18,46 @@ MODES = ["direct", "agent"]
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_a_request_written_for_another_model_is_not_answered_from_the_record(
+def test_a_computed_model_is_recorded_so_a_resume_asks_the_same_model(
     harness: Harness, mode: str
 ) -> None:
-    """``> model:`` is computed, and gives another model on resume. The answer the first model
-    gave is not replayed for it, and nothing is sent: the run stops."""
+    """``> model:`` is computed, and would give another model on resume. Its value is recorded,
+    so the resume asks the model the run started with, and its answer replays. That a request
+    written for another model does not replay is pinned by the digest tests below."""
     crashed = harness.run("pydantic", "model_changes", MODE=mode, CRASH="after_a")
     assert crashed.returncode == 17
     resumed = harness.run(
         "pydantic", "model_changes", MODE=mode, PHASE="resume", OPENAI_API_KEY="sk-not-a-real-key"
     )
-    assert "Divergence" in resumed.outcome.get("error", ""), resumed.outcome
-    assert "replayed" not in resumed.outcome
+    assert resumed.outcome.get("result") == "success (no tool calls)", resumed.outcome
+    assert resumed.outcome.get("live", 0) <= 1  # only the interrupted Python line
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
 @pytest.mark.parametrize("mode", MODES)
-def test_a_request_with_other_settings_is_not_answered_from_the_record(
+def test_a_computed_setting_is_recorded_so_a_resume_sends_the_same_request(
     harness: Harness, adapter: str, mode: str
 ) -> None:
-    """A computed ``temperature`` differs on resume. LangChain sets it on the model object, where
-    the request does not show it; Kedi hands it over with the request."""
+    """A computed ``temperature`` would differ on resume. Its value is recorded, so the request
+    is the one the run recorded, and its answer replays."""
     crashed = harness.run(adapter, "setting_changes", MODE=mode, CRASH="fruit")
     assert crashed.returncode == 17
     resumed = harness.run(adapter, "setting_changes", MODE=mode, PHASE="resume")
-    assert "Divergence" in resumed.outcome.get("error", ""), resumed.outcome
-    assert harness.requests("resume") == []
+    assert "error" not in resumed.outcome, resumed.outcome
+    assert harness.requests("resume") == ["fruit"]
+
+
+def test_a_pydantic_request_is_told_by_its_model_and_its_settings() -> None:
+    def digest(model: str = "openai:gpt-a", settings: Any = None) -> str:
+        payload = {"messages": [], "parameters": {}, "settings": settings}
+        return _request_digest(
+            SimpleNamespace(adapter="pydantic", mode="direct", payload=payload, model=model)
+        )
+
+    same = digest()
+    assert digest() == same
+    assert digest("openai:gpt-b") != same
+    assert digest(settings={"temperature": 0.9}) != same
 
 
 @pytest.mark.parametrize("mode", MODES)

@@ -192,10 +192,12 @@ def test_a_set_changed_in_place_resumes_in_a_process_with_another_hash_seed(
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
-def test_a_directive_value_runs_on_every_attempt(harness: Harness, adapter: str) -> None:
-    """Like the prelude, a directive's value is a definition and runs again: here it empties the
-    work folder on resume, and the replayed tool's report is gone (documented)."""
+def test_a_directives_value_is_recorded_and_does_not_run_again(
+    harness: Harness, adapter: str
+) -> None:
+    """A directive's value computed by Python is a unit: the line that empties the work folder
+    for `tool_reason` does not run on resume, so the report the replayed tool filed is there."""
     harness.run(adapter, "world_directive", CRASH="fruit")
     resumed = harness.run(adapter, "world_directive", PHASE="resume")
-    assert resumed.outcome.get("result") == "fig-Oslo-resume / report saved: false", resumed.outcome
-    assert effects(harness, "reset_workdir") == ["run", "resume"]
+    assert resumed.outcome.get("result") == "fig-Oslo-resume / report saved: true", resumed.outcome
+    assert effects(harness, "reset_workdir") == ["run"]

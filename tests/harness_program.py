@@ -191,7 +191,7 @@ SOURCES = {
         "@note(x: str) -> str:\n  `log.append(counted(x))`\n  = done\n"
         "`note('a')`\n[f] << Name a fruit for Oslo, after <`len(log)`>\n= <`log`> / <f>\n"
     ),
-    # A directive value empties the work folder (a definition: it runs on every attempt).
+    # A directive value empties the work folder (recorded: it does not run again on resume).
     "world_directive": (
         "```\nfrom harness_tools import file_report, report_saved, reset_workdir\n```\n"
         "~Weather(summary: str, temp: int)\n> approval: allow\n> settings:\n"
