@@ -142,6 +142,13 @@ Known gaps:
   from the other, or when the code changed it in place. Sharing deeper inside values recorded by
   different units is not kept: a value Python took out of another (`` `report.sections` ``)
   replays as a copy, so a later change through it does not reach the original.
+- **Secrets:** the journal holds what units recorded, in the clear: a model's answers, tool
+  results, and the values Python computed, a directive's value included (a computed
+  `extra_headers` with a key in it). Keep the journal where the secrets may be.
+- **Handlers registered from Python** (`@kedi.on`, `@kedi.approval`, an adapter's
+  `hook_handler=`) are not seen by the check, which reads `.kedi` text: they run again on resume.
+- **Python modules** the prelude imports are not part of the program's digest: an edit to one is
+  not `ProgramChanged`.
 - **State outside the program's bindings** (a prelude-level dict a helper changes) is not
   recorded, and a replayed unit leaves it as the rerun prelude made it.
 - **Tool attempts:** the `tool_attempt_limit` budget is not checked across a resume yet. The
