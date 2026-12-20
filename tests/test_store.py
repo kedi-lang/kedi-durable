@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from kedi_durable.store import SCHEMA_VERSION, Journal, JournalError, RecordedUnit, RunInUse
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+
+
+def unit(payload: str = "p", status: str = "done") -> RecordedUnit:
+    return RecordedUnit("model", status, "d", payload, "a model request")
+
+
+def test_a_new_journal_has_the_schema_and_its_version(tmp_path: Path) -> None:
+    with Journal(tmp_path / "j.sqlite", fullfsync=False):
+        pass
+    db = sqlite3.connect(tmp_path / "j.sqlite")
+    assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"runs", "units"} <= tables
+
+
+def test_a_journal_from_a_newer_version_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "j.sqlite"
+    db = sqlite3.connect(path)
+    db.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
+    db.close()
+    with pytest.raises(JournalError, match="newer kedi-durable"):
+        Journal(path)
+
+
+def test_concurrent_writers_all_land(tmp_path: Path) -> None:
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        journal.claim_run("r", program="p", program_digest="d", policy="rerun")
+
+        def write(t: int) -> None:
+            futures = [journal.put_unit("r", f"k{t}-{i}", unit(f"{t}-{i}")) for i in range(40)]
+            for future in futures:
+                future.result()
+
+        threads = [threading.Thread(target=write, args=(t,)) for t in range(12)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        units = journal.units("r")
+    assert len(units) == 12 * 40
+    assert units["k3-7"].payload == "3-7"
+
+
+def test_a_committed_unit_survives_the_process_dying_right_after(tmp_path: Path) -> None:
+    path = tmp_path / "j.sqlite"
+    script = textwrap.dedent(
+        f"""
+        import os
+        from kedi_durable.store import Journal, RecordedUnit
+        journal = Journal({str(path)!r})
+        journal.claim_run("r", program="p", program_digest="d", policy="rerun")
+        journal.put_unit("r", "k", RecordedUnit("tool", "started", "d", None, "tool t()")).result()
+        os._exit(9)
+        """
+    )
+    proc = subprocess.run([sys.executable, "-c", script], env={**os.environ, "PYTHONPATH": str(SRC)})
+    assert proc.returncode == 9
+    with Journal(path, fullfsync=False) as journal:
+        assert journal.units("r")["k"].status == "started"
+
+
+def test_a_second_live_process_on_the_same_run_fails_fast(tmp_path: Path) -> None:
+    path = tmp_path / "j.sqlite"
+    script = textwrap.dedent(
+        f"""
+        import sys, time
+        from kedi_durable.store import Journal
+        journal = Journal({str(path)!r})
+        journal.claim_run("r", program="p", program_digest="d", policy="rerun")
+        print("claimed", flush=True)
+        time.sleep(30)
+        """
+    )
+    owner = subprocess.Popen(
+        [sys.executable, "-c", script],
+        env={**os.environ, "PYTHONPATH": str(SRC)},
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert owner.stdout is not None and owner.stdout.readline().strip() == "claimed"
+        with Journal(path, fullfsync=False) as journal:
+            started = time.monotonic()
+            with pytest.raises(RunInUse, match=f"process {owner.pid}"):
+                journal.claim_run("r", program="p", program_digest="d", policy="rerun")
+            assert time.monotonic() - started < 5
+    finally:
+        owner.kill()
+        owner.wait()
+    # Once the owner is dead, the run can be claimed again.
+    with Journal(path, fullfsync=False) as journal:
+        before, _ = journal.claim_run("r", program="p", program_digest="d", policy="rerun")
+        assert before is not None and before.owner_pid == owner.pid
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_journal_is_not_usable_after_a_fork(tmp_path: Path) -> None:
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        pid = os.fork()
+        if pid == 0:  # child
+            try:
+                journal.put_unit("r", "k", unit())
+            except JournalError:
+                os._exit(0)
+            os._exit(1)
+        _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+
+
+def test_awaiting_commits_does_not_block_the_event_loop(tmp_path: Path) -> None:
+    """Many concurrent commits awaited on one loop: a ticker on the same loop keeps running."""
+
+    async def scenario(journal: Journal) -> float:
+        worst = 0.0
+        done = False
+
+        async def ticker() -> None:
+            nonlocal worst
+            while not done:
+                start = time.perf_counter()
+                await asyncio.sleep(0.001)
+                worst = max(worst, time.perf_counter() - start - 0.001)
+
+        tick = asyncio.create_task(ticker())
+        await asyncio.gather(
+            *(asyncio.wrap_future(journal.put_unit("r", f"k{i}", unit())) for i in range(200))
+        )
+        done = True
+        await tick
+        return worst
+
+    with Journal(tmp_path / "j.sqlite", fullfsync=True) as journal:
+        journal.claim_run("r", program="p", program_digest="d", policy="rerun")
+        worst = asyncio.run(scenario(journal))
+        assert len(journal.units("r")) == 200
+    assert worst < 0.1, f"the loop stalled for {worst * 1000:.0f} ms"
+
+
+def test_a_failing_operation_fails_only_its_own_caller(tmp_path: Path) -> None:
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        journal.claim_run("r", program="p", program_digest="d", policy="rerun")
+        gate = threading.Event()
+        blocker = journal.submit(lambda db: gate.wait(5))
+        good = journal.put_unit("r", "k", unit())
+
+        def boom(db: sqlite3.Connection) -> None:
+            raise ValueError("boom")
+
+        bad = journal.submit(boom)
+        gate.set()
+        blocker.result()
+        good.result()
+        with pytest.raises(ValueError, match="boom"):
+            bad.result()
+        assert "k" in journal.units("r")

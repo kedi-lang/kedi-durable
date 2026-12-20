@@ -54,7 +54,8 @@ def lookup(city: str) -> str:
 def record(id: int, usage: str) -> str:
     """Record an entry (arguments named like volatile fields, on purpose)."""
     log("effect", tool="record", id=id)
-    if id == 2:
+    if id == 2 and CRASH == "second_tool":
+        time.sleep(0.5)  # the first call, run in parallel, commits its result first
         crash_at("second_tool")
     return f"recorded {id}"
 
@@ -87,7 +88,8 @@ SOURCES = {
         "  `out.append(s)`\n"
         "= `' / '.join(out)`\n"
     ),
-    "plain": "[a] << Say hi\n[b] << Name a fruit for Oslo\n= <a> / <b>\n",
+    "clock": "```\nimport time\n```\n[t] = `str(time.time_ns())`\n[a] << Say hi at <t>\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n",
+    "plain": "[a] << Say hi\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n",
     "typed": "~Weather(summary: str, temp: int)\n[a] << Say hi\n[w: Weather] << Weather in Ankara?\n= <a> / <`w.summary`> / <`w.temp`>\n",
     "two_tools": TOOLS + "> use: record\n[r] << Record entries 1 and 2\n= <r>\n",
 }
@@ -103,8 +105,23 @@ def reply_kind(user_text: str, has_tool_return: bool) -> str:
     return "final" if has_tool_return else "tool_call"
 
 
+def site() -> str:
+    from kedi_durable.seam import active_run
+
+    run = active_run()
+    return run.path() if run is not None else ""
+
+
 def on_request(kind: str, user_text: str) -> None:
     log("request", reply=kind, text=user_text[:40])
+    if os.environ.get("SLOW") and kind == "hi":
+        log("slow")
+        time.sleep(float(os.environ["SLOW"]))
+    if kind == "fruit":
+        crash_at("fruit")
+    if kind == "fruit" and "parallel" in VARIANT and "raw invoke y" in site():
+        time.sleep(0.4)  # site x finishes and is recorded; site y is in flight when the run dies
+        crash_at("parallel_same_y")
     if kind == "tool_call":
         crash_at("between_calls")
     if kind == "final":
@@ -138,9 +155,6 @@ def pydantic_adapter() -> Any:
         )
         kind = reply_kind(user_text, tool_return)
         on_request(kind, user_text)
-        if kind == "fruit" and "parallel" in VARIANT:
-            time.sleep(0.3)
-            crash_at("parallel_same_y")
         if kind == "record_two":
             return ModelResponse(
                 parts=[
@@ -202,9 +216,6 @@ def langchain_adapter() -> Any:
             )
             kind = reply_kind(user_text, tool_return)
             on_request(kind, user_text)
-            if kind == "fruit" and "parallel" in VARIANT:
-                time.sleep(0.3)
-                crash_at("parallel_same_y")
             internal = ("lookup", "record", "read_artifact", "search_artifacts", "release_artifact", "run_artifact_code")
             outputs = [n for n in self.names if n not in internal]
             if kind == "record_two":

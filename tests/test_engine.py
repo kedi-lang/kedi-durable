@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import asyncio
+import threading
+from pathlib import Path
+
+import pytest
+
+from kedi_durable.engine import ConcurrentRepeat, Divergence, DurableRun, UnknownOutcome
+from kedi_durable.store import Journal, RecordedUnit
+
+
+@pytest.fixture
+def journal(tmp_path: Path):
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        journal.claim_run("r", program="p", program_digest="d", policy="rerun")
+        yield journal
+
+
+def make_run(journal: Journal, site: str = "s", **kw) -> DurableRun:
+    _, recorded = journal.claim_run("r", program="p", program_digest="d", policy="rerun")
+    return DurableRun(journal, "r", recorded, lambda: site, **kw)
+
+
+def test_a_finished_unit_replays_without_running(journal: Journal) -> None:
+    first = make_run(journal)
+    assert first.run(first.name("model", "d1", "a model request"), lambda: "answer") == "answer"
+    resumed = make_run(journal)
+    calls = []
+    unit = resumed.name("model", "d1", "a model request")
+    assert resumed.run(unit, lambda: calls.append(1) or "other") == "answer"
+    assert calls == [] and resumed.counts.replayed == 1
+
+
+def test_a_changed_request_stops_a_strict_run_and_runs_live_in_a_lenient_one(journal: Journal) -> None:
+    first = make_run(journal)
+    first.run(first.name("model", "d1", "a model request"), lambda: "old")
+    strict = make_run(journal)
+    with pytest.raises(Divergence, match="differs from the request"):
+        strict.run(strict.name("model", "d2", "a model request"), lambda: "new")
+    lenient = make_run(journal, divergence="lenient")
+    assert lenient.run(lenient.name("model", "d2", "a model request"), lambda: "new") == "new"
+    assert journal.units("r")["model:s#0"].digest == "d2"
+
+
+def test_an_interrupted_tool_reruns_with_a_warning(journal: Journal, capsys: pytest.CaptureFixture[str]) -> None:
+    journal.put_unit("r", "tool:s:c1", RecordedUnit("tool", "started", "d", None, "tool t()")).result()
+    run = make_run(journal)
+    assert run.run(run.name("tool", "d", "tool t()", call_id="c1"), lambda: "ok") == "ok"
+    assert "tool t() started in an earlier attempt and never finished" in capsys.readouterr().err
+    assert run.counts.rerun_interrupted == 1
+
+
+def test_ask_stops_an_interrupted_tool_unless_confirmed(journal: Journal) -> None:
+    journal.put_unit("r", "tool:s:c1", RecordedUnit("tool", "started", "d", None, "tool t()")).result()
+    refused = make_run(journal, interrupted_tools="ask", confirm=lambda question: False)
+    with pytest.raises(UnknownOutcome, match="its outcome is unknown"):
+        refused.run(refused.name("tool", "d", "tool t()", call_id="c1"), lambda: "ok")
+    no_terminal = make_run(journal, interrupted_tools="ask")  # pytest's stdin is not a TTY
+    with pytest.raises(UnknownOutcome):
+        no_terminal.run(no_terminal.name("tool", "d", "tool t()", call_id="c1"), lambda: "ok")
+    confirmed = make_run(journal, interrupted_tools="ask", confirm=lambda question: True)
+    assert confirmed.run(confirmed.name("tool", "d", "tool t()", call_id="c1"), lambda: "ok") == "ok"
+
+
+def test_a_tool_that_raises_forgets_its_start(journal: Journal) -> None:
+    run = make_run(journal)
+
+    def fail() -> str:
+        raise ValueError("bad input")
+
+    with pytest.raises(ValueError):
+        run.run(run.name("tool", "d", "tool t()", call_id="c1"), fail)
+    assert journal.units("r") == {}
+
+
+@pytest.mark.parametrize("stop", [KeyboardInterrupt, asyncio.CancelledError])
+def test_a_tool_stopped_by_ctrl_c_or_cancellation_keeps_its_start(journal: Journal, stop: type[BaseException]) -> None:
+    run = make_run(journal)
+
+    async def interrupted() -> str:
+        raise stop()
+
+    with pytest.raises(stop):
+        asyncio.run(run.arun(run.name("tool", "d", "tool t()", call_id="c1"), interrupted))
+    assert journal.units("r")["tool:s:c1"].status == "started"
+
+
+def test_sequential_requests_from_one_site_are_numbered(journal: Journal) -> None:
+    run = make_run(journal)
+    for i in range(3):
+        run.run(run.name("model", f"d{i}", "a model request"), lambda i=i: str(i))
+    assert sorted(journal.units("r")) == ["model:s#0", "model:s#1", "model:s#2"]
+
+
+def test_concurrent_requests_from_one_site_are_refused(journal: Journal) -> None:
+    run = make_run(journal)
+    inside, release = threading.Event(), threading.Event()
+
+    def slow() -> str:
+        inside.set()
+        release.wait(5)
+        return "slow"
+
+    first = threading.Thread(target=lambda: run.run(run.name("model", "d0", "a model request"), slow))
+    first.start()
+    inside.wait(5)
+    with pytest.raises(ConcurrentRepeat, match="same Kedi statement"):
+        run.name("model", "d1", "a model request")
+    release.set()
+    first.join()
+    # Tool calls with ids from one response may run together.
+    a = run.name("tool", "d", "tool t()", call_id="c1")
+    b = run.name("tool", "d", "tool t()", call_id="c2")
+    assert a.key != b.key

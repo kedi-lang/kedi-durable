@@ -1,0 +1,169 @@
+"""Crash a real Kedi run at chosen points, resume it, and count what was sent again.
+
+The base program makes three model requests (hi, a tool call, the final typed answer) and one tool
+effect. Each test runs it in a subprocess that dies at a crash point, then resumes the same run ID.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import time
+
+import pytest
+
+from conftest import HARNESS, Harness
+
+ADAPTERS = ["pydantic", "langchain"]
+RESULT = "hi / sunny / 21"
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+@pytest.mark.parametrize(
+    ("crash", "live_on_resume", "effects", "warns"),
+    [
+        ("tool_before_effect", ["final"], 1, True),
+        ("tool_after_effect", ["final"], 2, True),
+        ("after_tool_checkpoint", ["final"], 1, False),
+        ("between_calls", ["tool_call", "final"], 1, False),
+    ],
+)
+def test_a_crashed_run_resumes_sending_only_what_it_had_not_finished(
+    harness: Harness, adapter: str, crash: str, live_on_resume: list[str], effects: int, warns: bool
+) -> None:
+    crashed = harness.run(adapter, "base", CRASH=crash)
+    assert crashed.returncode == 17 and not crashed.outcome
+    resumed = harness.run(adapter, "base", PHASE="resume")
+    assert resumed.outcome.get("result") == RESULT, resumed.outcome
+    assert resumed.outcome["resumed"] is True
+    assert harness.requests("resume") == live_on_resume
+    assert len(harness.effects()) == effects
+    assert ("started in an earlier attempt and never finished" in resumed.stderr) is warns
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_a_finished_run_replays_everything(harness: Harness, adapter: str) -> None:
+    assert harness.run(adapter, "base").outcome["result"] == RESULT
+    again = harness.run(adapter, "base", PHASE="again")
+    assert again.outcome["result"] == RESULT
+    assert again.outcome["live"] == 0 and harness.requests("again") == []
+    assert len(harness.effects()) == 1
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_direct_mode_requests_are_units_too(harness: Harness, adapter: str) -> None:
+    crashed = harness.run(adapter, "plain", MODE="direct", CRASH="fruit")
+    assert crashed.returncode == 17
+    resumed = harness.run(adapter, "plain", MODE="direct", PHASE="resume")
+    assert resumed.outcome.get("result") == "hi / fig-Oslo-resume", resumed.outcome
+    assert harness.requests("resume") == ["fruit"]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_ask_without_a_terminal_stops_at_an_interrupted_tool(harness: Harness, adapter: str) -> None:
+    harness.run(adapter, "base", CRASH="tool_before_effect")
+    asked = harness.run(adapter, "base", PHASE="ask", POLICY="ask")
+    assert "UnknownOutcome" in asked.outcome.get("error", ""), asked.outcome
+    assert harness.effects() == []
+    rerun = harness.run(adapter, "base", PHASE="rerun")
+    assert rerun.outcome.get("result") == RESULT
+    assert len(harness.effects()) == 1
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_an_edited_program_stops_a_strict_resume(harness: Harness, adapter: str) -> None:
+    harness.run(adapter, "base", CRASH="after_tool_checkpoint")
+    edited = harness.run(adapter, "edit", PHASE="edited")
+    assert "ProgramChanged" in edited.outcome.get("error", ""), edited.outcome
+    assert harness.requests("edited") == []
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_a_lenient_resume_runs_only_the_changed_requests_live(harness: Harness, adapter: str) -> None:
+    harness.run(adapter, "base")
+    edited = harness.run(adapter, "edit", PHASE="edited", DIVERGENCE="lenient")
+    assert edited.outcome.get("result") == RESULT, edited.outcome
+    # "Say hi" is unchanged and replays; the Izmir question and what follows it run live.
+    assert harness.requests("edited") == ["tool_call", "final"]
+    assert [e["city"] for e in harness.effects()] == ["Ankara", "Izmir"]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_a_line_inserted_above_shifts_every_later_unit(harness: Harness, adapter: str) -> None:
+    """Units are keyed by source offsets. Strict mode stops at the changed program; lenient mode
+    runs every unit below the insertion live (documented)."""
+    harness.run(adapter, "base")
+    strict = harness.run(adapter, "shifted", PHASE="strict")
+    assert "ProgramChanged" in strict.outcome.get("error", "")
+    lenient = harness.run(adapter, "shifted", PHASE="lenient", DIVERGENCE="lenient")
+    assert lenient.outcome.get("result") == RESULT
+    assert harness.requests("lenient") == ["hi", "tool_call", "final"]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_a_request_that_changes_between_attempts_is_a_divergence(harness: Harness, adapter: str) -> None:
+    """The program is unchanged, but a prompt reads the clock: the resumed request differs."""
+    harness.run(adapter, "clock", MODE="direct", CRASH="fruit")
+    resumed = harness.run(adapter, "clock", MODE="direct", PHASE="resume")
+    assert "Divergence" in resumed.outcome.get("error", ""), resumed.outcome
+    assert harness.requests("resume") == []
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_two_sites_with_the_same_prompt_keep_their_own_answers(harness: Harness, adapter: str) -> None:
+    """x and y send byte-identical requests in parallel. y dies in flight; on resume x keeps its
+    recorded answer and only y runs live. A key by request content would hand y x's answer."""
+    crashed = harness.run(adapter, "parallel_same", MODE="direct", CRASH="parallel_same_y")
+    assert crashed.returncode == 17
+    resumed = harness.run(adapter, "parallel_same", MODE="direct", PHASE="resume")
+    x, y = resumed.outcome["result"].split(" / ")
+    assert x.startswith("apple-run-") and y.startswith("apple-resume-"), resumed.outcome
+    assert harness.requests("resume") == ["fruit"]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_loop_iterations_of_one_site_are_numbered(harness: Harness, adapter: str) -> None:
+    crashed = harness.run(adapter, "loop", MODE="direct", CRASH="loop_second")
+    assert crashed.returncode == 17
+    resumed = harness.run(adapter, "loop", MODE="direct", PHASE="resume")
+    assert resumed.outcome.get("result") == "fig-Oslo-run / fig-Lima-resume", resumed.outcome
+    assert harness.requests("resume") == ["fruit"]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_two_tool_calls_from_one_response_are_keyed_by_their_call_ids(harness: Harness, adapter: str) -> None:
+    crashed = harness.run(adapter, "two_tools", CRASH="second_tool")
+    assert crashed.returncode == 17
+    resumed = harness.run(adapter, "two_tools", PHASE="resume")
+    assert resumed.outcome.get("result") == "both recorded", resumed.outcome
+    ids = [e["id"] for e in harness.effects()]
+    assert ids.count(1) == 1, ids  # finished before the crash: replayed, not run again
+    assert ids.count(2) == 2, ids  # in flight at the crash: run again, with a warning
+    assert 'record({"id": 2, "usage": "a"})' in resumed.stderr
+
+
+def test_a_second_process_on_a_running_run_fails_fast(harness: Harness) -> None:
+    import os
+
+    from conftest import SRC
+
+    env = {**os.environ, "PYTHONPATH": str(SRC), "SLOW": "20", "MODE": "direct", "PHASE": "owner"}
+    owner = subprocess.Popen(
+        [sys.executable, str(HARNESS), "pydantic", "plain", str(harness.state), "r1"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not harness.events("owner", "slow"):
+            assert time.monotonic() < deadline and owner.poll() is None
+            time.sleep(0.1)
+        started = time.monotonic()
+        second = harness.run("pydantic", "plain", MODE="direct", PHASE="second")
+        assert "RunInUse" in second.outcome.get("error", ""), second.outcome
+        assert time.monotonic() - started < 30
+        assert harness.requests("second") == []
+    finally:
+        owner.kill()
+        owner.wait()
