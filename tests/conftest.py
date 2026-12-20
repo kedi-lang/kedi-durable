@@ -26,7 +26,12 @@ class Harness:
     state: Path
 
     def run(self, adapter: str, variant: str, run_id: str = "r1", **env: str) -> Attempt:
-        full_env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(SRC), os.environ.get("PYTHONPATH", "")]))}
+        full_env = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(
+                filter(None, [str(SRC), os.environ.get("PYTHONPATH", "")])
+            ),
+        }
         full_env.update(env)
         proc = subprocess.run(
             [sys.executable, str(HARNESS), adapter, variant, str(self.state), run_id],

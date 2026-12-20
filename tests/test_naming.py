@@ -2,7 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_core import to_jsonable_python
 
 from kedi_durable.naming import (
@@ -40,9 +47,21 @@ def test_tool_arguments_named_like_volatile_fields_stay_in_the_digest() -> None:
     def history(record_id: int, usage: str, timestamp: str) -> list:
         return [
             ModelResponse(
-                parts=[ToolCallPart("record", {"id": record_id, "usage": usage, "timestamp": timestamp}, tool_call_id="c1")]
+                parts=[
+                    ToolCallPart(
+                        "record",
+                        {"id": record_id, "usage": usage, "timestamp": timestamp},
+                        tool_call_id="c1",
+                    )
+                ]
             ),
-            ModelRequest(parts=[ToolReturnPart("record", {"id": record_id, "metadata": usage}, tool_call_id="c1")]),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        "record", {"id": record_id, "metadata": usage}, tool_call_id="c1"
+                    )
+                ]
+            ),
         ]
 
     base = pydantic_digest(history(1, "a", "t"))

@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 # Pydantic AI 2.81 message schema: fields that change between two sends of the same request.
 _PYDANTIC_REQUEST_MESSAGE_DROP = frozenset(

@@ -23,7 +23,9 @@ from kedi_durable.store import Journal
         ("[speech: Audio] << Say hello\n= <speech>\n", "Audio"),
     ],
 )
-def test_programs_using_what_is_not_durable_are_refused_before_any_request(source: str, what: str) -> None:
+def test_programs_using_what_is_not_durable_are_refused_before_any_request(
+    source: str, what: str
+) -> None:
     with pytest.raises(DurableError, match="not durable yet") as info:
         refuse_unsupported(Path("p.kedi"), [source])
     assert what in str(info.value)
@@ -61,6 +63,14 @@ def test_a_direct_mode_tool_call_is_refused_at_the_hook() -> None:
 
     durable = SimpleNamespace(name=lambda *a, **k: None)
     hook = DurableHook(lambda: durable)  # type: ignore[arg-type,return-value]
-    call = SimpleNamespace(mode="direct", name="get_weather", adapter="pydantic", args={}, frames=(), call_id=None, risk="read_only")
+    call = SimpleNamespace(
+        mode="direct",
+        name="get_weather",
+        adapter="pydantic",
+        args={},
+        frames=(),
+        call_id=None,
+        risk="read_only",
+    )
     with pytest.raises(DurableError, match="direct-mode @ call to get_weather"):
         hook.tool_call_sync(call, lambda: None)

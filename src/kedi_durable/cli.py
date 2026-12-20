@@ -1,8 +1,8 @@
 """``kedi-durable``: run a Kedi program durably, and inspect the journal.
 
-    kedi-durable run PROGRAM --run-id ID [--interrupted-tools rerun|ask] [--lenient]
-    kedi-durable list
-    kedi-durable show ID
+kedi-durable run PROGRAM --run-id ID [--interrupted-tools rerun|ask] [--lenient]
+kedi-durable list
+kedi-durable show ID
 """
 
 from __future__ import annotations
@@ -65,7 +65,11 @@ def main(argv: list[str] | None = None) -> int:
         counts = outcome.counts
         print(
             f"kedi-durable: run {outcome.run_id}: {counts.replayed} replayed, {counts.live} live"
-            + (f", {counts.rerun_interrupted} interrupted tools run again" if counts.rerun_interrupted else ""),
+            + (
+                f", {counts.rerun_interrupted} interrupted tools run again"
+                if counts.rerun_interrupted
+                else ""
+            ),
             file=sys.stderr,
         )
         return 0
