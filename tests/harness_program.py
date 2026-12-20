@@ -70,6 +70,13 @@ def file_report(city: str) -> str:
     return f"filed {city}"
 
 
+@kedi.tool(risk="read_only")
+def flaky(city: str) -> str:
+    """Look up a city, and fail the way a model reads (an effect the tests count)."""
+    log("effect", tool="flaky", city=city)
+    raise LookupError(f"no record for {city}")
+
+
 def reset_workdir() -> str:
     """Empty the work folder (a Python effect outside the program)."""
     log("effect", tool="reset_workdir")
@@ -248,6 +255,12 @@ SOURCES = {
         "[f] << Name a fruit for Oslo, after <`len(tags)`>\n`tags.discard('alpha')`\n"
         "= <`sorted(tags)`> / <f>\n"
     ),
+    # An agent's tool fails with an error the model reads, and the run goes on.
+    "failing_tool": (
+        "```\nfrom harness_tools import flaky\n```\n~Weather(summary: str, temp: int)\n"
+        "> use: flaky\n[w: Weather] << Weather via flaky for Ankara?\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
+    ),
     "generator": TOOLS
     + "[n: int] = `0`\n> loop [x]: `(i for i in range(2))`:\n  `n += 1`\n= <n>\n",
     "python_block": (
@@ -284,6 +297,8 @@ def reply_kind(user_text: str, has_tool_return: bool) -> str:
 
 
 def tool_for(user_text: str) -> str:
+    if "flaky" in user_text:
+        return "flaky"
     if "Note" in user_text:
         return "note"
     return "file_report" if "report" in user_text else "lookup"
@@ -434,7 +449,8 @@ def langchain_adapter() -> Any:
             last_human = max(i for i, m in enumerate(messages) if isinstance(m, HumanMessage))
             user_text = str(messages[last_human].content)
             tool_return = any(
-                isinstance(m, ToolMessage) and m.name in ("lookup", "record", "file_report", "note")
+                isinstance(m, ToolMessage)
+                and m.name in ("lookup", "record", "file_report", "note", "flaky")
                 for m in messages[last_human + 1 :]
             )
             kind = reply_kind(user_text, tool_return)
@@ -444,6 +460,7 @@ def langchain_adapter() -> Any:
                 "record",
                 "file_report",
                 "note",
+                "flaky",
                 "read_artifact",
                 "search_artifacts",
                 "release_artifact",

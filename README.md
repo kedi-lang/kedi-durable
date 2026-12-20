@@ -36,6 +36,9 @@ pass `journal=` (or `--journal`).
 
 - **Units:** a unit is one model request, one tool call, or one Python execution in the program
   body. Each one is recorded once it finishes. A tool's start is recorded before its body runs.
+- **Tool calls** record their value, or the error the model read in its place (a `LookupError`
+  the model can correct), and how many attempts they made. A replayed call charges those attempts
+  against `tool_attempt_limit`, as a replayed request counts against `request_limit`.
 - **Python** is a unit wherever the program body runs it: an inline expression (a template's
   `` <`…`> ``, `` [x] = `…` ``, a condition, a loop's values), a value block, a statement run
   for its effects, and a directive's value (`> model:`, `> effort:`, `> settings:` and its kin,
@@ -151,8 +154,6 @@ Known gaps:
   not `ProgramChanged`.
 - **State outside the program's bindings** (a prelude-level dict a helper changes) is not
   recorded, and a replayed unit leaves it as the rerun prelude made it.
-- **Tool attempts:** the `tool_attempt_limit` budget is not checked across a resume yet. The
-  request budget is: a replayed request counts.
 
 ## How it connects to Kedi
 

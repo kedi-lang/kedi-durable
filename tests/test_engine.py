@@ -296,3 +296,52 @@ def test_kedi_inside_a_tool_that_is_not_a_procedure_stops_the_first_attempt(
 
     with pytest.raises(DurableError, match="is not a Kedi procedure"):
         run.run(run.name("tool", "dt", "tool t()", call_id="c1", site="s"), tool)
+
+
+def test_a_replayed_tool_call_charges_the_attempts_it_made(tmp_path: Path) -> None:
+    """A tool call that made two attempts (a body retry) records them; its replay charges two
+    against the run's `tool_attempt_limit`, as running it did."""
+    from types import SimpleNamespace
+
+    from kedi.run_budget import RunBudget, RunBudgetExceeded, admit_run_operation, run_budget_scope
+    from kedi.errors import KediTraceFrame
+
+    from kedi_durable.hooks import DurableHook
+
+    call = SimpleNamespace(
+        mode="agent",
+        name="lookup",
+        adapter="pydantic",
+        args={"city": "Ankara"},
+        frames=(KediTraceFrame(kind="template", label="raw invoke w"),),
+        call_id="c1",
+        risk="read_only",
+        procedure=False,
+    )
+
+    def twice() -> str:
+        admit_run_operation("tool_attempt")
+        admit_run_operation("tool_attempt")
+        return "sunny"
+
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        _, recorded = journal.claim_run(
+            "r", program="p", program_digest="d", identity="{}", policy="rerun"
+        )
+        first = DurableRun(journal, "r", recorded, lambda: "site")
+        with run_budget_scope(RunBudget(tool_attempt_limit=5)) as ledger:
+            assert DurableHook(lambda: first).tool_call_sync(call, twice) == "sunny"
+            assert ledger.spent("tool_attempt") == 2
+        _, recorded = journal.claim_run(
+            "r", program="p", program_digest="d", identity="{}", policy="rerun"
+        )
+        again = DurableRun(journal, "r", recorded, lambda: "site")
+        with run_budget_scope(RunBudget(tool_attempt_limit=5)) as ledger:
+            assert DurableHook(lambda: again).tool_call_sync(call, lambda: "not run") == "sunny"
+            assert ledger.spent("tool_attempt") == 2
+        _, recorded = journal.claim_run(
+            "r", program="p", program_digest="d", identity="{}", policy="rerun"
+        )
+        tight = DurableRun(journal, "r", recorded, lambda: "site")
+        with run_budget_scope(RunBudget(tool_attempt_limit=1)), pytest.raises(RunBudgetExceeded):
+            DurableHook(lambda: tight).tool_call_sync(call, lambda: "not run")

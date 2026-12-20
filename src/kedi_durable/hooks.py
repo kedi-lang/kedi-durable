@@ -14,9 +14,11 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, cast
 
 from pydantic import TypeAdapter
+from pydantic_ai.exceptions import ToolRetryError
 from pydantic_ai.messages import ModelResponse
 from pydantic_core import to_jsonable_python
 
@@ -25,6 +27,20 @@ from .engine import Divergence, DurableError, DurableRun
 from .naming import call_path, canonical_langchain_messages, canonical_pydantic_messages, digest_of
 
 _RESPONSE = TypeAdapter(ModelResponse)
+
+
+@dataclass
+class _Outcome:
+    """How a tool call ended: a value, or an error the model reads as its result."""
+
+    value: Any = None
+    retry: ToolRetryError | None = None
+
+
+def _durability() -> Any:
+    from kedi import _durability
+
+    return _durability
 
 
 def streamed_refusal() -> DurableError:
@@ -301,28 +317,63 @@ class DurableHook:
         if run is None:
             return await send()
         unit = self._tool_unit(run, call)
-        live: list[Any] = []
+        live: list[_Outcome] = []
 
         async def execute() -> bytes:
-            live.append(await send())
-            return codec.dumps(live[0], self._runtime, what=unit.label)
+            with _durability()._counting_tool_attempts() as attempts:
+                try:
+                    outcome = _Outcome(value=await send())
+                except ToolRetryError as error:
+                    outcome = _Outcome(retry=error)
+            live.append(outcome)
+            return self._tool_record(outcome, attempts[0], unit.label)
 
         payload = await run.arun(unit, execute)
-        return live[0] if live else codec.loads(payload, self._runtime)
+        return self._tool_outcome(live, payload)
 
     def tool_call_sync(self, call: Any, send: Any) -> Any:
         run = self._active()
         if run is None:
             return send()
         unit = self._tool_unit(run, call)
-        live: list[Any] = []
+        live: list[_Outcome] = []
 
         def execute() -> bytes:
-            live.append(send())
-            return codec.dumps(live[0], self._runtime, what=unit.label)
+            with _durability()._counting_tool_attempts() as attempts:
+                try:
+                    outcome = _Outcome(value=send())
+                except ToolRetryError as error:
+                    outcome = _Outcome(retry=error)
+            live.append(outcome)
+            return self._tool_record(outcome, attempts[0], unit.label)
 
         payload = run.run(unit, execute)
-        return live[0] if live else codec.loads(payload, self._runtime)
+        return self._tool_outcome(live, payload)
+
+    def _tool_record(self, outcome: _Outcome, attempts: int, label: str) -> bytes:
+        """A tool call's record: its value, or the error the model reads instead (a failed
+        attempt Pydantic AI hands back to the model), and how many attempts it made."""
+        if outcome.retry is not None:
+            record = {"retry": outcome.retry.tool_retry, "attempts": attempts}
+        else:
+            record = {"value": outcome.value, "attempts": attempts}
+        return codec.dumps(record, self._runtime, what=label)
+
+    def _tool_outcome(self, live: list[_Outcome], payload: bytes) -> Any:
+        if live:
+            outcome = live[0]
+        else:
+            # Replayed: the attempts it made count against the run's budget again.
+            record = codec.loads(payload, self._runtime)
+            _durability()._admit_tool_attempts(record["attempts"])
+            outcome = (
+                _Outcome(retry=ToolRetryError(record["retry"]))
+                if "retry" in record
+                else _Outcome(value=record["value"])
+            )
+        if outcome.retry is not None:
+            raise outcome.retry
+        return outcome.value
 
     def python(self, python: Any, execute: Any) -> Any:
         """One Python execution as a unit: run it and record what it returned and what it left in

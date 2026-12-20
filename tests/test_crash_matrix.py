@@ -253,3 +253,17 @@ def test_a_resume_does_not_reset_the_request_budget(
         or "limit" in resumed.outcome.get("error", "").lower()
     ), resumed.outcome
     assert harness.requests("resume") == ["fruit"]  # b only; c is refused before it is sent
+
+
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
+def test_a_tool_error_the_model_read_replays_and_the_tool_does_not_run_again(
+    harness: Harness, adapter: str
+) -> None:
+    """The tool raises `LookupError`; the model reads the error and the run goes on. Pydantic AI
+    hands the error back as an exception, which a resume used to take for an unfinished call."""
+    crashed = harness.run(adapter, "failing_tool", CRASH="fruit")
+    assert crashed.returncode == 17
+    resumed = harness.run(adapter, "failing_tool", PHASE="resume")
+    assert resumed.outcome.get("result") == "21 / fig-Oslo-resume", resumed.outcome
+    assert [e["phase"] for e in harness.effects() if e["tool"] == "flaky"] == ["run"]
+    assert harness.requests("resume") == ["fruit"]
