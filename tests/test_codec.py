@@ -58,8 +58,12 @@ def test_a_value_pickle_cannot_write_names_the_unit() -> None:
     with pytest.raises(codec.Unrecordable, match="Python at line 4 left a value"):
         codec.dumps((i for i in range(2)), Runtime({}), what="Python at line 4")
     stray = program_classes()["Point"]
-    with pytest.raises(codec.Unrecordable, match="cannot record"):
+    with pytest.raises(codec.Unrecordable, match="line 5 left a value .* the class 'Point' has no"):
         codec.dumps(stray(1), Runtime({}), what="Python at line 5")
+    unnamed = eval("lambda call: True", {"__builtins__": {}})
+    assert unnamed.__module__ is None
+    with pytest.raises(codec.Unrecordable, match="the function '<lambda>' has no name"):
+        codec.dumps(unnamed, Runtime({}), what="Python at line 6")
 
 
 def test_a_class_the_program_no_longer_defines_is_refused_on_load() -> None:
@@ -80,6 +84,11 @@ def test_a_pending_promise_is_left_alone_by_a_snapshot_and_resolved_in_a_record(
     assert codec.loads(codec.dumps([promise], Runtime({}), what="x"), Runtime({})) == ["hi"]
     assert codec.snapshot("text", Runtime({})) is codec.SKIP
     assert codec.snapshot([1], Runtime({})) == codec.snapshot([1], Runtime({}))
+    # A state is told for an immutable value too, and not for one that holds a pending promise.
+    assert codec.state("text", Runtime({})) == codec.state("text", Runtime({}))
+    assert codec.state("text", Runtime({})) != codec.state("other", Runtime({}))
+    pending: Future[Any] = Future()
+    assert codec.state([KediPromise(pending, "a")], Runtime({})) is None
 
 
 def test_a_record_keeps_assignments_changes_and_shared_objects() -> None:
@@ -91,6 +100,8 @@ def test_a_record_keeps_assignments_changes_and_shared_objects() -> None:
     after = {"out": shared, "y": 2, "keep": other, "b": other}  # and it ran `b = keep`
     record = _python_record(before, snapshots, other, after, None)
     assert record["rebound"] == {"y": 2}
+    # What each assigned binding held before: 1, and None.
+    assert record["rebound_from"] == {"y": codec.state(1, None), "b": codec.state(None, None)}
     assert record["shared"] == {"b": "keep"}  # assigned an object "keep" holds: kept by name
     assert record["changed"] == {"out": ["a", "b"]}
     assert record["result"] is None and record["result_alias"] == "keep"
@@ -194,6 +205,42 @@ def test_a_change_replayed_onto_another_state_stops_the_run(tmp_path: Any) -> No
         target = state["out"]
         hook.python(FakePython(state, "out.append(1)", replay_from_empty), lambda: None)
         assert state["out"] is target and target == [1]  # changed in place, not rebound
+
+
+def test_an_assignment_replayed_over_another_value_stops_the_run(tmp_path: Any) -> None:
+    """Two units assign one variable. Replayed in another order, the later one's value would be
+    overwritten by the earlier one's with no error: each assignment replays only over the value
+    it was made over."""
+    from kedi_durable.engine import Divergence, DurableRun
+    from kedi_durable.store import Journal
+
+    def claim(journal: Journal) -> DurableRun:
+        _, recorded = journal.claim_run(
+            "r", program="p", program_digest="d", identity="{}", policy="rerun"
+        )
+        return DurableRun(journal, "r", recorded, lambda: "s")
+
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        first = claim(journal)
+        hook = DurableHook(lambda: first)
+        bindings: dict[str, Any] = {"n": 0, "out": ["a"]}
+
+        def assign() -> None:
+            bindings.update(n=1, out=["a", "b"])
+
+        hook.python(FakePython(bindings, "n = n + 1; out = out + ['b']", first), assign)
+        first._flushed() and first._flushed().result()
+        for other in ({"n": 5, "out": ["a"]}, {"n": 0, "out": ["z"]}, {"out": ["a"]}):
+            resumed = claim(journal)
+            hook = DurableHook(lambda resumed=resumed: resumed)
+            with pytest.raises(Divergence, match="is not in the state it assigned it from"):
+                hook.python(FakePython(dict(other), "n = n + 1; out = out + ['b']", resumed), None)
+        resumed = claim(journal)
+        state: dict[str, Any] = {"n": 0, "out": ["a"]}
+        DurableHook(lambda: resumed).python(
+            FakePython(state, "n = n + 1; out = out + ['b']", resumed), None
+        )
+        assert state == {"n": 1, "out": ["a", "b"]}
 
 
 def test_a_change_to_a_value_that_refers_to_itself_is_seen() -> None:

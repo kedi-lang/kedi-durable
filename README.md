@@ -49,8 +49,9 @@ pass `journal=` (or `--journal`).
   program's own classes and functions (a `~Type`, a class from the prelude) are written by name
   and looked up in the program again. A value pickle cannot write (a generator, an open
   connection) stops the first attempt, naming the statement: keep it in the prelude, or make it
-  data (`list(...)`). A `~Type` the run cannot find by name (private to an imported module) is
-  refused the same way. A journal holds pickles: load only journals you wrote.
+  data (`list(...)`). A class or function the run cannot find by name (a lambda, a `~Type`
+  private to an imported module) is refused the same way. A journal holds pickles: load only
+  journals you wrote.
 - **How units are named:** by the Kedi statement that made them (its call path in the source,
   through imported modules too), and by the loop iteration they ran in, so two statements that
   send the same request keep their own answers, and iterations in flight at once keep theirs.
@@ -64,10 +65,11 @@ pass `journal=` (or `--journal`).
     real.
   - A Python tool inside which Kedi runs a unit (it calls a procedure) stops the first attempt:
     replaying it would run its own code again.
-- **Order:** map continuations run one after another in source order in a durable run, so their
-  changes to shared values are made, and replayed, in one order. Before a change in place
-  replays, the value must be in the state the change was made from; otherwise the run stops with
-  `Divergence` instead of losing a change.
+- **Order:** map continuations run one after another in source order in a durable run, so
+  what they write to shared values is written, and replayed, in one order. A request inside a
+  map body therefore runs one at a time; requests in the loop body stay parallel. Before a write
+  replays (a change in place, or an assignment), the value must be in the state the write found
+  it in; otherwise the run stops with `Divergence` instead of losing a write.
 - **Direct and agent mode** are both covered, on the Pydantic AI and LangChain adapters.
 
 What runs on every attempt is what rebuilds the program in memory: the prelude, type
@@ -87,6 +89,11 @@ directive value that empties a folder empties it again.
   class the prelude changed: the strict run stops with `Divergence`, and no other unit runs or
   replays after it. When lenient, the unit runs live, and so does every unit recorded after it,
   since it may have been built from it.
+  - A request is the same request only when it is written for the same model with the same
+    settings: an answer one model gave is not replayed for a request another model would get.
+  - A request a `> fallback:` model served is recorded as written for the first model, and
+    replays when the first model is asked again. If Kedi had to adapt the request for the
+    fallback, the two differ and the resume stops.
 - **A tool or Python started and never finished:** its outcome is unknown.
   - `interrupted_tools="rerun"` (the default) runs it again with a warning.
   - `"ask"` asks on a terminal. Without a terminal it stops with `UnknownOutcome`.
@@ -119,6 +126,9 @@ Refused when it happens:
 Known gaps:
 - **Decision models** (`decide`): their requests are refused.
 - **Approvals:** a decision is not recorded, so an approval may be asked again on resume.
+- **Tool calls at the same time:** two calls of a tool that is a Kedi procedure, made by one
+  model response, run together. If both write one value, a resume may replay the writes in
+  another order, and then stops with `Divergence`.
 - **Shared objects:** an object two bindings share stays shared on replay when one was assigned
   from the other, or when the code changed it in place. Sharing deeper inside values recorded by
   different units is not kept: a value Python took out of another (`` `report.sections` ``)
@@ -132,7 +142,8 @@ Known gaps:
 
 Kedi's `durable-execution` branch has a private hook, `kedi._durability`. It hands this package
 the following, with the trace frames of the Kedi statement that made each one:
-- every model request (direct and agent mode, Pydantic AI and LangChain, decision models);
+- every model request (direct and agent mode, Pydantic AI and LangChain, decision models), with
+  the model the program wrote it for and, on LangChain, the settings Kedi gives that model;
 - every tool call (an agent's, and a direct-mode `@` call), with its declared risk;
 - every Python execution in the program body, with the program bindings it can change and a way
   to write recorded values back;

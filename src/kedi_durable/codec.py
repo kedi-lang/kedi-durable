@@ -94,13 +94,19 @@ class _Pickler(pickle.Pickler):
         if self._names is None:
             self._names = _program_names(self._runtime)
         found = self._names.get(id(obj))
-        if found is None and getattr(obj, "__module__", "").startswith(_SYNTHETIC_MODULE):
+        if found is not None:
+            return found
+        if (getattr(obj, "__module__", None) or "").startswith(_SYNTHETIC_MODULE):
             # Pickle would name its module, which only this process has.
             raise Unrecordable(
                 f"the Kedi type {obj.__qualname__!r} is not bound by that name where the run "
                 "can find it again (a type private to an imported module?); export it"
             )
-        return found
+        kind = "class" if isinstance(obj, type) else "function"
+        raise Unrecordable(
+            f"the {kind} {obj.__qualname__!r} has no name the run can find it by again (a lambda, "
+            "or one defined inside a function or a Python block?); define it in the prelude"
+        )
 
     def reducer_override(self, obj: Any) -> Any:
         from kedi.promise import KediPromise, force
@@ -127,8 +133,8 @@ def dumps(value: Any, runtime: Any, *, what: str) -> bytes:
     buffer = io.BytesIO()
     try:
         _Pickler(buffer, runtime, resolve_promises=True).dump(value)
-    except Unrecordable:
-        raise
+    except Unrecordable as error:
+        raise Unrecordable(f"{what} left a value a durable run cannot record: {error}") from error
     except Exception as error:
         raise Unrecordable(
             f"{what} left a value a durable run cannot record ({error}). Keep values like this "
@@ -172,10 +178,19 @@ def _canonical(value: Any, runtime: Any) -> bytes:
 
 
 def snapshot(value: Any, runtime: Any) -> Any:
-    """What a binding holds, to tell later whether code changed it in place, and whether a value
-    is in that state again on replay. Never resolves a promise."""
-    if isinstance(value, IMMUTABLE):
-        return SKIP
+    """What a binding holds, to tell later whether code changed it in place. Never resolves a
+    promise."""
+    return SKIP if isinstance(value, IMMUTABLE) else _contents(value, runtime)
+
+
+def state(value: Any, runtime: Any) -> str | None:
+    """The fingerprint of what ``value`` holds now, to tell on replay whether a binding is in the
+    state a unit found it in. None when that cannot be told (see :data:`OPAQUE`)."""
+    contents = _contents(value, runtime)
+    return None if contents is OPAQUE else fingerprint(contents)
+
+
+def _contents(value: Any, runtime: Any) -> Any:
     try:
         return _canonical(value, runtime)
     except Exception:  # noqa: BLE001 - not picklable, a pending promise, or a cycle

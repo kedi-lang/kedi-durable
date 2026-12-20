@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, cast
 
 from pydantic import TypeAdapter
 from pydantic_ai.messages import ModelResponse
@@ -41,17 +41,34 @@ def _tool_label(name: str, args: Any) -> str:
     return f"tool {name}({text})"
 
 
-# Model request codecs: (digest of the request, encode a response, decode a response) -------
+# Model request codecs: (what the request asks, encode a response, decode a response) -------
+# A request's digest is taken over what it asks and the model it was written for.
 
 
-def _pydantic_digest(payload: dict[str, Any]) -> str:
-    return digest_of(
-        {
-            "messages": canonical_pydantic_messages(to_jsonable_python(payload["messages"])),
-            "parameters": to_jsonable_python(payload["parameters"]),
-            "settings": to_jsonable_python(payload["settings"]),
+def _said(value: Any) -> Any:
+    """``value`` without the entries that say nothing: None, and empty lists and mappings.
+    Requests spell "none" in more than one way (``None``, ``[]``, ``{}``), and a fallback
+    model's request spells it differently from the first model's."""
+    if isinstance(value, dict):
+        kept = {key: _said(item) for key, item in value.items()}
+        return {
+            key: item for key, item in kept.items() if item is not None and item not in ([], {})
         }
-    )
+    if isinstance(value, list):
+        return [_said(item) for item in value]
+    return value
+
+
+def _pydantic_request(payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "messages": canonical_pydantic_messages(to_jsonable_python(payload["messages"])),
+        **_said(
+            {
+                "parameters": to_jsonable_python(payload["parameters"]),
+                "settings": to_jsonable_python(payload["settings"]),
+            }
+        ),
+    }
 
 
 def _pydantic_encode(response: Any) -> str:
@@ -80,20 +97,32 @@ def _schema(value: Any) -> Any:
     return to_jsonable_python(schema, fallback=str)
 
 
-def _langchain_agent_digest(payload: dict[str, Any]) -> str:
+def _langchain_asked(payload: dict[str, Any]) -> dict[str, Any]:
+    """The settings and effort Kedi gives the model. LangChain sets them on the model object, so
+    neither its request nor its messages show them."""
+    return _said(
+        {
+            "settings": to_jsonable_python(
+                payload["settings"], fallback=lambda value: type(value).__name__
+            ),
+            "effort": payload["effort"],
+        }
+    )
+
+
+def _langchain_agent_request(payload: dict[str, Any]) -> dict[str, Any]:
     from langchain_core.messages import messages_to_dict
 
     request = payload["request"]
     tools = [_langchain_tool(t) for t in (request.tools or [])]
     response_format = getattr(request, "response_format", None)
-    return digest_of(
-        {
-            "messages": canonical_langchain_messages(messages_to_dict(request.messages)),
-            "system": str(getattr(request, "system_prompt", "") or ""),
-            "tools": sorted(tools, key=lambda tool: json.dumps(tool, sort_keys=True, default=str)),
-            "response_format": None if response_format is None else _schema(response_format),
-        }
-    )
+    return {
+        "messages": canonical_langchain_messages(messages_to_dict(request.messages)),
+        "system": str(getattr(request, "system_prompt", "") or ""),
+        "tools": sorted(tools, key=lambda tool: json.dumps(tool, sort_keys=True, default=str)),
+        "response_format": None if response_format is None else _schema(response_format),
+        **_langchain_asked(payload),
+    }
 
 
 def _langchain_agent_encode(response: Any) -> str:
@@ -120,18 +149,17 @@ def _langchain_agent_decode(text: str, payload: dict[str, Any]) -> Any:
     return LCResponse(result=messages_from_dict(record["result"]), structured_response=structured)
 
 
-def _langchain_direct_digest(payload: dict[str, Any]) -> str:
+def _langchain_direct_request(payload: dict[str, Any]) -> dict[str, Any]:
     from langchain_core.messages import convert_to_messages, messages_to_dict
 
-    return digest_of(
-        {
-            "messages": canonical_langchain_messages(
-                messages_to_dict(convert_to_messages(payload["messages"]))
-            ),
-            "structured": payload["structured"],
-            "schema": payload.get("schema"),
-        }
-    )
+    return {
+        "messages": canonical_langchain_messages(
+            messages_to_dict(convert_to_messages(payload["messages"]))
+        ),
+        "structured": payload["structured"],
+        "schema": payload["schema"],
+        **_langchain_asked(payload),
+    }
 
 
 def _langchain_direct_encode(response: Any) -> str:
@@ -152,25 +180,26 @@ def _langchain_direct_decode(text: str, payload: dict[str, Any]) -> Any:
 
 
 _MODEL_CODECS: dict[
-    tuple[str, str], tuple[Callable[..., str], Callable[[Any], str], Callable[..., Any]]
+    tuple[str, str],
+    tuple[Callable[[dict[str, Any]], dict[str, Any]], Callable[[Any], str], Callable[..., Any]],
 ] = {
     ("pydantic", "agent"): (
-        _pydantic_digest,
+        _pydantic_request,
         _pydantic_encode,
         _pydantic_decode,
     ),
     ("pydantic", "direct"): (
-        _pydantic_digest,
+        _pydantic_request,
         _pydantic_encode,
         _pydantic_decode,
     ),
     ("langchain", "agent"): (
-        _langchain_agent_digest,
+        _langchain_agent_request,
         _langchain_agent_encode,
         _langchain_agent_decode,
     ),
     ("langchain", "direct"): (
-        _langchain_direct_digest,
+        _langchain_direct_request,
         _langchain_direct_encode,
         _langchain_direct_decode,
     ),
@@ -218,10 +247,11 @@ class DurableHook:
                 "a decision model's request (decide) is not durable yet; "
                 "run the program without durability"
             )
-        digest, encode, decode = _MODEL_CODECS[(request.adapter, request.mode)]
-        unit = run.name(
-            "model", digest(request.payload), "a model request", site=_site(request.frames)
-        )
+        asks, encode, decode = _MODEL_CODECS[(request.adapter, request.mode)]
+        # The model the program wrote the request for, not a fallback that serves it: an answer
+        # recorded for one model is not replayed for a request written for another.
+        digest = digest_of({"model": request.model, **asks(request.payload)})
+        unit = run.name("model", digest, "a model request", site=_site(request.frames))
         return unit, (encode, decode)
 
     async def model_request(self, request: Any, send: Any) -> Any:
@@ -325,16 +355,18 @@ class DurableHook:
             return live[0]
         record = codec.loads(payload, runtime)
         current = python.bindings()
-        for name, expected in record["changed_from"].items():
-            snap = codec.snapshot(current.get(name), runtime)
-            if snap is codec.OPAQUE or snap is codec.SKIP or codec.fingerprint(snap) != expected:
-                raise run.stop(
-                    Divergence(
-                        f"{unit.label} changed {name!r} in place, and on resume {name!r} is not "
-                        "in the state it changed it from: units that change one value replayed "
-                        "in another order than they ran. The run stops rather than lose a change."
+        for did, found in (("changed", "changed_from"), ("assigned", "rebound_from")):
+            for name, expected in record[found].items():
+                if name not in current or codec.state(current[name], runtime) != expected:
+                    raise run.stop(
+                        Divergence(
+                            f"{unit.label} {did} {name!r}, and on resume {name!r} is not in the "
+                            f"state it {did} it from: units that write one value replayed in "
+                            "another order than they ran, or the value comes from something "
+                            "that is not recorded (the prelude) and differs now. The run stops "
+                            "rather than lose a write."
+                        )
                     )
-                )
         # What the code changed in place is changed in place again, so whatever else holds the
         # object (an outer list holding a loop's value) sees it, as it did the first time.
         replaced = {
@@ -420,7 +452,8 @@ def _python_record(
 ) -> dict[str, Any]:
     """What one Python execution did to the program's bindings, and what it returned.
 
-    - ``rebound``: bindings it assigned a new object.
+    - ``rebound``: bindings it assigned a new object, and ``rebound_from`` the fingerprint of
+      what each held before, where that can be told.
     - ``shared``: bindings it assigned an object another binding already held (``b = a``),
       by that binding's name, so they stay one object on replay.
     - ``changed``: bindings it changed in place, with their new contents, and ``changed_from``
@@ -433,6 +466,15 @@ def _python_record(
         for name, value in after.items()
         if name not in before or before[name] is not value
     }
+    rebound_from: dict[str, str] = {}
+    for name in rebound.keys() & before.keys():
+        # A value the code changed in place before assigning over it is told by its snapshot; a
+        # value it never named can only be told when it cannot change (it holds what it held).
+        snap = snapshots.get(name)
+        if isinstance(snap, bytes):
+            rebound_from[name] = codec.fingerprint(snap)
+        elif isinstance(before[name], codec.IMMUTABLE):
+            rebound_from[name] = cast("str", codec.state(before[name], runtime))
     changed: dict[str, Any] = {}
     changed_from: dict[str, str] = {}
     for name, snap in snapshots.items():
@@ -459,6 +501,7 @@ def _python_record(
     result_alias = holder(result)
     return {
         "rebound": {name: value for name, value in rebound.items() if name not in shared},
+        "rebound_from": rebound_from,
         "shared": shared,
         "changed": changed,
         "changed_from": changed_from,

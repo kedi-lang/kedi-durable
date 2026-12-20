@@ -5,8 +5,9 @@ python harness_program.py <adapter> <variant> <state-dir> <run-id>
 Environment:
 - PHASE: a label written into every event.
 - CRASH: none | tool_before_effect | tool_after_effect | after_tool_checkpoint | between_calls |
-  parallel_same_y | loop_second | second_tool | python_block.
+  parallel_same_y | loop_second | second_tool | python_block | after_a.
 - POLICY: rerun | ask. DIVERGENCE: strict | lenient.
+- FAIL_PRIMARY: a reply kind (``hi``) the scripted model always fails with a 503.
 
 The model is scripted and every effect is logged, so the tests can count what was sent again and
 what ran twice. Output: one line, ``OUTCOME {json}``.
@@ -209,6 +210,23 @@ SOURCES = {
     "imported": (
         "> import: helpers\n[r] = <collect(a)>\n[f] << Name a fruit for Oslo, after <r>\n= <r> / <f>\n"
     ),
+    # The model a request is written for is computed, and differs between the attempts.
+    "model_changes": (
+        "```\nimport os\nfrom harness_tools import crash_at\n```\n"
+        "> model: `'test' if os.environ.get('PHASE', 'run') == 'run' else 'openai/gpt-none'`\n"
+        "[a] << Say hi\n`crash_at('after_a' if a else '')`\n= <a>\n"
+    ),
+    # A setting's value is computed, and differs between the attempts.
+    "setting_changes": (
+        "```\nimport os\nfrom harness_tools import lookup\n```\n> settings:\n"
+        "    temperature: `0.1 if os.environ.get('PHASE', 'run') == 'run' else 0.9`\n"
+        "> use: lookup\n[a] << Say hi\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n"
+    ),
+    # The first model fails the first request (FAIL_PRIMARY=hi); the fallback model answers it.
+    "fallback": (
+        "> fallback: test\n> settings:\n    request_retries: 0\n"
+        "[a] << Say hi\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n"
+    ),
     "generator": TOOLS
     + "[n: int] = `0`\n> loop [x]: `(i for i in range(2))`:\n  `n += 1`\n= <n>\n",
     "python_block": (
@@ -271,6 +289,9 @@ class Transient(Exception):
 
 def on_request(kind: str, user_text: str) -> None:
     log("request", reply=kind, text=user_text[:40])
+    if os.environ.get("FAIL_PRIMARY") == kind:
+        log("transient")
+        raise Transient("503 from the scripted provider")
     marker = STATE / "failed-once"
     if (
         os.environ.get("FAIL_ONCE")
@@ -364,6 +385,7 @@ def langchain_adapter() -> Any:
 
     class Scripted(BaseChatModel):
         names: list[str] = []
+        temperature: float = 0.0  # a setting Kedi can give the model
 
         @property
         def _llm_type(self) -> str:
@@ -376,7 +398,7 @@ def langchain_adapter() -> Any:
                 or getattr(t, "__name__", "?")
                 for t in tools
             ]
-            return Scripted(names=names)
+            return Scripted(names=names, temperature=self.temperature)
 
         def _generate(
             self, messages: Any, stop: Any = None, run_manager: Any = None, **kw: Any
