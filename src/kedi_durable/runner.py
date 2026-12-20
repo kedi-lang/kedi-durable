@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .engine import DivergenceMode, DurableError, DurableRun, InterruptedTools, UnitCounts
-from .naming import call_path, program_digest
+from .naming import program_digest
 from .seam import activate, deactivate, install
 from .store import Journal
 
@@ -141,28 +141,16 @@ def _run(
     install()
     import kedi.app as app
 
-    runtime: list[Any] = []
-    original_compile = app.compile_program
-
-    def compile_and_capture(*a: Any, **kw: Any) -> Any:
-        rt = original_compile(*a, **kw)
-        runtime.append(rt)
-        return rt
-
-    def site() -> str:
-        return call_path(runtime[-1].current_trace_frames()) if runtime else ""
-
     durable = DurableRun(
         store,
         run_id,
         recorded,
-        site,
+        lambda: "",  # sites come from the trace frames Kedi hands the hook
         interrupted_tools=policy,
         divergence=divergence,
         confirm=confirm,
     )
     activate(durable)
-    app.compile_program = compile_and_capture
     status, result, error = "failed", None, None
     try:
         from kedi.utils import AttrDict
@@ -182,7 +170,6 @@ def _run(
         status, error = "interrupted", type(exc).__name__
         raise
     finally:
-        app.compile_program = original_compile
         deactivate(durable)
         store.release_run(run_id, status=status, result=result, error=error).result()
     return Outcome(run_id, result or "", before is not None, durable.counts)

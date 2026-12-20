@@ -19,12 +19,20 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
 
 from .store import Journal, RecordedUnit
 
 InterruptedTools = Literal["rerun", "ask"]
+
+_current_unit: ContextVar["Unit | None"] = ContextVar("kedi_durable_current_unit", default=None)
+
+
+def current_unit() -> "Unit | None":
+    """The unit whose call is running in this context (None outside a unit)."""
+    return _current_unit.get()
 DivergenceMode = Literal["strict", "lenient"]
 
 
@@ -57,6 +65,7 @@ class Unit:
     effectful: bool  # a tool: its start is recorded before it runs
     slot: tuple[str, str] | None = None  # (kind, site) while counted by occurrence
     occurrence: int | None = None
+    risk: str | None = None  # a tool's declared risk, when Kedi passes it
 
 
 @dataclass
@@ -85,7 +94,16 @@ class DurableRun:
 
     # Naming ----------------------------------------------------------------------------------
 
-    def name(self, kind: str, digest: str, label: str, *, call_id: str | None = None) -> Unit:
+    def name(
+        self,
+        kind: str,
+        digest: str,
+        label: str,
+        *,
+        call_id: str | None = None,
+        site: str | None = None,
+        risk: str | None = None,
+    ) -> Unit:
         """Name a unit at the current call path.
 
         A tool call with an id (the model's ``tool_call_id``) is keyed by it: the model response
@@ -94,7 +112,8 @@ class DurableRun:
         their call path. Two such units in flight at once from one site would make that
         occurrence depend on timing, so the second is refused.
         """
-        site = self.path()
+        if site is None:
+            site = self.path()
         if call_id is not None:
             key = f"{kind}:{site}:{call_id}"
             with self._lock:
@@ -104,7 +123,7 @@ class DurableRun:
                         "run at the same Kedi statement, so its recorded result would be replayed "
                         "for a different call"
                     )
-            return Unit(kind, key, digest, label, kind == "tool")
+            return Unit(kind, key, digest, label, kind == "tool", risk=risk)
         slot = (kind, site)
         with self._lock:
             if self._in_flight.get(slot):
@@ -116,7 +135,7 @@ class DurableRun:
             n = self._occurrences.get(slot, 0)
             self._occurrences[slot] = n + 1
             self._in_flight[slot] = 1
-        return Unit(kind, f"{kind}:{site}#{n}", digest, label, kind == "tool", slot, n)
+        return Unit(kind, f"{kind}:{site}#{n}", digest, label, kind == "tool", slot, n, risk)
 
     def _settled(self, unit: Unit, *, failed: bool) -> None:
         with self._lock:
@@ -150,6 +169,11 @@ class DurableRun:
 
     def _interrupted(self, unit: Unit) -> None:
         message = f"{unit.label} started in an earlier attempt and never finished"
+        if unit.risk == "read_only":
+            # Running a read-only tool again changes nothing, whatever the policy (P1).
+            print(f"kedi-durable: {message}; it is read-only, running it again", file=sys.stderr, flush=True)
+            self.counts.rerun_interrupted += 1
+            return
         if self.interrupted_tools == "ask":
             confirm = self.confirm
             if confirm is None and sys.stdin is not None and sys.stdin.isatty():
@@ -179,6 +203,7 @@ class DurableRun:
                 return replay.payload or ""
             if unit.effectful:
                 await asyncio.wrap_future(self._record(unit, "started", None))
+            token = _current_unit.set(unit)
             try:
                 payload = await call()
             except Exception:
@@ -188,6 +213,8 @@ class DurableRun:
                 if unit.effectful:
                     await asyncio.wrap_future(self._forget(unit))
                 raise
+            finally:
+                _current_unit.reset(token)
             await asyncio.wrap_future(self._record(unit, "done", payload))
             self.counts.live += 1
             failed = False
@@ -205,12 +232,15 @@ class DurableRun:
                 return replay.payload or ""
             if unit.effectful:
                 self._record(unit, "started", None).result()
+            token = _current_unit.set(unit)
             try:
                 payload = call()
             except Exception:
                 if unit.effectful:
                     self._forget(unit).result()
                 raise
+            finally:
+                _current_unit.reset(token)
             self._record(unit, "done", payload).result()
             self.counts.live += 1
             failed = False

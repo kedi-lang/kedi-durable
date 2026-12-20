@@ -60,16 +60,27 @@ def test_direct_mode_requests_are_units_too(harness: Harness, adapter: str) -> N
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
-def test_ask_without_a_terminal_stops_at_an_interrupted_tool(harness: Harness, adapter: str) -> None:
-    harness.run(adapter, "base", CRASH="tool_before_effect")
-    asked = harness.run(adapter, "base", PHASE="ask", POLICY="ask")
+def test_ask_without_a_terminal_stops_at_an_interrupted_mutating_tool(harness: Harness, adapter: str) -> None:
+    env = {"TOOL_RISK": "mutating"}
+    harness.run(adapter, "base_allow", CRASH="tool_before_effect", **env)
+    asked = harness.run(adapter, "base_allow", PHASE="ask", POLICY="ask", **env)
     assert "UnknownOutcome" in asked.outcome.get("error", ""), asked.outcome
     assert harness.effects() == []
     # The run now records ask; a resume without a policy keeps it.
-    kept = harness.run(adapter, "base", PHASE="kept")
+    kept = harness.run(adapter, "base_allow", PHASE="kept", **env)
     assert "UnknownOutcome" in kept.outcome.get("error", ""), kept.outcome
-    rerun = harness.run(adapter, "base", PHASE="rerun", POLICY="rerun")
+    rerun = harness.run(adapter, "base_allow", PHASE="rerun", POLICY="rerun", **env)
     assert rerun.outcome.get("result") == RESULT
+    assert len(harness.effects()) == 1
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_an_interrupted_read_only_tool_runs_again_even_under_ask(harness: Harness, adapter: str) -> None:
+    """P1: Kedi passes the tool's risk, and a read-only tool runs again with an info line."""
+    harness.run(adapter, "base", CRASH="tool_before_effect")
+    resumed = harness.run(adapter, "base", PHASE="resume", POLICY="ask")
+    assert resumed.outcome.get("result") == RESULT, resumed.outcome
+    assert "it is read-only, running it again" in resumed.stderr
     assert len(harness.effects()) == 1
 
 

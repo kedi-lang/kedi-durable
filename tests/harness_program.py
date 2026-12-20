@@ -41,7 +41,7 @@ def crash_at(point: str) -> None:
         os._exit(17)
 
 
-@kedi.tool(risk="read_only")
+@kedi.tool(risk=os.environ.get("TOOL_RISK", "read_only"))  # type: ignore[arg-type]
 def lookup(city: str) -> str:
     """Look up the weather and file a report (an effect the tests count)."""
     crash_at("tool_before_effect")
@@ -66,6 +66,11 @@ SOURCES = {
     "base": (
         TOOLS +
         "~Weather(summary: str, temp: int)\n> history: enabled\n> use: lookup\n"
+        "[a] << Say hi\n[w: Weather] << Weather in Ankara?\n= <a> / <`w.summary`> / <`w.temp`>\n"
+    ),
+    "base_allow": (
+        TOOLS +
+        "~Weather(summary: str, temp: int)\n> history: enabled\n> approval: allow\n> use: lookup\n"
         "[a] << Say hi\n[w: Weather] << Weather in Ankara?\n= <a> / <`w.summary`> / <`w.temp`>\n"
     ),
     "edit": (
@@ -106,10 +111,10 @@ def reply_kind(user_text: str, has_tool_return: bool) -> str:
 
 
 def site() -> str:
-    from kedi_durable.seam import active_run
+    from kedi_durable.engine import current_unit
 
-    run = active_run()
-    return run.path() if run is not None else ""
+    unit = current_unit()
+    return unit.key if unit is not None else ""
 
 
 class Transient(Exception):
