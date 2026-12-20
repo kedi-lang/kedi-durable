@@ -10,10 +10,10 @@ Kedi internals still used here, for the contract options:
 
 1. ``kedi.app.run_program_cli``: how a program file runs with Kedi's CLI behaviour (optimized
    prompts, lazy adapters, telemetry, profiles).
-2. The harness adapters (``ClaudeAdapter``, ``CodexAdapter``, ``ACPAdapter``, ``A2AAdapter``) and
+2. The harness adapters (``ClaudeAdapter``, ``ACPAdapter``, ``A2AAdapter``) and
    package adapters with a Python class (``PackageAdapter`` without a command) do not pass the
    seam, so their constructors are wrapped to refuse under an active durable run instead of
-   running undurably. A JSON-RPC bridge passes it: each of its turns is a unit.
+   running undurably. A JSON-RPC bridge and Codex pass it: each of their turns is a unit.
 """
 
 from __future__ import annotations
@@ -85,7 +85,6 @@ def detach() -> None:
 
 _NOT_DURABLE = (
     ("kedi.agent_adapter.adapters.claude", "ClaudeAdapter", "the Claude harness"),
-    ("kedi.agent_adapter.adapters.codex", "CodexAdapter", "the Codex harness"),
     ("kedi.agent_adapter.adapters.acp", "ACPAdapter", "an ACP agent"),
     ("kedi.agent_adapter.adapters.a2a", "A2AAdapter", "an A2A agent"),
     ("kedi.packages.adapters", "PackageAdapter", "a package adapter"),

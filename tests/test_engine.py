@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from kedi_durable.engine import ConcurrentRepeat, Divergence, DurableRun, UnknownOutcome
+from kedi_durable.engine import (
+    ConcurrentRepeat,
+    Divergence,
+    DurableError,
+    DurableRun,
+    UnknownOutcome,
+)
 from kedi_durable.store import Journal, RecordedUnit
 
 
@@ -345,3 +351,30 @@ def test_a_replayed_tool_call_charges_the_attempts_it_made(tmp_path: Path) -> No
         tight = DurableRun(journal, "r", recorded, lambda: "site")
         with run_budget_scope(RunBudget(tool_attempt_limit=1)), pytest.raises(RunBudgetExceeded):
             DurableHook(lambda: tight).tool_call_sync(call, lambda: "not run")
+
+
+def test_a_turn_a_harness_cannot_record_whole_is_refused(tmp_path: Path) -> None:
+    """A Codex turn with code mode keeps its submissions outside its answer: refused."""
+    from types import SimpleNamespace
+
+    from kedi.errors import KediTraceFrame
+
+    from kedi_durable.hooks import DurableHook
+
+    turn = SimpleNamespace(
+        frames=(KediTraceFrame(kind="template", label="raw invoke w"),),
+        adapter="codex",
+        subject={},
+        unrecorded="code mode",
+    )
+
+    async def never() -> None:
+        raise AssertionError("the turn ran")
+
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        _, recorded = journal.claim_run(
+            "r", program="p", program_digest="d", identity="{}", policy="rerun"
+        )
+        run = DurableRun(journal, "r", recorded, lambda: "site")
+        with pytest.raises(DurableError, match="codex turn with code mode is not durable yet"):
+            asyncio.run(DurableHook(lambda: run).harness_turn(turn, never))

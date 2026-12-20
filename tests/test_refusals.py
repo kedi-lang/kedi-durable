@@ -80,15 +80,15 @@ def test_other_default_adapters_are_refused(tmp_path: Path) -> None:
 
 
 def test_harness_adapters_refuse_to_start_inside_a_durable_run(tmp_path: Path) -> None:
-    from kedi.agent_adapter.adapters.codex import CodexAdapter
+    from kedi.agent_adapter.adapters.claude import ClaudeAdapter
 
     seam.install()
     with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
         durable = DurableRun(journal, "r", {}, lambda: "")
         seam.activate(durable)
         try:
-            with pytest.raises(DurableError, match="Codex harness is not durable yet"):
-                CodexAdapter()
+            with pytest.raises(DurableError, match="Claude harness is not durable yet"):
+                ClaudeAdapter()
         finally:
             seam.deactivate(durable)
 

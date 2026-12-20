@@ -470,6 +470,13 @@ class DurableHook:
         run = self._active()
         if run is None:
             return await run_turn()
+        if turn.unrecorded is not None:
+            raise run.stop(
+                DurableError(
+                    f"a {turn.adapter} turn with {turn.unrecorded} is not durable yet: what the "
+                    "turn keeps outside its answer would be lost on resume"
+                )
+            )
         subject = to_jsonable_python(turn.subject, fallback=lambda value: type(value).__name__)
         unit = run.name(
             "turn",
