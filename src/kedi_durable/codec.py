@@ -18,8 +18,11 @@ import hashlib
 import io
 import pickle
 import sys
+from contextvars import ContextVar
 from types import FunctionType
 from typing import Any
+
+from kedi.promise import KediPromise, force
 
 from .engine import DurableError
 
@@ -81,6 +84,15 @@ def _same(value: Any) -> Any:
     return value
 
 
+_loading: ContextVar[Any] = ContextVar("kedi_durable_loading")
+"""The running program a value is being loaded into, where a recorded name is looked up."""
+
+
+def _named(space: str, name: str) -> Any:
+    """What a pickle holds in place of a class or function the program defines."""
+    return _resolve(_loading.get(), space, name)
+
+
 class _Pickler(pickle.Pickler):
     def __init__(self, file: io.BytesIO, runtime: Any, *, resolve_promises: bool) -> None:
         super().__init__(file, protocol=pickle.HIGHEST_PROTOCOL)
@@ -88,14 +100,14 @@ class _Pickler(pickle.Pickler):
         self._names: dict[int, tuple[str, str]] | None = None
         self._resolve_promises = resolve_promises
 
-    def persistent_id(self, obj: Any) -> Any:
-        if not isinstance(obj, (type, FunctionType)) or _importable(obj):
-            return None
+    def _by_name(self, obj: Any) -> Any:
+        if _importable(obj):
+            return NotImplemented
         if self._names is None:
             self._names = _program_names(self._runtime)
         found = self._names.get(id(obj))
         if found is not None:
-            return found
+            return _named, found
         if (getattr(obj, "__module__", None) or "").startswith(_SYNTHETIC_MODULE):
             # Pickle would name its module, which only this process has.
             raise Unrecordable(
@@ -109,23 +121,15 @@ class _Pickler(pickle.Pickler):
         )
 
     def reducer_override(self, obj: Any) -> Any:
-        from kedi.promise import KediPromise, force
-
+        # Not ``persistent_id``: pickle calls that for every number and string in a value. It
+        # calls this only for what is neither, so copying a list of 100,000 numbers stays in C.
+        if isinstance(obj, (type, FunctionType)):
+            return self._by_name(obj)
         if isinstance(obj, KediPromise):
             if not self._resolve_promises:
                 raise _Lazy
             return _same, (force(obj),)
         return NotImplemented
-
-
-class _Unpickler(pickle.Unpickler):
-    def __init__(self, file: io.BytesIO, runtime: Any) -> None:
-        super().__init__(file)
-        self._runtime = runtime
-
-    def persistent_load(self, pid: Any) -> Any:
-        space, name = pid
-        return _resolve(self._runtime, space, name)
 
 
 def dumps(value: Any, runtime: Any, *, what: str) -> bytes:
@@ -145,7 +149,11 @@ def dumps(value: Any, runtime: Any, *, what: str) -> bytes:
 
 
 def loads(data: bytes, runtime: Any) -> Any:
-    return _Unpickler(io.BytesIO(data), runtime).load()
+    token = _loading.set(runtime)
+    try:
+        return pickle.loads(data)  # a journal this program wrote (see the module docstring)
+    finally:
+        _loading.reset(token)
 
 
 SKIP = object()
