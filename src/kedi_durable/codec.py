@@ -14,12 +14,15 @@ A journal holds pickles, and loading a pickle can run code: load only journals y
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import io
+import operator
 import pickle
 import sys
 from contextvars import ContextVar
-from types import FunctionType
+from itertools import compress
+from types import BuiltinFunctionType, FunctionType, MethodType, ModuleType
 from typing import Any
 
 from kedi.promise import KediPromise, force
@@ -93,12 +96,13 @@ def _named(space: str, name: str) -> Any:
     return _resolve(_loading.get(), space, name)
 
 
-class _Pickler(pickle.Pickler):
-    def __init__(self, file: io.BytesIO, runtime: Any, *, resolve_promises: bool) -> None:
-        super().__init__(file, protocol=pickle.HIGHEST_PROTOCOL)
-        self._runtime = runtime
-        self._names: dict[int, tuple[str, str]] | None = None
-        self._resolve_promises = resolve_promises
+class _Naming:
+    """What the picklers share: the program's classes and functions written by name, and what
+    becomes of a pending promise."""
+
+    _runtime: Any
+    _names: dict[int, tuple[str, str]] | None
+    _resolve_promises: bool
 
     def _by_name(self, obj: Any) -> Any:
         if _importable(obj):
@@ -130,6 +134,79 @@ class _Pickler(pickle.Pickler):
                 raise _Lazy
             return _same, (force(obj),)
         return NotImplemented
+
+
+class _Pickler(_Naming, pickle.Pickler):
+    def __init__(
+        self, file: io.BytesIO, runtime: Any, *, resolve_promises: bool, fast: bool = False
+    ) -> None:
+        pickle.Pickler.__init__(self, file, protocol=pickle.HIGHEST_PROTOCOL)
+        self._runtime = runtime
+        self._names = None
+        self._resolve_promises = resolve_promises
+        self.fast = fast
+
+
+class _SortedSets(_Naming, pickle._Pickler):  # pyright: ignore[reportPrivateUsage]
+    """Pickle that writes a set's items in a fixed order, and no memo. It is pickle's Python
+    implementation: the C one never hands a set to ``reducer_override``, and writes it in the
+    order it iterates, which for strings differs between processes (the hash seed)."""
+
+    def __init__(self, file: io.BytesIO, runtime: Any) -> None:
+        pickle._Pickler.__init__(self, file, protocol=pickle.HIGHEST_PROTOCOL)  # pyright: ignore[reportPrivateUsage]
+        self._runtime = runtime
+        self._names = None
+        self._resolve_promises = False
+        self.fast = True
+
+    def reducer_override(self, obj: Any) -> Any:
+        if isinstance(obj, (set, frozenset)):
+            return type(obj), (sorted(obj, key=lambda item: _canonical(item, self._runtime)),)
+        if type(obj) in (list, dict) and not _holds_set(obj):
+            # Most of a value holds no set: C pickle writes that part, fast and the same anywhere.
+            # (Not a tuple: the arguments this returns are one.)
+            return _written, (_fast_pickle(obj, self._runtime),)
+        return super().reducer_override(obj)
+
+
+def _written(data: bytes) -> Any:
+    """Stands for a part of a value written by C pickle (in a copy, which is never loaded)."""
+    raise NotImplementedError
+
+
+_ATOMS = frozenset({str, bytes, bytearray, int, float, complex, bool, type(None)})
+_NOT_CONTENTS = (type, ModuleType, FunctionType, BuiltinFunctionType, MethodType)
+
+
+def _holds_set(value: Any) -> bool:
+    """Whether a set or frozenset of two or more items can be reached from ``value``: their order
+    differs between processes. It goes one level of the value at a time, each level in a few
+    calls, so a value of many items is not one call per item."""
+    level = [value]
+    seen = {id(value)}
+    while level:
+        kinds = set(map(type, level))
+        if any(issubclass(kind, (set, frozenset)) for kind in kinds) and any(
+            isinstance(item, (set, frozenset)) and len(item) > 1 for item in level
+        ):
+            return True
+        found = gc.get_referents(*level)
+        kinds = set(map(type, found))
+        skip = {kind for kind in kinds if kind in _ATOMS or issubclass(kind, _NOT_CONTENTS)}
+        if kinds <= skip:
+            return False
+        inside = list(compress(found, map(operator.not_, map(skip.__contains__, map(type, found)))))
+        fresh = dict(zip(map(id, inside), inside))
+        new = fresh.keys() - seen
+        seen |= new
+        level = list(map(fresh.__getitem__, new))
+    return False
+
+
+def _fast_pickle(value: Any, runtime: Any) -> bytes:
+    buffer = io.BytesIO()
+    _Pickler(buffer, runtime, resolve_promises=False, fast=True).dump(value)
+    return buffer.getvalue()
 
 
 def dumps(value: Any, runtime: Any, *, what: str) -> bytes:
@@ -165,24 +242,18 @@ OPAQUE = object()
 IMMUTABLE = (str, bytes, int, float, complex, bool, type(None))
 
 
-class _Canonical(_Pickler):
-    """Pickle that writes equal contents as equal bytes, in any process: no memo (so sharing
-    inside a value does not show), and a set's elements in a fixed order."""
-
-    def __init__(self, file: io.BytesIO, runtime: Any) -> None:
-        super().__init__(file, runtime, resolve_promises=False)
-        self.fast = True
-
-    def reducer_override(self, obj: Any) -> Any:
-        if isinstance(obj, (set, frozenset)):
-            return type(obj), (sorted(obj, key=lambda item: _canonical(item, self._runtime)),)
-        return super().reducer_override(obj)
-
-
 def _canonical(value: Any, runtime: Any) -> bytes:
-    buffer = io.BytesIO()
-    _Canonical(buffer, runtime).dump(value)
-    return buffer.getvalue()
+    """Equal contents as equal bytes, in any process: no memo, so sharing inside a value does not
+    show, and a set's items in a fixed order."""
+    data = _fast_pickle(value, runtime)
+    # A set of two or more items starts with these two opcodes; a frozenset ends with one.
+    if (pickle.EMPTY_SET + pickle.MARK in data or pickle.FROZENSET in data) and _holds_set(value):
+        # The byte can also be part of other data; a set is there. The slower Python pickle writes
+        # the value again with every set's items sorted.
+        buffer = io.BytesIO()
+        _SortedSets(buffer, runtime).dump(value)
+        data = buffer.getvalue()
+    return data
 
 
 def snapshot(value: Any, runtime: Any) -> Any:

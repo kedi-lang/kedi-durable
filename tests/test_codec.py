@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import types
 from concurrent.futures import Future
 from typing import Any
@@ -257,3 +258,37 @@ def test_a_kedi_type_the_run_cannot_find_by_name_is_refused_when_recorded() -> N
     private.__module__ = "_kedi_type_introspection_Hidden_99"
     with pytest.raises(codec.Unrecordable, match="'Hidden' is not bound by that name"):
         codec.dumps(private, Runtime({}), what="x")
+
+
+def test_a_copy_is_the_same_in_processes_with_another_hash_seed() -> None:
+    """A set of strings iterates in an order that depends on the process's hash seed, and a typed
+    value holds such a set (the fields it was given). The state a resume compares is told by
+    contents, not by that order. Parts of a value that hold no set stay with C pickle."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = (
+        "import sys; sys.path.insert(0, sys.argv[1])\n"
+        "from pydantic import BaseModel\n"
+        "from kedi_durable import codec\n"
+        "class R:\n    _prelude_env = {}\n    _import_env = {}\n    _type_env_stack = [{}]\n"
+        "class Report(BaseModel):\n    title: str\n    rows: list[int]\n"
+        "values = [{'alpha', 'beta', 'gamma', 'delta'}, Report(title='t', rows=[1, 2]),\n"
+        "          {'nested': [frozenset({'x', 'y', 'z'})], 'plain': list(range(500))}]\n"
+        "print([codec.state(value, R()) for value in values])\n"
+    )
+    src = str(Path(codec.__file__).resolve().parents[1])
+    seen = {
+        subprocess.run(
+            [sys.executable, "-c", script, src],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for seed in ("1", "2", "3")
+    }
+    assert len(seen) == 1, seen
+    assert not codec._holds_set([1, "a", (2.0, None)]) and codec._holds_set([{"a", "b"}])
+    assert not codec._holds_set([set(), {"only"}, frozenset()])  # no order to differ

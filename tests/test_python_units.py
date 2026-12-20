@@ -178,6 +178,20 @@ def test_python_in_an_imported_module_is_recorded(harness: Harness, adapter: str
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
+def test_a_set_changed_in_place_resumes_in_a_process_with_another_hash_seed(
+    harness: Harness, adapter: str
+) -> None:
+    """A set of strings iterates in an order that depends on the process's hash seed. The state
+    a change was made from is told by the set's contents, not by that order."""
+    crashed = harness.run(adapter, "tag_set", MODE="direct", CRASH="fruit", PYTHONHASHSEED="1")
+    assert crashed.returncode == 17
+    resumed = harness.run(adapter, "tag_set", MODE="direct", PHASE="resume", PYTHONHASHSEED="2")
+    assert resumed.outcome.get("result") == (
+        '["beta","delta","epsilon","gamma","zeta"] / fig-Oslo-resume'
+    ), resumed.outcome
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
 def test_a_directive_value_runs_on_every_attempt(harness: Harness, adapter: str) -> None:
     """Like the prelude, a directive's value is a definition and runs again: here it empties the
     work folder on resume, and the replayed tool's report is gone (documented)."""

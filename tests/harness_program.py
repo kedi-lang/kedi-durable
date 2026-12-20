@@ -242,6 +242,12 @@ SOURCES = {
         "  = noted\n> use: note\n[w: Weather] << Note the words a and b\n"
         "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`log`> / <last> / <b>\n"
     ),
+    # A set of strings, changed in place. Its order depends on the process's hash seed.
+    "tag_set": (
+        "[tags: set[str]] = `{'alpha', 'beta', 'gamma', 'delta', 'epsilon'}`\n`tags.add('zeta')`\n"
+        "[f] << Name a fruit for Oslo, after <`len(tags)`>\n`tags.discard('alpha')`\n"
+        "= <`sorted(tags)`> / <f>\n"
+    ),
     "generator": TOOLS
     + "[n: int] = `0`\n> loop [x]: `(i for i in range(2))`:\n  `n += 1`\n= <n>\n",
     "python_block": (
