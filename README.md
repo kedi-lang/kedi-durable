@@ -44,7 +44,8 @@ pass `journal=` (or `--journal`).
   resume replays it without the harness and does those again, and the conversation's next turn
   goes from the replayed one (on Codex, the thread the replayed turn ran on). Kedi's steps inside a turn (approvals, hooks, a judge's requests,
   tool calls) are part of it. A turn the run did not finish runs again, under the
-  interrupted-tool policy.
+  interrupted-tool policy. Bridges are tested with Kedi's reference bridge, whose conversation
+  is Kedi's transcript; a bridge that keeps its own session state is not tested yet.
 - **Approvals** a handler decides (a Python handler, a judge, the CLI's question) are units: a
   resume replays the decision without asking again. An answer that allowed a tool for the rest
   of the run still holds after a resume.

@@ -45,3 +45,15 @@ def test_a_kedi_procedure_called_inside_a_turn_stops_the_run(harness: Harness) -
     error = attempt.outcome.get("error", "")
     assert "Kedi procedure 'lookup_city' inside its turn" in error, attempt.outcome
     assert "not durable yet" in error
+
+
+def test_an_approval_and_a_hook_inside_a_turn_replay_with_it(harness: Harness) -> None:
+    """Inside the first turn Kedi asks an approval handler and runs a pre_tool_use hook before the
+    tool files its report. They are part of the turn: on resume none of them runs again."""
+    crashed = harness.run("jsonrpc", "bridge_steps", MODE="agent", CRASH="fruit")
+    assert crashed.returncode == 17
+    first = {e["tool"] for e in harness.effects() if e["phase"] == "run"}
+    assert {"approve", "tool_hook", "file_report"} <= first
+    resumed = harness.run("jsonrpc", "bridge_steps", MODE="agent", PHASE="resume")
+    assert resumed.outcome.get("result") == "fig-Oslo-resume / report saved: true", resumed.outcome
+    assert [e for e in harness.effects() if e["phase"] == "resume"] == []

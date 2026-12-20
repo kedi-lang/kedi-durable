@@ -362,6 +362,13 @@ SOURCES = {
         "[b] << Name a fruit for Oslo, after <`w.temp`>\n[c] << Name a fruit for Lima, after <b>\n"
         "= <`w.temp`> / <b> / <c>\n"
     ),
+    # Inside the bridge's turn, Kedi asks an approval handler and a pre_tool_use hook.
+    "bridge_steps": (
+        "```\nfrom harness_tools import approve, city_upper, file_report, report_saved\n```\n"
+        "~Weather(summary: str, temp: int)\n> history: enabled\n> approval: `approve`\n"
+        "> hooks:\n    pre_tool_use: `city_upper`\n> use: file_report\n"
+        "[w: Weather] << File the Ankara report under work\n" + WORLD_END
+    ),
     # A harness calls a Kedi procedure inside its turn.
     "bridge_procedure": (
         "~Weather(summary: str, temp: int)\n@lookup_city(city: str) -> str:\n  > tool:\n"

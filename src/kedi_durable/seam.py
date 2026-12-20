@@ -102,15 +102,25 @@ def _install_refusals() -> None:
         original = cls.__init__
 
         def __init__(
-            self: Any, *args: Any, _original: Any = original, _what: str = what, **kwargs: Any
+            self: Any,
+            *args: Any,
+            _original: Any = original,
+            _what: str = what,
+            _package: bool = class_name == "PackageAdapter",
+            **kwargs: Any,
         ) -> None:
-            _original(self, *args, **kwargs)
             run = active_run()
-            # A package's JSON-RPC bridge (a command) is durable; its Python adapter class is not.
-            if run is not None and getattr(self, "command", None) is None:
+            if run is not None and not _package:
                 raise DurableError(
                     f"{_what} is not durable yet: durable run {run.run_id!r} supports Pydantic AI "
-                    "and LangChain models, and JSON-RPC bridges"
+                    "and LangChain models, Codex, and JSON-RPC bridges"
+                )
+            _original(self, *args, **kwargs)
+            # A package's JSON-RPC bridge (a command) is durable; its Python adapter class is not.
+            if run is not None and self.command is None:
+                raise DurableError(
+                    f"{_what} with a Python adapter class is not durable yet: durable run "
+                    f"{run.run_id!r} supports a package's JSON-RPC bridge"
                 )
 
         __init__.__wrapped__ = original  # type: ignore[attr-defined]
