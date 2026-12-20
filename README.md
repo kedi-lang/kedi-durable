@@ -39,6 +39,12 @@ pass `journal=` (or `--journal`).
 - **Hook events** whose chain has handlers (`> hooks:`, handlers registered from Python, and
   `> guards:` judges) are units: a resume replays what they decided (a denial, an edited prompt
   or arguments) without running them again.
+- **JSON-RPC bridges:** each `run` request is a unit, a turn, as a whole: its answer, the Kedi
+  tools it called, and what it did in Kedi (budget admissions, usage reports, in order). A
+  resume replays it without the bridge and does those again, and the conversation's next turn
+  goes from the replayed one. Kedi's steps inside a turn (approvals, hooks, a judge's requests,
+  tool calls) are part of it. A turn the run did not finish runs again, under the
+  interrupted-tool policy.
 - **Approvals** a handler decides (a Python handler, a judge, the CLI's question) are units: a
   resume replays the decision without asking again. An answer that allowed a tool for the rest
   of the run still holds after a resume.
@@ -128,10 +134,12 @@ Refused with an error before the first request:
 - **Default adapters** other than `pydantic` and `langchain`.
 
 Refused when they start inside a durable run:
-- **Harness adapters:** Claude, Codex, ACP, A2A and JSON-RPC.
-- **Package adapters.**
+- **Harness adapters:** Claude, Codex, ACP and A2A.
+- **Package adapters with a Python class.** A package's JSON-RPC bridge is durable.
 
 Refused when it happens:
+- **A Kedi procedure a JSON-RPC bridge calls inside its turn.** The turn replays whole, so what
+  the procedure writes to the program would be lost on resume.
 - **Two units from the same statement at the same time** (`ConcurrentRepeat`), because their
   names would depend on timing. Loop iterations are told apart by their index, so they are fine.
 - **Two tool calls in one run that reuse a call id at the same statement** (`DuplicateUnit`).

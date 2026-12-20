@@ -10,10 +10,10 @@ Kedi internals still used here, for the contract options:
 
 1. ``kedi.app.run_program_cli``: how a program file runs with Kedi's CLI behaviour (optimized
    prompts, lazy adapters, telemetry, profiles).
-2. The harness adapters (``ClaudeAdapter``, ``CodexAdapter``, ``ACPAdapter``, ``A2AAdapter``,
-   ``JsonRpcAdapter``) and package adapters (``PackageAdapter``) do not pass the seam, so their
-   constructors are wrapped to refuse under an active durable run instead of running undurably.
-   P1 wants a whole harness call to be one unit, under the interrupted-tool policy.
+2. The harness adapters (``ClaudeAdapter``, ``CodexAdapter``, ``ACPAdapter``, ``A2AAdapter``) and
+   package adapters with a Python class (``PackageAdapter`` without a command) do not pass the
+   seam, so their constructors are wrapped to refuse under an active durable run instead of
+   running undurably. A JSON-RPC bridge passes it: each of its turns is a unit.
 """
 
 from __future__ import annotations
@@ -88,7 +88,6 @@ _NOT_DURABLE = (
     ("kedi.agent_adapter.adapters.codex", "CodexAdapter", "the Codex harness"),
     ("kedi.agent_adapter.adapters.acp", "ACPAdapter", "an ACP agent"),
     ("kedi.agent_adapter.adapters.a2a", "A2AAdapter", "an A2A agent"),
-    ("kedi.agent_adapter.adapters.jsonrpc", "JsonRpcAdapter", "a JSON-RPC bridge"),
     ("kedi.packages.adapters", "PackageAdapter", "a package adapter"),
 )
 
@@ -106,13 +105,14 @@ def _install_refusals() -> None:
         def __init__(
             self: Any, *args: Any, _original: Any = original, _what: str = what, **kwargs: Any
         ) -> None:
+            _original(self, *args, **kwargs)
             run = active_run()
-            if run is not None:
+            # A package's JSON-RPC bridge (a command) is durable; its Python adapter class is not.
+            if run is not None and getattr(self, "command", None) is None:
                 raise DurableError(
                     f"{_what} is not durable yet: durable run {run.run_id!r} supports Pydantic AI "
-                    "and LangChain models only"
+                    "and LangChain models, and JSON-RPC bridges"
                 )
-            _original(self, *args, **kwargs)
 
         __init__.__wrapped__ = original  # type: ignore[attr-defined]
         cls.__init__ = __init__  # type: ignore[method-assign]

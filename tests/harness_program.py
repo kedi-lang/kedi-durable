@@ -349,6 +349,25 @@ SOURCES = {
         "[b] << Name a fruit for Oslo, after <`w.temp`>\n[x: Weather] << Weather in Izmir?\n"
         "= <`w.temp`> / <b> / <`x.temp`>\n"
     ),
+    # A harness's turns: one calls a Kedi tool, the next sees the conversation so far.
+    "bridge": (
+        "```\nfrom harness_tools import lookup\n```\n~Weather(summary: str, temp: int)\n"
+        "> history: enabled\n> use: lookup\n[w: Weather] << Weather in Ankara?\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
+    ),
+    # The bridge's turns under a request budget: three requests, then a fourth.
+    "bridge_budget": (
+        "```\nfrom harness_tools import lookup\n```\n~Weather(summary: str, temp: int)\n"
+        "> budget:\n    request_limit: 3\n> use: lookup\n[w: Weather] << Weather in Ankara?\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n[c] << Name a fruit for Lima, after <b>\n"
+        "= <`w.temp`> / <b> / <c>\n"
+    ),
+    # A harness calls a Kedi procedure inside its turn.
+    "bridge_procedure": (
+        "~Weather(summary: str, temp: int)\n@lookup_city(city: str) -> str:\n  > tool:\n"
+        "      risk: read_only\n  = <city>: sunny\n> use: lookup_city\n"
+        "[w: Weather] << Weather in Ankara?\n= <`w.temp`>\n"
+    ),
     "generator": TOOLS
     + "[n: int] = `0`\n> loop [x]: `(i for i in range(2))`:\n  `n += 1`\n= <n>\n",
     "python_block": (
@@ -463,6 +482,45 @@ def fruit_for(user_text: str) -> str:
         if city in user_text:
             return f"fig-{city}-{PHASE}"
     return f"apple-{PHASE}-{time.monotonic_ns() % 1000}"
+
+
+_BRIDGE: list[Any] = []
+
+
+def jsonrpc_adapter() -> Any:
+    """Kedi's reference JSON-RPC bridge (Node.js) in test mode: every model request the bridge
+    makes comes back to this script. One bridge per process."""
+    from kedi.agent_adapter.adapters.jsonrpc import JsonRpcAdapter, reference_bridge_command
+
+    def model(call: Any) -> Any:
+        last_user = max(i for i, m in enumerate(call.messages) if m["role"] == "user")
+        user_text = " ".join(
+            part.get("text", "")
+            for part in call.messages[last_user]["parts"]
+            if part.get("type") == "text"
+        )
+        returned = any(m["role"] == "tool" for m in call.messages[last_user + 1 :])
+        kind = reply_kind(user_text, returned)
+        log("seen", messages=len(call.messages), reply=kind)
+        on_request(kind, user_text)
+        if kind == "tool_call":
+            names = {tool["name"] for tool in call.tools}
+            name = "lookup_city" if "lookup_city" in names else tool_for(user_text)
+            parts = [
+                {"type": "toolCall", "id": f"t{i}", "name": name, "arguments": args}
+                for i, (_, args) in enumerate(tool_calls(user_text), 1)
+            ]
+            return {"parts": parts}
+        if kind == "final":
+            return json.dumps({"summary": "sunny", "temp": 21}) if call.output else "sunny"
+        text = {"hi": "hi", "fruit": fruit_for(user_text), "done": "both recorded"}[kind]
+        return json.dumps({"response": text}) if call.output else text
+
+    if not _BRIDGE:
+        _BRIDGE.append(
+            JsonRpcAdapter(reference_bridge_command("http://127.0.0.1:9/v1"), test_model=model)
+        )
+    return _BRIDGE[0]
 
 
 def pydantic_adapter() -> Any:
@@ -622,7 +680,11 @@ def main() -> None:
     program.write_text(SOURCES[VARIANT])
     for name, text in MODULES.get(VARIANT, {}).items():
         (STATE / name).write_text(text)
-    build = pydantic_adapter if ADAPTER == "pydantic" else langchain_adapter
+    build = {
+        "pydantic": pydantic_adapter,
+        "langchain": langchain_adapter,
+        "jsonrpc": jsonrpc_adapter,
+    }[ADAPTER]
     app._build_runtime_adapter = lambda adapter, model, **kw: build()  # test model, not a provider
     if "parallel" in VARIANT:
         from kedi.engine import ThreadEngine
@@ -642,7 +704,8 @@ def main() -> None:
             journal=STATE / "journal.sqlite",
             interrupted_tools=os.environ.get("POLICY") or None,  # type: ignore[arg-type]
             divergence=os.environ.get("DIVERGENCE", "strict"),  # type: ignore[arg-type]
-            adapter=ADAPTER,
+            # A bridge is selected in the program, by its package; the run's default adapter stays.
+            adapter="pydantic" if ADAPTER == "jsonrpc" else ADAPTER,
             mode=MODE,
         )
         from kedi import _durability

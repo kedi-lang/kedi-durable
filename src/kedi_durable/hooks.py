@@ -463,6 +463,45 @@ class DurableHook:
         payload = await run.arun(unit, execute)
         return live[0] if live else codec.loads(payload, self._runtime)
 
+    async def harness_turn(self, turn: Any, run_turn: Any) -> Any:
+        """A harness turn, as a whole: its answer and what it did in Kedi are recorded, and on
+        resume replayed without the harness. A turn the run did not finish runs again, under the
+        interrupted-tool policy: its steps happened outside Kedi's records."""
+        run = self._active()
+        if run is None:
+            return await run_turn()
+        subject = to_jsonable_python(turn.subject, fallback=lambda value: type(value).__name__)
+        unit = run.name(
+            "turn",
+            digest_of(subject),
+            f"{turn.adapter} turn",
+            site=_site(turn.frames),
+            effectful=True,
+        )
+        live: list[Any] = []
+
+        async def execute() -> bytes:
+            live.append(await run_turn())
+            return codec.dumps(live[0], self._runtime, what=unit.label)
+
+        payload = await run.arun(unit, execute)
+        return live[0] if live else codec.loads(payload, self._runtime)
+
+    def harness_tool(self, adapter: str, tool: str, procedure: bool) -> None:
+        """A Kedi tool a harness calls inside its turn. A Kedi procedure is refused: the turn
+        replays whole, so the procedure would not run, and its writes to the program's values
+        would be lost (P3: record them with the turn)."""
+        run = self._active()
+        if run is not None and procedure:
+            raise run.stop(
+                DurableError(
+                    f"the {adapter} harness called the Kedi procedure {tool!r} inside its turn, "
+                    "which is not durable yet: a resume replays the turn whole, and would lose "
+                    "what the procedure writes to the program. Give the harness a Python tool, "
+                    "or call the procedure from Kedi."
+                )
+            )
+
     def python(self, python: Any, execute: Any) -> Any:
         """One Python execution as a unit: run it and record what it returned and what it left in
         the program's bindings, or replay that record without running it."""

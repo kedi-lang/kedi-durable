@@ -71,7 +71,7 @@ class DuplicateUnit(DurableError):
 
 @dataclass(frozen=True)
 class Unit:
-    kind: str  # "model", "tool", "python", "approval" or "hook"
+    kind: str  # "model", "tool", "python", "approval", "hook" or "turn"
     key: str
     digest: str
     label: str  # what a person reads in a warning, e.g. "tool lookup({"city": "Ankara"})"
@@ -153,6 +153,13 @@ class DurableRun:
             site = self.path()
         parent = _current_unit.get()
         if parent is not None:
+            if parent.kind == "turn":
+                raise self.stop(
+                    DurableError(
+                        f"Kedi ran {label} inside {parent.label}, which a durable run replays "
+                        "whole: a step inside it cannot be a unit of its own"
+                    )
+                )
             if parent.kind == "tool" and not parent.reentrant and kind not in _KEDI_STEPS:
                 raise self.stop(
                     DurableError(
