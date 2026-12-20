@@ -27,7 +27,11 @@ def main(argv: list[str] | None = None) -> int:
     run_cmd = commands.add_parser("run", help="run or resume a program")
     run_cmd.add_argument("program", type=Path)
     run_cmd.add_argument("--run-id", required=True)
-    run_cmd.add_argument("--interrupted-tools", choices=("rerun", "ask"), default="rerun")
+    run_cmd.add_argument(
+        "--interrupted-tools",
+        choices=("rerun", "ask"),
+        help="policy for a tool that started and never finished (default: the run's recorded one)",
+    )
     run_cmd.add_argument(
         "--lenient", action="store_true", help="run changed requests live instead of stopping"
     )

@@ -5,7 +5,14 @@ same run ID resumes: recorded units are replayed without being sent again, and t
 live from where it stopped.
 """
 
-from .engine import ConcurrentRepeat, Divergence, DurableError, DurableRun, UnknownOutcome
+from .engine import (
+    ConcurrentRepeat,
+    Divergence,
+    DuplicateUnit,
+    DurableError,
+    DurableRun,
+    UnknownOutcome,
+)
 from .runner import DEFAULT_JOURNAL, Outcome, ProgramChanged, run
 from .store import Journal, JournalError, RunInfo, RunInUse
 
@@ -13,6 +20,7 @@ __all__ = [
     "DEFAULT_JOURNAL",
     "ConcurrentRepeat",
     "Divergence",
+    "DuplicateUnit",
     "DurableError",
     "DurableRun",
     "Journal",

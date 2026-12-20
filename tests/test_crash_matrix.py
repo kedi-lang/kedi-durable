@@ -65,7 +65,10 @@ def test_ask_without_a_terminal_stops_at_an_interrupted_tool(harness: Harness, a
     asked = harness.run(adapter, "base", PHASE="ask", POLICY="ask")
     assert "UnknownOutcome" in asked.outcome.get("error", ""), asked.outcome
     assert harness.effects() == []
-    rerun = harness.run(adapter, "base", PHASE="rerun")
+    # The run now records ask; a resume without a policy keeps it.
+    kept = harness.run(adapter, "base", PHASE="kept")
+    assert "UnknownOutcome" in kept.outcome.get("error", ""), kept.outcome
+    rerun = harness.run(adapter, "base", PHASE="rerun", POLICY="rerun")
     assert rerun.outcome.get("result") == RESULT
     assert len(harness.effects()) == 1
 
@@ -131,6 +134,17 @@ def test_loop_iterations_of_one_site_are_numbered(harness: Harness, adapter: str
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
+def test_a_retried_request_does_not_shift_later_keys(harness: Harness, adapter: str) -> None:
+    """The first Oslo request fails with a retryable 503 and Kedi retries it. The failed attempt
+    leaves no record, so it must not use up an occurrence number at that site."""
+    crashed = harness.run(adapter, "loop", MODE="direct", CRASH="loop_second", FAIL_ONCE="1")
+    assert crashed.returncode == 17 and harness.events("run", "transient")
+    resumed = harness.run(adapter, "loop", MODE="direct", PHASE="resume")
+    assert resumed.outcome.get("result") == "fig-Oslo-run / fig-Lima-resume", resumed.outcome
+    assert harness.requests("resume") == ["fruit"]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
 def test_two_tool_calls_from_one_response_are_keyed_by_their_call_ids(harness: Harness, adapter: str) -> None:
     crashed = harness.run(adapter, "two_tools", CRASH="second_tool")
     assert crashed.returncode == 17
@@ -167,3 +181,16 @@ def test_a_second_process_on_a_running_run_fails_fast(harness: Harness) -> None:
     finally:
         owner.kill()
         owner.wait()
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_recorded_keys_carry_the_kedi_call_path(harness: Harness, adapter: str) -> None:
+    from kedi_durable.store import Journal
+
+    assert harness.run(adapter, "base").outcome["result"] == RESULT
+    with Journal(harness.state / "journal.sqlite", fullfsync=False) as journal:
+        keys = list(journal.units("r1"))
+    assert len(keys) == 4
+    for key in keys:
+        path = key.split(":", 1)[1]
+        assert "raw invoke" in path, key  # the Kedi statement that made the request

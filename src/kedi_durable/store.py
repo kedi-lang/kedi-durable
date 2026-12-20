@@ -281,6 +281,15 @@ class Journal:
 
         return self.submit(op)
 
+    def update_policy(self, run_id: str, *, policy: str) -> Future[None]:
+        def op(db: sqlite3.Connection) -> None:
+            db.execute(
+                "UPDATE runs SET policy = ?, updated_at = ? WHERE run_id = ?",
+                (policy, time.time(), run_id),
+            )
+
+        return self.submit(op)
+
     def runs(self) -> list[RunInfo]:
         def op(db: sqlite3.Connection) -> list[RunInfo]:
             return [RunInfo(*row) for row in db.execute("SELECT * FROM runs ORDER BY created_at")]

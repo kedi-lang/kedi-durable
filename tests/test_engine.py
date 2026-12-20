@@ -113,3 +113,24 @@ def test_concurrent_requests_from_one_site_are_refused(journal: Journal) -> None
     a = run.name("tool", "d", "tool t()", call_id="c1")
     b = run.name("tool", "d", "tool t()", call_id="c2")
     assert a.key != b.key
+
+
+def test_a_call_id_reused_in_one_attempt_is_refused(journal: Journal) -> None:
+    from kedi_durable.engine import DuplicateUnit
+
+    run = make_run(journal)
+    run.run(run.name("tool", "d", "tool t()", call_id="c1"), lambda: "first")
+    with pytest.raises(DuplicateUnit, match="reuses the call id 'c1'"):
+        run.name("tool", "d2", "tool t()", call_id="c1")
+
+
+def test_a_failed_request_gives_its_number_back(journal: Journal) -> None:
+    run = make_run(journal)
+
+    def fail() -> str:
+        raise ConnectionError("down")
+
+    with pytest.raises(ConnectionError):
+        run.run(run.name("model", "d0", "a model request"), fail)
+    run.run(run.name("model", "d0", "a model request"), lambda: "ok")
+    assert list(journal.units("r")) == ["model:s#0"]

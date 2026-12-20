@@ -112,8 +112,19 @@ def site() -> str:
     return run.path() if run is not None else ""
 
 
+class Transient(Exception):
+    """A provider error Kedi retries (it carries an HTTP status)."""
+
+    status_code = 503
+
+
 def on_request(kind: str, user_text: str) -> None:
     log("request", reply=kind, text=user_text[:40])
+    marker = STATE / "failed-once"
+    if os.environ.get("FAIL_ONCE") and kind == "fruit" and "Oslo" in user_text and not marker.exists():
+        marker.write_text("1")
+        log("transient")
+        raise Transient("503 from the scripted provider")
     if os.environ.get("SLOW") and kind == "hi":
         log("slow")
         time.sleep(float(os.environ["SLOW"]))
@@ -267,7 +278,7 @@ def main() -> None:
             program,
             run_id=RUN_ID,
             journal=STATE / "journal.sqlite",
-            interrupted_tools=os.environ.get("POLICY", "rerun"),  # type: ignore[arg-type]
+            interrupted_tools=os.environ.get("POLICY") or None,  # type: ignore[arg-type]
             divergence=os.environ.get("DIVERGENCE", "strict"),  # type: ignore[arg-type]
             adapter=ADAPTER,
             mode=MODE,

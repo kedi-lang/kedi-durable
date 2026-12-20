@@ -25,6 +25,10 @@ Kedi internals used:
    ``kedi run``) sends requests without an agent run, so neither the capability nor the
    middleware sees them. Both module functions are wrapped. A seam would give one request hook
    that covers direct and agent mode alike.
+7. The harness adapters (``ClaudeAdapter``, ``CodexAdapter``, ``ACPAdapter``, ``A2AAdapter``,
+   ``JsonRpcAdapter``) and package adapters (``PackageAdapter``) have no hook here, so their
+   constructors are wrapped to refuse under an active durable run instead of running undurably.
+   A seam would make a whole harness call one unit (P1: under the interrupted-tool policy).
 """
 
 from __future__ import annotations
@@ -70,7 +74,41 @@ def install() -> None:
         _install_pydantic()
         _install_langchain()
         _install_direct()
+        _install_refusals()
         _installed = True
+
+
+_NOT_DURABLE = (
+    ("kedi.agent_adapter.adapters.claude", "ClaudeAdapter", "the Claude harness"),
+    ("kedi.agent_adapter.adapters.codex", "CodexAdapter", "the Codex harness"),
+    ("kedi.agent_adapter.adapters.acp", "ACPAdapter", "an ACP agent"),
+    ("kedi.agent_adapter.adapters.a2a", "A2AAdapter", "an A2A agent"),
+    ("kedi.agent_adapter.adapters.jsonrpc", "JsonRpcAdapter", "a JSON-RPC bridge"),
+    ("kedi.packages.adapters", "PackageAdapter", "a package adapter"),
+)
+
+
+def _install_refusals() -> None:
+    import importlib
+
+    for module_name, class_name, what in _NOT_DURABLE:
+        try:
+            cls = getattr(importlib.import_module(module_name), class_name)
+        except (ImportError, AttributeError):
+            continue
+        original = cls.__init__
+
+        def __init__(self: Any, *args: Any, _original: Any = original, _what: str = what, **kwargs: Any) -> None:
+            run = active_run()
+            if run is not None:
+                raise DurableError(
+                    f"{_what} is not durable yet: durable run {run.run_id!r} supports Pydantic AI "
+                    "and LangChain models only"
+                )
+            _original(self, *args, **kwargs)
+
+        __init__.__wrapped__ = original  # type: ignore[attr-defined]
+        cls.__init__ = __init__  # type: ignore[method-assign]
 
 
 def _install_direct() -> None:
