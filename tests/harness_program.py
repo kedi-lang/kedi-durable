@@ -5,7 +5,7 @@ python harness_program.py <adapter> <variant> <state-dir> <run-id>
 Environment:
 - PHASE: a label written into every event.
 - CRASH: none | tool_before_effect | tool_after_effect | after_tool_checkpoint | between_calls |
-  parallel_same_y | loop_second | second_tool.
+  parallel_same_y | loop_second | second_tool | python_block.
 - POLICY: rerun | ask. DIVERGENCE: strict | lenient.
 
 The model is scripted and every effect is logged, so the tests can count what was sent again and
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import time
 import traceback
@@ -60,44 +61,176 @@ def record(id: int, usage: str) -> str:
     return f"recorded {id}"
 
 
+@kedi.tool(risk="mutating")
+def file_report(city: str) -> str:
+    """File the weather report for a city in the work folder."""
+    log("effect", tool="file_report", city=city)
+    (STATE / "work" / "report.txt").write_text(f"{city}: sunny 21")
+    return f"filed {city}"
+
+
+def reset_workdir() -> str:
+    """Empty the work folder (a Python effect outside the program)."""
+    log("effect", tool="reset_workdir")
+    shutil.rmtree(STATE / "work", ignore_errors=True)
+    (STATE / "work").mkdir()
+    return "work"
+
+
+def report_saved(after: str = "") -> str:
+    """Whether the report is there now (``after``: an answer to wait for first)."""
+    return str((STATE / "work" / "report.txt").exists()).lower()
+
+
+def counted(name: str) -> str:
+    """A Python effect the tests count."""
+    log("effect", tool=name)
+    return name
+
+
+class Point:
+    """A class defined outside any module a second process could import it from."""
+
+    def __init__(self, x: int) -> None:
+        counted("point")
+        self.x = x
+
+
+Point.__module__ = "builtins"  # like a prelude class
+
+
 TOOLS = "```\nfrom harness_tools import lookup, record\n```\n"
+WORLD = (
+    "```\nfrom harness_tools import file_report, report_saved, reset_workdir\n```\n"
+    "~Weather(summary: str, temp: int)\n> approval: allow\n> use: file_report\n"
+)
+# The check reads b first, so it runs after the last request, live on resume.
+WORLD_END = (
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <b> / report saved: <`report_saved(b)`>\n"
+)
+# A prelude class whose fields differ between attempts (the prelude runs on every attempt).
+FORECAST = (
+    "```\nimport os\nfrom pydantic import BaseModel\nfrom harness_tools import lookup, record\n"
+    "class Forecast(BaseModel):\n    summary: str\n    temp: int\n"
+    "if os.environ.get('PHASE', 'run') != 'run':\n"
+    "    class Forecast(BaseModel):\n        summary: str\n        temp: int\n        wind: int = 0\n```\n"
+)
 
 SOURCES = {
     "base": (
-        TOOLS +
-        "~Weather(summary: str, temp: int)\n> history: enabled\n> use: lookup\n"
+        TOOLS + "~Weather(summary: str, temp: int)\n> history: enabled\n> use: lookup\n"
         "[a] << Say hi\n[w: Weather] << Weather in Ankara?\n= <a> / <`w.summary`> / <`w.temp`>\n"
     ),
     "base_allow": (
-        TOOLS +
-        "~Weather(summary: str, temp: int)\n> history: enabled\n> approval: allow\n> use: lookup\n"
+        TOOLS
+        + "~Weather(summary: str, temp: int)\n> history: enabled\n> approval: allow\n> use: lookup\n"
         "[a] << Say hi\n[w: Weather] << Weather in Ankara?\n= <a> / <`w.summary`> / <`w.temp`>\n"
     ),
     "edit": (
-        TOOLS +
-        "~Weather(summary: str, temp: int)\n> history: enabled\n> use: lookup\n"
+        TOOLS + "~Weather(summary: str, temp: int)\n> history: enabled\n> use: lookup\n"
         "[a] << Say hi\n[w: Weather] << Weather in Izmir?\n= <a> / <`w.summary`> / <`w.temp`>\n"
     ),
     "shifted": (
-        TOOLS +
-        "~Weather(summary: str, temp: int)\n> history: enabled\n> use: lookup\n"
+        TOOLS + "~Weather(summary: str, temp: int)\n> history: enabled\n> use: lookup\n"
         "[z] = `'unused'`\n"
         "[a] << Say hi\n[w: Weather] << Weather in Ankara?\n= <a> / <`w.summary`> / <`w.temp`>\n"
     ),
     "parallel_same": TOOLS + "[x] << Name a fruit\n[y] << Name a fruit\n= <x> / <y>\n",
     "loop": (
-        TOOLS +
-        "[out: list[str]] = `[]`\n"
+        TOOLS + "[out: list[str]] = `[]`\n"
         "> loop [city]: `['Oslo', 'Lima']`:\n"
         "  [s] << Name a fruit for <city>\n"
         "  `out.append(s)`\n"
         "= `' / '.join(out)`\n"
     ),
     "clock": "```\nimport time\n```\n[t] = `str(time.time_ns())`\n[a] << Say hi at <t>\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n",
+    "prelude_value": "```\nimport os\nGREETING = os.environ.get('PHASE', 'run')\n```\n[a] << Say hi as <GREETING>\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n",
     "budget": "> budget:\n    request_limit: 2\n[a] << Say hi\n[b] << Name a fruit for Oslo, after <a>\n[c] << Name a fruit for Lima, after <b>\n= <a> / <b> / <c>\n",
     "plain": "[a] << Say hi\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n",
     "typed": "~Weather(summary: str, temp: int)\n[a] << Say hi\n[w: Weather] << Weather in Ankara?\n= <a> / <`w.summary`> / <`w.temp`>\n",
     "two_tools": TOOLS + "> use: record\n[r] << Record entries 1 and 2\n= <r>\n",
+    # A Python statement empties the work folder; an agent's tool files a report in it.
+    "world": WORLD
+    + "[d] = `reset_workdir()`\n[w: Weather] << File the Ankara report under <d>\n"
+    + WORLD_END,
+    "world_inline": WORLD
+    + "[w: Weather] << File the Ankara report under <`reset_workdir()`>\n"
+    + WORLD_END,
+    "world_prelude": (
+        "```\nfrom harness_tools import file_report, report_saved, reset_workdir\nreset_workdir()\n```\n"
+        "~Weather(summary: str, temp: int)\n> approval: allow\n> use: file_report\n"
+        "[w: Weather] << File the Ankara report under work\n" + WORLD_END
+    ),
+    # Both iterations' requests are in flight at once; the map stage reads them.
+    "map_loop": (
+        TOOLS + "[out: list[str]] = `[]`\n> loop [city]: `['Oslo', 'Lima']`:\n"
+        "  [s] << Name a fruit for <city>\n> map:\n  `out.append(s)`\n= `' / '.join(out)`\n"
+    ),
+    "classes": (
+        "```\nfrom harness_tools import Point, counted\n```\n"
+        "~Weather(summary: str, temp: int)\n"
+        "[p: `Point`] = `Point(3)`\n[w: Weather] = `Weather(summary=counted('cold'), temp=4)`\n"
+        "[f] << Name a fruit for Oslo, after <`p.x`> <`w.summary`>\n= <`type(p).__name__`> <`p.x`> / <`type(w).__name__`> <`w.summary`> / <f>\n"
+    ),
+    # A loop's value is an element of an outer list, and Python changes it in place.
+    "nested_change": (
+        "```\nfrom harness_tools import counted\n```\n"
+        "[groups: list[list[str]]] = `[[], []]`\n> loop [g]: `groups`:\n  `g.append(counted('x'))`\n"
+        "[f] << Name a fruit for Oslo, after <`len(groups[0])`>\n= <`groups`> / <f>\n"
+    ),
+    # Lima's answer comes first, so its map continuation appends first; then the run dies.
+    "parallel_map_order": (
+        TOOLS + "[out: list[str]] = `[]`\n> loop [city]: `['Oslo', 'Lima']`:\n"
+        "  [s] << Name a fruit for <city>\n> map:\n  `out.append(s)`\n"
+        "[f] << Name a fruit for Paris, after <`len(out)`>\n= <`' / '.join(out)`> / <f>\n"
+    ),
+    # Python calls a procedure whose Python changes an outer list in place.
+    "nested_proc": (
+        "```\nfrom harness_tools import counted\n```\n[log: list[str]] = `[]`\n"
+        "@note(x: str) -> str:\n  `log.append(counted(x))`\n  = done\n"
+        "`note('a')`\n[f] << Name a fruit for Oslo, after <`len(log)`>\n= <`log`> / <f>\n"
+    ),
+    # A directive value empties the work folder (a definition: it runs on every attempt).
+    "world_directive": (
+        "```\nfrom harness_tools import file_report, report_saved, reset_workdir\n```\n"
+        "~Weather(summary: str, temp: int)\n> approval: allow\n> settings:\n"
+        "    tool_reason: `reset_workdir() == 'work'`\n> use: file_report\n"
+        "[w: Weather] << File the Ankara report under work\n" + WORLD_END
+    ),
+    # An agent's tool is a Kedi procedure whose Python changes an outer list in place.
+    "procedure_tool": (
+        "```\nfrom harness_tools import counted\n```\n~Weather(summary: str, temp: int)\n"
+        "[log: list[str]] = `[]`\n@note(x: str) -> str:\n  > tool:\n      risk: read_only\n"
+        "  `log.append(counted(x))`\n  = noted\n> use: note\n"
+        "[w: Weather] << Note the word a\n[b] << Name a fruit for Oslo, after <`w.temp`>\n"
+        "= <`log`> / <b>\n"
+    ),
+    # An imported module's procedure runs Python in a loop.
+    "imported": (
+        "> import: helpers\n[r] = <collect(a)>\n[f] << Name a fruit for Oslo, after <r>\n= <r> / <f>\n"
+    ),
+    "generator": TOOLS
+    + "[n: int] = `0`\n> loop [x]: `(i for i in range(2))`:\n  `n += 1`\n= <n>\n",
+    "python_block": (
+        "```\nfrom harness_tools import counted, crash_at\n```\n[a] << Say hi\n"
+        "[x: str] = ```\ncounted('block')\ncrash_at('python_block')\nreturn a + '!'\n```\n= <x>\n"
+    ),
+    "typed_by_python": FORECAST
+    + "[w: `Forecast`] << Weather in Ankara?\n[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n",
+    "typed_by_python_agent": FORECAST
+    + "> use: lookup\n[w: `Forecast`] << Weather in Ankara?\n[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n",
+}
+
+
+MODULES = {
+    "imported": {
+        "helpers.kedi": (
+            "```\nfrom harness_tools import counted\n```\n"
+            "@collect(x: str) -> str:\n  [out: list[str]] = `[]`\n"
+            "  > loop [i]: `[x, x + x]`:\n    `out.append(counted(i))`\n  = <`'+'.join(out)`>\n"
+            "> export:\n  collect\n"
+        )
+    }
 }
 
 
@@ -109,6 +242,18 @@ def reply_kind(user_text: str, has_tool_return: bool) -> str:
     if "Record entries" in user_text:
         return "done" if has_tool_return else "record_two"
     return "final" if has_tool_return else "tool_call"
+
+
+def tool_for(user_text: str) -> str:
+    if "Note" in user_text:
+        return "note"
+    return "file_report" if "report" in user_text else "lookup"
+
+
+def tool_args(user_text: str) -> dict[str, str]:
+    if "Note" in user_text:
+        return {"x": "a"}
+    return {"city": "Izmir" if "Izmir" in user_text else "Ankara"}
 
 
 def site() -> str:
@@ -127,7 +272,12 @@ class Transient(Exception):
 def on_request(kind: str, user_text: str) -> None:
     log("request", reply=kind, text=user_text[:40])
     marker = STATE / "failed-once"
-    if os.environ.get("FAIL_ONCE") and kind == "fruit" and "Oslo" in user_text and not marker.exists():
+    if (
+        os.environ.get("FAIL_ONCE")
+        and kind == "fruit"
+        and "Oslo" in user_text
+        and not marker.exists()
+    ):
         marker.write_text("1")
         log("transient")
         raise Transient("503 from the scripted provider")
@@ -143,7 +293,13 @@ def on_request(kind: str, user_text: str) -> None:
         crash_at("between_calls")
     if kind == "final":
         crash_at("after_tool_checkpoint")
+    if kind == "fruit" and "Oslo" in user_text and VARIANT == "parallel_map_order":
+        time.sleep(0.5)  # Lima's answer, and its map continuation, come first
+    if kind == "fruit" and "Paris" in user_text:
+        crash_at("paris")
     if kind == "fruit" and "Lima" in user_text:
+        if VARIANT == "map_loop":
+            time.sleep(0.4)  # the Oslo request, in flight too, finishes and is recorded first
         crash_at("loop_second")
 
 
@@ -155,10 +311,9 @@ def fruit_for(user_text: str) -> str:
 
 
 def pydantic_adapter() -> Any:
+    from kedi.agent_adapter.adapters.pydantic import PydanticAdapter
     from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
     from pydantic_ai.models.function import FunctionModel
-
-    from kedi.agent_adapter.adapters.pydantic import PydanticAdapter
 
     def model(messages: Any, info: Any) -> ModelResponse:
         last_user = max(
@@ -193,7 +348,7 @@ def pydantic_adapter() -> Any:
             return ModelResponse(parts=[TextPart('{"summary": "sunny", "temp": 21}')])
         if kind == "tool_call":
             city = "Izmir" if "Izmir" in user_text else "Ankara"
-            return ModelResponse(parts=[ToolCallPart("lookup", {"city": city})])
+            return ModelResponse(parts=[ToolCallPart(tool_for(user_text), tool_args(user_text))])
         return ModelResponse(
             parts=[ToolCallPart(info.output_tools[0].name, {"summary": "sunny", "temp": 21})]
         )
@@ -202,11 +357,10 @@ def pydantic_adapter() -> Any:
 
 
 def langchain_adapter() -> Any:
+    from kedi.agent_adapter.adapters.langchain.adapter import LangChainAdapter
     from langchain_core.language_models import BaseChatModel
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langchain_core.outputs import ChatGeneration, ChatResult
-
-    from kedi.agent_adapter.adapters.langchain.adapter import LangChainAdapter
 
     class Scripted(BaseChatModel):
         names: list[str] = []
@@ -215,7 +369,7 @@ def langchain_adapter() -> Any:
         def _llm_type(self) -> str:
             return "scripted"
 
-        def bind_tools(self, tools: Any, **kwargs: Any) -> "Scripted":
+        def bind_tools(self, tools: Any, **kwargs: Any) -> Scripted:
             names = [
                 getattr(t, "name", None)
                 or (t.get("function", {}).get("name") if isinstance(t, dict) else None)
@@ -224,16 +378,27 @@ def langchain_adapter() -> Any:
             ]
             return Scripted(names=names)
 
-        def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kw: Any) -> Any:
+        def _generate(
+            self, messages: Any, stop: Any = None, run_manager: Any = None, **kw: Any
+        ) -> Any:
             last_human = max(i for i, m in enumerate(messages) if isinstance(m, HumanMessage))
             user_text = str(messages[last_human].content)
             tool_return = any(
-                isinstance(m, ToolMessage) and m.name in ("lookup", "record")
+                isinstance(m, ToolMessage) and m.name in ("lookup", "record", "file_report", "note")
                 for m in messages[last_human + 1 :]
             )
             kind = reply_kind(user_text, tool_return)
             on_request(kind, user_text)
-            internal = ("lookup", "record", "read_artifact", "search_artifacts", "release_artifact", "run_artifact_code")
+            internal = (
+                "lookup",
+                "record",
+                "file_report",
+                "note",
+                "read_artifact",
+                "search_artifacts",
+                "release_artifact",
+                "run_artifact_code",
+            )
             outputs = [n for n in self.names if n not in internal]
             if kind == "record_two":
                 reply = AIMessage(
@@ -244,13 +409,27 @@ def langchain_adapter() -> Any:
                     ],
                 )
             elif kind in ("hi", "fruit", "done"):
-                reply = AIMessage({"hi": "hi", "fruit": fruit_for(user_text), "done": "both recorded"}[kind])
+                reply = AIMessage(
+                    {"hi": "hi", "fruit": fruit_for(user_text), "done": "both recorded"}[kind]
+                )
+            elif kind == "tool_call" and MODE == "direct":
+                # Direct mode has no tools: the typed answer comes back as JSON text.
+                log("request", reply="final", text=user_text[:40])
+                reply = AIMessage('{"summary": "sunny", "temp": 21}')
             elif kind == "tool_call":
                 city = "Izmir" if "Izmir" in user_text else "Ankara"
-                reply = AIMessage("", tool_calls=[{"name": "lookup", "args": {"city": city}, "id": "c1"}])
+                reply = AIMessage(
+                    "",
+                    tool_calls=[
+                        {"name": tool_for(user_text), "args": tool_args(user_text), "id": "c1"}
+                    ],
+                )
             else:
                 reply = AIMessage(
-                    "", tool_calls=[{"name": outputs[0], "args": {"summary": "sunny", "temp": 21}, "id": "c2"}]
+                    "",
+                    tool_calls=[
+                        {"name": outputs[0], "args": {"summary": "sunny", "temp": 21}, "id": "c2"}
+                    ],
                 )
             return ChatResult(generations=[ChatGeneration(message=reply)])
 
@@ -258,14 +437,18 @@ def langchain_adapter() -> Any:
 
 
 def main() -> None:
-    import kedi.app as app
+    from kedi import app
 
     import kedi_durable
 
     STATE.mkdir(parents=True, exist_ok=True)
-    sys.modules["harness_tools"] = sys.modules["__main__"]  # the program's Python block imports the tools
+    sys.modules["harness_tools"] = sys.modules[
+        "__main__"
+    ]  # the program's Python block imports the tools
     program = STATE / f"{RUN_ID}.kedi"
     program.write_text(SOURCES[VARIANT])
+    for name, text in MODULES.get(VARIANT, {}).items():
+        (STATE / name).write_text(text)
     build = pydantic_adapter if ADAPTER == "pydantic" else langchain_adapter
     app._build_runtime_adapter = lambda adapter, model, **kw: build()  # test model, not a provider
     if "parallel" in VARIANT:

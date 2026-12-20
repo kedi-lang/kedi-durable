@@ -1,10 +1,11 @@
 """Durable execution for Kedi programs.
 
-A durable run records each model request and tool call as it finishes. If the process dies, the
-same run ID resumes: recorded units are replayed without being sent again, and the program goes on
-live from where it stopped.
+A durable run records each model request, tool call and Python execution as it finishes. If the
+process dies, the same run ID resumes: recorded units are replayed without running again, and the
+program goes on live from where it stopped.
 """
 
+from .codec import Unrecordable
 from .engine import (
     ConcurrentRepeat,
     Divergence,
@@ -13,7 +14,7 @@ from .engine import (
     DurableRun,
     UnknownOutcome,
 )
-from .runner import DEFAULT_JOURNAL, Outcome, ProgramChanged, run
+from .runner import DEFAULT_JOURNAL, Outcome, ProgramChanged, RunChanged, run
 from .store import Journal, JournalError, RunInfo, RunInUse
 
 __all__ = [
@@ -27,8 +28,10 @@ __all__ = [
     "JournalError",
     "Outcome",
     "ProgramChanged",
+    "RunChanged",
     "RunInUse",
     "RunInfo",
     "UnknownOutcome",
+    "Unrecordable",
     "run",
 ]

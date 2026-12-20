@@ -1,9 +1,9 @@
 # kedi-durable
 
 Durable execution for [Kedi](https://github.com/kedi-lang/kedi) programs. A durable run records
-each model request and tool call as it finishes. If the process dies, running the same run ID
-again resumes it: recorded requests are replayed without being sent, and the program continues
-live from where it stopped.
+each model request, tool call and Python execution as it finishes. If the process dies, running
+the same run ID again resumes it: what finished is replayed from the record and does not run
+again, and the program continues live from where it stopped.
 
 **Status:** early, local development. This branch (`core-hook`) needs the Kedi build from the
 `durable-execution` branch, which has a private durability hook (see
@@ -26,33 +26,74 @@ kedi-durable list
 kedi-durable show report-2026-12-20
 ```
 
-Interrupted tools: a `read_only` tool runs again with an info line under either policy;
-other tools follow `interrupted_tools`.
+Interrupted units: a `read_only` tool runs again with an info line under either policy; other
+tools, and Python, follow `interrupted_tools`.
 
 The journal is one SQLite file, `.kedi/durable.sqlite` in the working directory unless you
 pass `journal=` (or `--journal`).
 
 ## What is recorded
 
-- **Units:** a unit is one model request or one tool call. Each one is recorded once it finishes.
-  A tool's start is also recorded before its body runs.
-- **Plain Python code** in the program is not recorded. It runs again on resume, so it must give
-  the same results the second time.
-- **How units are named:** by the Kedi statement that made them (its call path in the source),
-  so two statements that send the same request keep their own answers. Tool calls from one model
-  response are named by their call ids.
+- **Units:** a unit is one model request, one tool call, or one Python execution in the program
+  body. Each one is recorded once it finishes. A tool's start is recorded before its body runs.
+- **Python** is a unit wherever the program body runs it: an inline expression (a template's
+  `` <`…`> ``, `` [x] = `…` ``, a condition, a loop's values), a value block, and a statement run
+  for its effects. Its record holds the value it returned and what it did to the program's
+  bindings: what it assigned, and the new contents of what it changed in place. On resume it does
+  not run. Its value comes back, assignments are made again, and changes in place are made in
+  place again, so an outer list that holds a loop's value sees them too.
+- **Why:** Python that ran again while the units around it replayed could leave the world in a
+  state no uninterrupted run reaches. A statement that empties a work folder, followed by an
+  agent's tool that files a report there, ended a resumed run with no report and no error.
+- **Values** of Python and tool results are pickled, so they replay as the same objects. The
+  program's own classes and functions (a `~Type`, a class from the prelude) are written by name
+  and looked up in the program again. A value pickle cannot write (a generator, an open
+  connection) stops the first attempt, naming the statement: keep it in the prelude, or make it
+  data (`list(...)`). A journal holds pickles: load only journals you wrote.
+- **How units are named:** by the Kedi statement that made them (its call path in the source,
+  through imported modules too), and by the loop iteration they ran in, so two statements that
+  send the same request keep their own answers, and iterations in flight at once keep theirs.
+  Tool calls from one model response are named by their call ids. A unit inside another (Python
+  in a tool that is a Kedi procedure) is named under it.
+- **Units inside units:**
+  - Python that calls a procedure: what the procedure's Python changed in place is recorded with
+    the calling line, since the procedure does not run when the line replays.
+  - A tool that is a Kedi procedure: a finished one runs again on resume with every unit inside
+    it replaying, so what they did to the program's values is done again. Nothing in it runs for
+    real.
+- **Order:** map continuations run one after another in source order in a durable run, so their
+  changes to shared values are made, and replayed, in one order. Before a change in place
+  replays, the value must be in the state the change was made from; otherwise the run stops with
+  `Divergence` instead of losing a change.
 - **Direct and agent mode** are both covered, on the Pydantic AI and LangChain adapters.
+
+What runs on every attempt is what rebuilds the program in memory: the prelude, type
+expressions, defaults and directive values (`> settings:` values in backticks, hooks, MCP
+servers). Their effects outside the program repeat on resume, so they must be safe to repeat: a
+directive value that empties a folder empties it again.
 
 ## When a resume finds something different
 
+- **The run's settings changed:** another adapter, model, mode or arguments. The run stops with
+  `RunChanged` whatever the divergence mode: its records answer the run it started as.
 - **The program file changed** since the run started: the run stops with `ProgramChanged`. With
-  `divergence="lenient"` (`--lenient`) it continues, and every request that changed runs live.
+  `divergence="lenient"` (`--lenient`) it continues, and every unit that changed runs live.
   Units below an inserted or deleted line count as changed, because their source position moved.
-- **A request differs from the recorded one** at the same point, for example a prompt that reads
-  the clock: the run stops with `Divergence`, or runs that request live when lenient.
-- **A tool started and never finished:** its outcome is unknown.
+  Lenient mode after an edit is best effort; strict mode is the one that never mixes old and new.
+- **A unit differs from the recorded one** at the same point, for example a request whose output
+  class the prelude changed: the strict run stops with `Divergence`, and no other unit runs or
+  replays after it. When lenient, the unit runs live, and so does every unit recorded after it,
+  since it may have been built from it.
+- **A tool or Python started and never finished:** its outcome is unknown.
   - `interrupted_tools="rerun"` (the default) runs it again with a warning.
   - `"ask"` asks on a terminal. Without a terminal it stops with `UnknownOutcome`.
+  - Python waits for the answers it names before it counts as started, so a crash while it only
+    waits is not an interrupted unit.
+
+Python records do not wait for the disk one by one: every earlier record is on disk before a model
+request is sent or a tool starts, and when the run ends. Python that finished after the last of
+those when the process died runs again, without a warning unless the policy is `ask` (then each
+Python start is on disk before it runs).
 
 ## Not durable yet
 
@@ -68,14 +109,19 @@ Refused when they start inside a durable run:
 - **Package adapters.**
 
 Refused when it happens:
-- **Two requests from the same statement at the same time** (`ConcurrentRepeat`), because their
-  names would depend on timing. Loop iterations that run one after another are fine.
+- **Two units from the same statement at the same time** (`ConcurrentRepeat`), because their
+  names would depend on timing. Loop iterations are told apart by their index, so they are fine.
 - **Two tool calls in one run that reuse a call id at the same statement** (`DuplicateUnit`).
 
 Known gaps:
 - **Decision models** (`decide`): their requests are refused.
 - **Approvals:** a decision is not recorded, so an approval may be asked again on resume.
-- **Results:** tool results replay as their JSON form.
+- **Shared objects:** an object two bindings share stays shared on replay when one was assigned
+  from the other, or when the code changed it in place. Sharing deeper inside values recorded by
+  different units is not kept: a value Python took out of another (`` `report.sections` ``)
+  replays as a copy, so a later change through it does not reach the original.
+- **State outside the program's bindings** (a prelude-level dict a helper changes) is not
+  recorded, and a replayed unit leaves it as the rerun prelude made it.
 - **Hooks and tool attempts:** hook handlers run again on resume, and the `tool_attempt_limit`
   budget is not checked across a resume yet. The request budget is: a replayed request counts.
 
@@ -84,8 +130,10 @@ Known gaps:
 Kedi's `durable-execution` branch has a private hook, `kedi._durability`. It hands this package
 the following, with the trace frames of the Kedi statement that made each one:
 - every model request (direct and agent mode, Pydantic AI and LangChain, decision models);
-- every tool call (an agent's, and a direct-mode `@` call);
-- a tool's declared risk.
+- every tool call (an agent's, and a direct-mode `@` call), with its declared risk;
+- every Python execution in the program body, with the program bindings it can change and a way
+  to write recorded values back;
+- a trace frame for each loop iteration, with its index.
 
 The hook sits inside Kedi's request admission, so budgets count replayed requests. It is
 private, and its shape is not a decided contract. `kedi_durable/seam.py` lists what the package

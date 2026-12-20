@@ -1,0 +1,196 @@
+"""Pickle that names the program's own classes, and what a Python unit records."""
+
+from __future__ import annotations
+
+import types
+from concurrent.futures import Future
+from typing import Any
+
+import pytest
+
+from kedi_durable import codec
+from kedi_durable.hooks import DurableHook, _python_label, _python_record
+
+
+class Runtime:
+    """The parts of a running Kedi program the codec reads."""
+
+    def __init__(self, prelude: dict[str, Any], types_: dict[str, Any] | None = None) -> None:
+        self._prelude_env = prelude
+        self._import_env: dict[str, Any] = {}
+        self._type_env_stack = [types_ or {}]
+
+
+def program_classes() -> dict[str, Any]:
+    namespace: dict[str, Any] = {}
+    exec(  # noqa: S102 - classes defined the way a prelude defines them
+        "class Point:\n    def __init__(self, x):\n        self.x = x\n"
+        "def double(v):\n    return 2 * v\n",
+        namespace,
+    )
+    synthetic = types.new_class("Weather")
+    synthetic.__module__ = "_kedi_type_introspection_Weather_123"
+    return {"Point": namespace["Point"], "double": namespace["double"], "Weather": synthetic}
+
+
+def test_program_classes_and_functions_round_trip_by_name() -> None:
+    first = program_classes()
+    data = codec.dumps(
+        {"p": first["Point"](3), "f": first["double"], "w": first["Weather"]},
+        Runtime(
+            {"Point": first["Point"], "double": first["double"]}, {"Weather": first["Weather"]}
+        ),
+        what="Python at line 1",
+    )
+    # Another attempt defines the classes again; the record names them, so it finds the new ones.
+    again = program_classes()
+    value = codec.loads(
+        data,
+        Runtime(
+            {"Point": again["Point"], "double": again["double"]}, {"Weather": again["Weather"]}
+        ),
+    )
+    assert type(value["p"]) is again["Point"] and value["p"].x == 3
+    assert value["f"] is again["double"] and value["w"] is again["Weather"]
+
+
+def test_a_value_pickle_cannot_write_names_the_unit() -> None:
+    with pytest.raises(codec.Unrecordable, match="Python at line 4 left a value"):
+        codec.dumps((i for i in range(2)), Runtime({}), what="Python at line 4")
+    stray = program_classes()["Point"]
+    with pytest.raises(codec.Unrecordable, match="cannot record"):
+        codec.dumps(stray(1), Runtime({}), what="Python at line 5")
+
+
+def test_a_class_the_program_no_longer_defines_is_refused_on_load() -> None:
+    first = program_classes()
+    data = codec.dumps(first["Point"](1), Runtime({"Point": first["Point"]}), what="x")
+    with pytest.raises(codec.Unrecordable, match="no longer defines"):
+        codec.loads(data, Runtime({}))
+
+
+def test_a_pending_promise_is_left_alone_by_a_snapshot_and_resolved_in_a_record() -> None:
+    from kedi.promise import KediPromise
+
+    future: Future[Any] = Future()
+    promise = KediPromise(future, "a")
+    assert codec.snapshot([promise], Runtime({})) is codec.OPAQUE
+    assert not future.done()
+    future.set_result({"a": "hi"})
+    assert codec.loads(codec.dumps([promise], Runtime({}), what="x"), Runtime({})) == ["hi"]
+    assert codec.snapshot("text", Runtime({})) is codec.SKIP
+    assert codec.snapshot([1], Runtime({})) == codec.snapshot([1], Runtime({}))
+
+
+def test_a_record_keeps_assignments_changes_and_shared_objects() -> None:
+    shared: list[str] = ["a"]
+    other: list[str] = []
+    before = {"out": shared, "y": 1, "keep": other, "b": None}
+    snapshots = {"out": codec.snapshot(shared, None), "y": codec.SKIP}
+    shared.append("b")  # in place: the code named "out"
+    after = {"out": shared, "y": 2, "keep": other, "b": other}  # and it ran `b = keep`
+    record = _python_record(before, snapshots, other, after, None)
+    assert record["rebound"] == {"y": 2}
+    assert record["shared"] == {"b": "keep"}  # assigned an object "keep" holds: kept by name
+    assert record["changed"] == {"out": ["a", "b"]}
+    assert record["result"] is None and record["result_alias"] == "keep"
+    fresh = _python_record(before, {}, ["new"], {**after, "z": ["new"]}, None)
+    assert fresh["rebound"]["z"] == ["new"] and fresh["result_alias"] is None
+
+
+def test_a_change_in_place_keeps_the_object() -> None:
+    from pydantic import BaseModel
+
+    from kedi_durable.hooks import _change_in_place
+
+    class Model(BaseModel):
+        n: int
+
+    class Plain:
+        def __init__(self, n: int) -> None:
+            self.n = n
+
+    class Slotted:
+        __slots__ = ("n",)
+
+    items, table, members, model, plain = [1], {"a": 1}, {1}, Model(n=1), Plain(1)
+    assert _change_in_place(items, [1, 2]) and items == [1, 2]
+    assert _change_in_place(table, {"b": 2}) and table == {"b": 2}
+    assert _change_in_place(members, {3}) and members == {3}
+    assert _change_in_place(model, Model(n=5)) and model.n == 5
+    assert _change_in_place(plain, Plain(7)) and plain.n == 7
+    assert not _change_in_place(Slotted(), Slotted())
+    assert not _change_in_place(None, [1]) and not _change_in_place([1], (1,))
+
+
+def test_a_python_label_names_the_line_and_the_code() -> None:
+    class Span:
+        start_line = 7
+
+    class Frame:
+        span = Span()
+
+    class Run:
+        frames = (Frame(),)
+        code = "x" * 80
+
+    assert _python_label(Run()).startswith("Python at line 7 (xxx") and _python_label(
+        Run()
+    ).endswith("…)")
+    Run.frames = ()
+    Run.code = "a  +\n b"
+    assert _python_label(Run()) == "Python (a + b)"
+
+
+def test_without_an_active_run_python_runs_unchanged() -> None:
+    assert DurableHook(lambda: None).python(object(), lambda: 5) == 5
+
+
+class FakePython:
+    """A Python execution as Kedi hands it to the hook, over a plain dict of bindings."""
+
+    def __init__(self, bindings: dict[str, Any], code: str, run: Any) -> None:
+        from kedi.errors import KediTraceFrame
+
+        self.kind, self.code, self.runtime = "side_effects", code, None
+        self.frames = (KediTraceFrame(kind="python_side_effects", label="python statement"),)
+        self._bindings, self._run = bindings, run
+
+    def names(self) -> frozenset[str]:
+        return frozenset({"out"})
+
+    def bindings(self) -> dict[str, Any]:
+        return dict(self._bindings)
+
+    def rebind(self, rebound: dict[str, Any], changed: dict[str, Any]) -> None:
+        self._bindings.update(rebound)
+        self._bindings.update(changed)
+
+
+def test_a_change_replayed_onto_another_state_stops_the_run(tmp_path: Any) -> None:
+    from kedi_durable.engine import Divergence, DurableRun
+    from kedi_durable.store import Journal
+
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        _, recorded = journal.claim_run(
+            "r", program="p", program_digest="d", identity="{}", policy="rerun"
+        )
+        first = DurableRun(journal, "r", recorded, lambda: "s")
+        hook = DurableHook(lambda: first)
+        bindings: dict[str, Any] = {"out": []}
+        hook.python(FakePython(bindings, "out.append(1)", first), lambda: bindings["out"].append(1))
+        first._flushed() and first._flushed().result()
+        _, recorded = journal.claim_run(
+            "r", program="p", program_digest="d", identity="{}", policy="rerun"
+        )
+        resumed = DurableRun(journal, "r", recorded, lambda: "s")
+        hook = DurableHook(lambda: resumed)
+        # The list is not empty when the append replays: a unit that ran after it replayed first.
+        with pytest.raises(Divergence, match="not in the state it changed it from"):
+            hook.python(FakePython({"out": [2]}, "out.append(1)", resumed), lambda: None)
+        replay_from_empty = DurableRun(journal, "r", recorded, lambda: "s")
+        hook = DurableHook(lambda: replay_from_empty)
+        state: dict[str, Any] = {"out": []}
+        target = state["out"]
+        hook.python(FakePython(state, "out.append(1)", replay_from_empty), lambda: None)
+        assert state["out"] is target and target == [1]  # changed in place, not rebound

@@ -1,22 +1,27 @@
 """The durability hook Kedi calls (``kedi._durability``), and the codecs it uses.
 
-Kedi hands every model request and tool call to :class:`DurableHook`, in direct and agent mode,
-on Pydantic AI and LangChain, with the trace frames of the Kedi statement that made it and, for
-a tool, its declared risk. The hook turns each one into a unit of the active durable run. With no
-active run, it sends the call unchanged. Values cross the journal as JSON text through these
-codecs, never pickle.
+Kedi hands :class:`DurableHook` every model request and tool call, in direct and agent mode, on
+Pydantic AI and LangChain, and every Python execution in the program body, each with the trace
+frames of the Kedi statement that made it (and, for a tool, its declared risk). The hook turns
+each one into a unit of the active durable run. With no active run, the call runs unchanged.
+
+Model responses cross the journal as JSON text through exact codecs. Tool results and what
+Python leaves behind are pickled (:mod:`kedi_durable.codec`), so they replay as the same objects.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any, Callable
+from collections.abc import Callable
+from contextvars import ContextVar
+from typing import Any
 
 from pydantic import TypeAdapter
 from pydantic_ai.messages import ModelResponse
 from pydantic_core import to_jsonable_python
 
-from .engine import DurableError, DurableRun
+from . import codec
+from .engine import Divergence, DurableError, DurableRun
 from .naming import call_path, canonical_langchain_messages, canonical_pydantic_messages, digest_of
 
 _RESPONSE = TypeAdapter(ModelResponse)
@@ -39,14 +44,14 @@ def _tool_label(name: str, args: Any) -> str:
 # Model request codecs: (digest of the request, encode a response, decode a response) -------
 
 
-def _pydantic_digest(payload: dict[str, Any], *, with_settings: bool) -> str:
-    request = {
-        "messages": canonical_pydantic_messages(to_jsonable_python(payload["messages"])),
-        "parameters": to_jsonable_python(payload["parameters"]),
-    }
-    if with_settings:
-        request["settings"] = to_jsonable_python(payload["settings"])
-    return digest_of(request)
+def _pydantic_digest(payload: dict[str, Any]) -> str:
+    return digest_of(
+        {
+            "messages": canonical_pydantic_messages(to_jsonable_python(payload["messages"])),
+            "parameters": to_jsonable_python(payload["parameters"]),
+            "settings": to_jsonable_python(payload["settings"]),
+        }
+    )
 
 
 def _pydantic_encode(response: Any) -> str:
@@ -57,15 +62,36 @@ def _pydantic_decode(text: str, payload: dict[str, Any]) -> Any:
     return _RESPONSE.validate_json(text)
 
 
+def _langchain_tool(tool: Any) -> Any:
+    """A tool as the model is shown it: name, description and argument schema."""
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    try:
+        return convert_to_openai_tool(tool)
+    except Exception:  # noqa: BLE001 - a tool LangChain cannot describe is named only
+        return getattr(tool, "name", str(tool))
+
+
+def _schema(value: Any) -> Any:
+    """A response format's JSON schema, whatever form LangChain holds it in."""
+    schema = getattr(value, "schema", value)
+    if isinstance(schema, type) and hasattr(schema, "model_json_schema"):
+        return schema.model_json_schema()
+    return to_jsonable_python(schema, fallback=str)
+
+
 def _langchain_agent_digest(payload: dict[str, Any]) -> str:
     from langchain_core.messages import messages_to_dict
 
     request = payload["request"]
+    tools = [_langchain_tool(t) for t in (request.tools or [])]
+    response_format = getattr(request, "response_format", None)
     return digest_of(
         {
             "messages": canonical_langchain_messages(messages_to_dict(request.messages)),
             "system": str(getattr(request, "system_prompt", "") or ""),
-            "tools": sorted(getattr(t, "name", str(t)) for t in (request.tools or [])),
+            "tools": sorted(tools, key=lambda tool: json.dumps(tool, sort_keys=True, default=str)),
+            "response_format": None if response_format is None else _schema(response_format),
         }
     )
 
@@ -103,6 +129,7 @@ def _langchain_direct_digest(payload: dict[str, Any]) -> str:
                 messages_to_dict(convert_to_messages(payload["messages"]))
             ),
             "structured": payload["structured"],
+            "schema": payload.get("schema"),
         }
     )
 
@@ -124,44 +151,30 @@ def _langchain_direct_decode(text: str, payload: dict[str, Any]) -> Any:
     return messages_from_dict([record["raw"]])[0], record["parsed"]
 
 
-_MODEL_CODECS: dict[tuple[str, str], tuple[Callable[..., str], Callable[[Any], str], Callable[..., Any]]] = {
+_MODEL_CODECS: dict[
+    tuple[str, str], tuple[Callable[..., str], Callable[[Any], str], Callable[..., Any]]
+] = {
     ("pydantic", "agent"): (
-        lambda p: _pydantic_digest(p, with_settings=False),
+        _pydantic_digest,
         _pydantic_encode,
         _pydantic_decode,
     ),
     ("pydantic", "direct"): (
-        lambda p: _pydantic_digest(p, with_settings=True),
+        _pydantic_digest,
         _pydantic_encode,
         _pydantic_decode,
     ),
-    ("langchain", "agent"): (_langchain_agent_digest, _langchain_agent_encode, _langchain_agent_decode),
+    ("langchain", "agent"): (
+        _langchain_agent_digest,
+        _langchain_agent_encode,
+        _langchain_agent_decode,
+    ),
     ("langchain", "direct"): (
         _langchain_direct_digest,
         _langchain_direct_encode,
         _langchain_direct_decode,
     ),
 }
-
-
-# Tool result codecs ----------------------------------------------------------------------
-
-
-def _tool_encode(call: Any, result: Any) -> str:
-    # An agent's LangChain tool returns a ToolMessage; a Pydantic AI tool, its JSON-able value.
-    if call.adapter == "langchain":
-        from langchain_core.messages import messages_to_dict
-
-        return json.dumps(messages_to_dict([result]), ensure_ascii=False)
-    return json.dumps(to_jsonable_python(result), ensure_ascii=False)
-
-
-def _tool_decode(call: Any, text: str) -> Any:
-    if call.adapter == "langchain":
-        from langchain_core.messages import messages_from_dict
-
-        return messages_from_dict(json.loads(text))[0]
-    return json.loads(text)
 
 
 def _site(frames: Any) -> str:
@@ -174,14 +187,25 @@ def _site(frames: Any) -> str:
     return site
 
 
+def _python_label(run: Any) -> str:
+    span = run.frames[-1].span if run.frames else None
+    where = f" at line {span.start_line}" if span is not None else ""
+    code = " ".join(run.code.split())
+    if len(code) > 60:
+        code = code[:59] + "…"
+    return f"Python{where} ({code})"
+
+
 class DurableHook:
-    """What Kedi calls for each request and tool call (``kedi._durability._Hook``)."""
+    """What Kedi calls for each request, tool call and Python execution
+    (``kedi._durability._Hook``)."""
 
     def __init__(self, active: Callable[[], DurableRun | None]) -> None:
         self._active = active
+        self._runtime: Any = None
 
     def run_started(self, runtime: Any) -> None:
-        pass
+        self._runtime = runtime
 
     def run_finished(self, runtime: Any, error: BaseException | None) -> None:
         pass
@@ -239,15 +263,204 @@ class DurableHook:
         if run is None:
             return await send()
         unit = self._tool_unit(run, call)
+        live: list[Any] = []
 
-        async def execute() -> str:
-            return _tool_encode(call, await send())
+        async def execute() -> bytes:
+            live.append(await send())
+            return codec.dumps(live[0], self._runtime, what=unit.label)
 
-        return _tool_decode(call, await run.arun(unit, execute))
+        payload = await run.arun(unit, execute)
+        return live[0] if live else codec.loads(payload, self._runtime)
 
     def tool_call_sync(self, call: Any, send: Any) -> Any:
         run = self._active()
         if run is None:
             return send()
         unit = self._tool_unit(run, call)
-        return _tool_decode(call, run.run(unit, lambda: _tool_encode(call, send())))
+        live: list[Any] = []
+
+        def execute() -> bytes:
+            live.append(send())
+            return codec.dumps(live[0], self._runtime, what=unit.label)
+
+        payload = run.run(unit, execute)
+        return live[0] if live else codec.loads(payload, self._runtime)
+
+    def python(self, python: Any, execute: Any) -> Any:
+        """One Python execution as a unit: run it and record what it returned and what it left in
+        the program's bindings, or replay that record without running it."""
+        run = self._active()
+        if run is None:
+            return execute()
+        unit = run.name(
+            "python",
+            digest_of({"kind": python.kind, "code": python.code}),
+            _python_label(python),
+            site=_site(python.frames),
+            effectful=True,
+            batched=True,
+        )
+        runtime = python.runtime
+        _settle_inputs(python)
+        live: list[Any] = []
+
+        def call() -> bytes:
+            before = python.bindings()
+            names = python.names() & before.keys()
+            snapshots = {name: codec.snapshot(before[name], runtime) for name in names}
+            inner: dict[int, tuple[Any, str]] = {}
+            token = _inner_changes.set(inner)
+            try:
+                result = execute()
+            finally:
+                _inner_changes.reset(token)
+            live.append(result)
+            record = _python_record(before, snapshots, result, python.bindings(), runtime, inner)
+            _report_changes(record["changed"], record["changed_from"])
+            return codec.dumps(record, runtime, what=unit.label)
+
+        payload = run.run(unit, call)
+        if live:
+            return live[0]
+        record = codec.loads(payload, runtime)
+        current = python.bindings()
+        for name, expected in record["changed_from"].items():
+            snap = codec.snapshot(current.get(name), runtime)
+            if snap is codec.OPAQUE or snap is codec.SKIP or codec.fingerprint(snap) != expected:
+                raise run.stop(
+                    Divergence(
+                        f"{unit.label} changed {name!r} in place, and on resume {name!r} is not "
+                        "in the state it changed it from: units that change one value replayed "
+                        "in another order than they ran. The run stops rather than lose a change."
+                    )
+                )
+        # What the code changed in place is changed in place again, so whatever else holds the
+        # object (an outer list holding a loop's value) sees it, as it did the first time.
+        replaced = {
+            name: value
+            for name, value in record["changed"].items()
+            if not _change_in_place(current.get(name), value)
+        }
+        _report_changes(
+            {name: current[name] for name in record["changed"] if name not in replaced},
+            record["changed_from"],
+        )
+        python.rebind(record["rebound"], replaced)
+        if record["shared"] or record["result_alias"] is not None:
+            current = python.bindings()
+            python.rebind({name: current[held] for name, held in record["shared"].items()}, {})
+            if record["result_alias"] is not None:
+                return current[record["result_alias"]]
+        return record["result"]
+
+
+_inner_changes: ContextVar[dict[int, tuple[Any, str]] | None] = ContextVar(
+    "kedi_durable_inner_changes", default=None
+)
+"""Objects that units inside a running Python unit changed in place, with the fingerprint of the
+state they changed them from. The outer unit records the bindings that hold them: when it
+replays, its inner units do not run."""
+
+
+def _report_changes(changed: dict[str, Any], changed_from: dict[str, str]) -> None:
+    outer = _inner_changes.get()
+    if outer is None:
+        return
+    for name, value in changed.items():
+        outer.setdefault(id(value), (value, changed_from[name]))
+
+
+def _change_in_place(target: Any, value: Any) -> bool:
+    """Give ``target`` the contents of ``value``, keeping its identity. False if it cannot."""
+    if target is None or type(target) is not type(value):
+        return False
+    if isinstance(target, (list, bytearray)):
+        target[:] = value
+        return True
+    if isinstance(target, (dict, set)):
+        target.clear()
+        target.update(value)
+        return True
+    try:
+        state = vars(target)
+    except TypeError:
+        return False
+    state.clear()
+    state.update(vars(value))
+    for name in ("__pydantic_fields_set__", "__pydantic_extra__", "__pydantic_private__"):
+        if hasattr(value, name):
+            object.__setattr__(target, name, getattr(value, name))
+    return True
+
+
+def _settle_inputs(python: Any) -> None:
+    """Wait for the pending answers the code names before it starts. A crash while Python only
+    waits then leaves no started marker, and a resume does not warn about, or ask before, running
+    it. A failed answer is left for the code: it raises only if the code reads it. A run that
+    stopped (a divergence) stops here too."""
+    from kedi.promise import KediPromise, force
+
+    bindings = python.bindings()
+    for name in python.names() & bindings.keys():
+        if isinstance(bindings[name], KediPromise):
+            try:
+                force(bindings[name])
+            except Exception:  # noqa: BLE001, S110 - the code meets it again if it reads it
+                pass
+
+
+def _python_record(
+    before: dict[str, Any],
+    snapshots: dict[str, Any],
+    result: Any,
+    after: dict[str, Any],
+    runtime: Any,
+    inner: dict[int, tuple[Any, str]] | None = None,
+) -> dict[str, Any]:
+    """What one Python execution did to the program's bindings, and what it returned.
+
+    - ``rebound``: bindings it assigned a new object.
+    - ``shared``: bindings it assigned an object another binding already held (``b = a``),
+      by that binding's name, so they stay one object on replay.
+    - ``changed``: bindings it changed in place, with their new contents, and ``changed_from``
+      the fingerprint of the state each was changed from. ``inner`` adds what units inside it
+      (Python in a procedure it called) changed in place.
+    - ``result`` or ``result_alias``: the value, or the binding that holds it.
+    """
+    rebound = {
+        name: value
+        for name, value in after.items()
+        if name not in before or before[name] is not value
+    }
+    changed: dict[str, Any] = {}
+    changed_from: dict[str, str] = {}
+    for name, snap in snapshots.items():
+        if name not in after or name in rebound or snap is codec.SKIP or snap is codec.OPAQUE:
+            continue
+        if codec.snapshot(after[name], runtime) != snap:
+            changed[name] = after[name]
+            changed_from[name] = codec.fingerprint(snap)
+    for name, value in after.items():
+        held = (inner or {}).get(id(value))
+        if held is not None and held[0] is value and name not in rebound and name not in changed:
+            changed[name] = value
+            changed_from[name] = held[1]
+
+    def holder(value: Any) -> str | None:
+        if isinstance(value, codec.IMMUTABLE):
+            return None
+        return next(
+            (name for name, held in after.items() if held is value and name not in rebound),
+            None,
+        )
+
+    shared = {name: held for name, value in rebound.items() if (held := holder(value))}
+    result_alias = holder(result)
+    return {
+        "rebound": {name: value for name, value in rebound.items() if name not in shared},
+        "shared": shared,
+        "changed": changed,
+        "changed_from": changed_from,
+        "result": None if result_alias is not None else result,
+        "result_alias": result_alias,
+    }

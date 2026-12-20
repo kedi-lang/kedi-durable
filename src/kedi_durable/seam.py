@@ -2,8 +2,9 @@
 
 Kedi calls :class:`~kedi_durable.hooks.DurableHook` through its private durability seam
 (``kedi._durability``, a Kedi branch for #119; not public API). Kedi hands the hook every model
-request and tool call, in direct and agent mode, on Pydantic AI and LangChain, with the trace
-frames of the Kedi statement that made it and a tool's declared risk.
+request and tool call, in direct and agent mode, on Pydantic AI and LangChain, and every Python
+execution in the program body, with the trace frames of the Kedi statement that made it (a loop
+iteration has a frame of its own) and a tool's declared risk.
 
 Kedi internals still used here, for the contract options:
 
@@ -102,7 +103,9 @@ def _install_refusals() -> None:
             continue
         original = cls.__init__
 
-        def __init__(self: Any, *args: Any, _original: Any = original, _what: str = what, **kwargs: Any) -> None:
+        def __init__(
+            self: Any, *args: Any, _original: Any = original, _what: str = what, **kwargs: Any
+        ) -> None:
             run = active_run()
             if run is not None:
                 raise DurableError(

@@ -11,7 +11,6 @@ import sys
 import time
 
 import pytest
-
 from conftest import HARNESS, Harness
 
 ADAPTERS = ["pydantic", "langchain"]
@@ -62,7 +61,9 @@ def test_direct_mode_requests_are_units_too(harness: Harness, adapter: str) -> N
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
-def test_ask_without_a_terminal_stops_at_an_interrupted_mutating_tool(harness: Harness, adapter: str) -> None:
+def test_ask_without_a_terminal_stops_at_an_interrupted_mutating_tool(
+    harness: Harness, adapter: str
+) -> None:
     env = {"TOOL_RISK": "mutating"}
     harness.run(adapter, "base_allow", CRASH="tool_before_effect", **env)
     asked = harness.run(adapter, "base_allow", PHASE="ask", POLICY="ask", **env)
@@ -77,7 +78,9 @@ def test_ask_without_a_terminal_stops_at_an_interrupted_mutating_tool(harness: H
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
-def test_an_interrupted_read_only_tool_runs_again_even_under_ask(harness: Harness, adapter: str) -> None:
+def test_an_interrupted_read_only_tool_runs_again_even_under_ask(
+    harness: Harness, adapter: str
+) -> None:
     """P1: Kedi passes the tool's risk, and a read-only tool runs again with an info line."""
     harness.run(adapter, "base", CRASH="tool_before_effect")
     resumed = harness.run(adapter, "base", PHASE="resume", POLICY="ask")
@@ -95,7 +98,9 @@ def test_an_edited_program_stops_a_strict_resume(harness: Harness, adapter: str)
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
-def test_a_lenient_resume_runs_only_the_changed_requests_live(harness: Harness, adapter: str) -> None:
+def test_a_lenient_resume_runs_only_the_changed_requests_live(
+    harness: Harness, adapter: str
+) -> None:
     harness.run(adapter, "base")
     edited = harness.run(adapter, "edit", PHASE="edited", DIVERGENCE="lenient")
     assert edited.outcome.get("result") == RESULT, edited.outcome
@@ -117,16 +122,31 @@ def test_a_line_inserted_above_shifts_every_later_unit(harness: Harness, adapter
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
-def test_a_request_that_changes_between_attempts_is_a_divergence(harness: Harness, adapter: str) -> None:
-    """The program is unchanged, but a prompt reads the clock: the resumed request differs."""
+def test_a_clock_read_by_python_replays_the_value_it_read(harness: Harness, adapter: str) -> None:
+    """A prompt reads the clock through Python. The Python unit replays the first attempt's time,
+    so the recorded request matches and the run resumes instead of diverging."""
     harness.run(adapter, "clock", MODE="direct", CRASH="fruit")
     resumed = harness.run(adapter, "clock", MODE="direct", PHASE="resume")
+    assert resumed.outcome.get("result") == "hi / fig-Oslo-resume", resumed.outcome
+    assert harness.requests("resume") == ["fruit"]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_a_request_that_changes_between_attempts_is_a_divergence(
+    harness: Harness, adapter: str
+) -> None:
+    """The prelude runs on every attempt. A prompt that reads a prelude value set from the
+    environment differs on resume, and a strict run stops before sending it."""
+    harness.run(adapter, "prelude_value", MODE="direct", CRASH="fruit")
+    resumed = harness.run(adapter, "prelude_value", MODE="direct", PHASE="resume")
     assert "Divergence" in resumed.outcome.get("error", ""), resumed.outcome
     assert harness.requests("resume") == []
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
-def test_two_sites_with_the_same_prompt_keep_their_own_answers(harness: Harness, adapter: str) -> None:
+def test_two_sites_with_the_same_prompt_keep_their_own_answers(
+    harness: Harness, adapter: str
+) -> None:
     """x and y send byte-identical requests in parallel. y dies in flight; on resume x keeps its
     recorded answer and only y runs live. A key by request content would hand y x's answer."""
     crashed = harness.run(adapter, "parallel_same", MODE="direct", CRASH="parallel_same_y")
@@ -148,7 +168,9 @@ def test_loop_iterations_of_one_site_are_numbered(harness: Harness, adapter: str
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
 @pytest.mark.parametrize("mode", ["direct", "agent"])
-def test_a_retried_request_does_not_shift_later_keys(harness: Harness, adapter: str, mode: str) -> None:
+def test_a_retried_request_does_not_shift_later_keys(
+    harness: Harness, adapter: str, mode: str
+) -> None:
     """The first Oslo request fails with a retryable 503 and Kedi retries it. The failed attempt
     leaves no record, so it must not use up an occurrence number at that site."""
     crashed = harness.run(adapter, "loop", MODE=mode, CRASH="loop_second", FAIL_ONCE="1")
@@ -159,7 +181,9 @@ def test_a_retried_request_does_not_shift_later_keys(harness: Harness, adapter: 
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
-def test_two_tool_calls_from_one_response_are_keyed_by_their_call_ids(harness: Harness, adapter: str) -> None:
+def test_two_tool_calls_from_one_response_are_keyed_by_their_call_ids(
+    harness: Harness, adapter: str
+) -> None:
     crashed = harness.run(adapter, "two_tools", CRASH="second_tool")
     assert crashed.returncode == 17
     resumed = harness.run(adapter, "two_tools", PHASE="resume")
@@ -204,20 +228,28 @@ def test_recorded_keys_carry_the_kedi_call_path(harness: Harness, adapter: str) 
     assert harness.run(adapter, "base").outcome["result"] == RESULT
     with Journal(harness.state / "journal.sqlite", fullfsync=False) as journal:
         keys = list(journal.units("r1"))
-    assert len(keys) == 4
-    for key in keys:
+    requests = [key for key in keys if not key.startswith("python:")]
+    assert len(requests) == 4
+    for key in requests:
         path = key.split(":", 1)[1]
         assert "raw invoke" in path, key  # the Kedi statement that made the request
+    python = [key for key in keys if key.startswith("python:")]
+    assert len(python) == 2 and all("python_inline" in key for key in python), python
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
 @pytest.mark.parametrize("mode", ["direct", "agent"])
-def test_a_resume_does_not_reset_the_request_budget(harness: Harness, adapter: str, mode: str) -> None:
+def test_a_resume_does_not_reset_the_request_budget(
+    harness: Harness, adapter: str, mode: str
+) -> None:
     """P1 test 5: with request_limit 2, a, b and c cannot all run. The run dies while b is in
     flight; on resume a is replayed and still counts, b runs live, and c is refused."""
     crashed = harness.run(adapter, "budget", MODE=mode, CRASH="fruit")
     assert crashed.returncode == 17
     resumed = harness.run(adapter, "budget", MODE=mode, PHASE="resume")
     assert "result" not in resumed.outcome, resumed.outcome
-    assert "budget" in resumed.outcome.get("error", "").lower() or "limit" in resumed.outcome.get("error", "").lower(), resumed.outcome
+    assert (
+        "budget" in resumed.outcome.get("error", "").lower()
+        or "limit" in resumed.outcome.get("error", "").lower()
+    ), resumed.outcome
     assert harness.requests("resume") == ["fruit"]  # b only; c is refused before it is sent

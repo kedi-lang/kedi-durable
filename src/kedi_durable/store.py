@@ -19,18 +19,20 @@ import socket
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE runs (
     run_id TEXT PRIMARY KEY,
     program TEXT NOT NULL,
     program_digest TEXT NOT NULL,
+    identity TEXT NOT NULL,
     policy TEXT NOT NULL,
     status TEXT NOT NULL,
     result TEXT,
@@ -43,10 +45,11 @@ CREATE TABLE runs (
 CREATE TABLE units (
     run_id TEXT NOT NULL REFERENCES runs(run_id),
     key TEXT NOT NULL,
+    seq INTEGER NOT NULL,
     kind TEXT NOT NULL,
     status TEXT NOT NULL,
     digest TEXT NOT NULL,
-    payload TEXT,
+    payload BLOB,
     label TEXT NOT NULL,
     updated_at REAL NOT NULL,
     PRIMARY KEY (run_id, key)
@@ -64,11 +67,12 @@ class RunInUse(JournalError):
 
 @dataclass(frozen=True)
 class RecordedUnit:
-    kind: str
-    status: str  # "started" (a tool began and has no outcome yet) or "done"
+    kind: str  # "model", "tool" or "python"
+    status: str  # "started" (began, and has no outcome yet) or "done"
     digest: str
-    payload: str | None
+    payload: str | bytes | None  # a model response's JSON text; pickled Python values
     label: str
+    seq: int = 0  # the order of the records of a run: a unit is recorded after its inputs
 
 
 @dataclass(frozen=True)
@@ -76,8 +80,9 @@ class RunInfo:
     run_id: str
     program: str
     program_digest: str
+    identity: str  # JSON: the adapter, model, mode and arguments the run started with
     policy: str
-    status: str  # "running", "finished" or "failed"
+    status: str  # "running", "finished", "failed" or "interrupted"
     result: str | None
     error: str | None
     owner_pid: int | None
@@ -128,11 +133,12 @@ class Journal:
                         db.execute(statement.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS"))
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.execute("COMMIT")
-        elif version > SCHEMA_VERSION:
+        elif version != SCHEMA_VERSION:
             db.close()
+            newer = "a newer" if version > SCHEMA_VERSION else "an older"
             raise JournalError(
-                f"{self.path} was written by a newer kedi-durable (journal schema {version}; "
-                f"this version reads up to {SCHEMA_VERSION})"
+                f"{self.path} was written by {newer} kedi-durable (journal schema {version}; "
+                f"this version reads {SCHEMA_VERSION}); use another journal file"
             )
         return db
 
@@ -158,7 +164,9 @@ class Journal:
                 self._commit(db, batch)
         db.close()
 
-    def _commit(self, db: sqlite3.Connection, batch: list[tuple[Callable[..., Any], Future[Any]]]) -> None:
+    def _commit(
+        self, db: sqlite3.Connection, batch: list[tuple[Callable[..., Any], Future[Any]]]
+    ) -> None:
         """Run a batch in one transaction. If the batch fails, run each operation on its own, so
         one bad operation fails only its own caller."""
         live = [(op, fut) for op, fut in batch if fut.set_running_or_notify_cancel()]
@@ -214,7 +222,7 @@ class Journal:
     # Runs -----------------------------------------------------------------------------------
 
     def claim_run(
-        self, run_id: str, *, program: str, program_digest: str, policy: str
+        self, run_id: str, *, program: str, program_digest: str, identity: str, policy: str
     ) -> tuple[RunInfo | None, dict[str, RecordedUnit]]:
         """Take ownership of ``run_id`` for this process and load what it recorded.
 
@@ -237,8 +245,8 @@ class Journal:
                     raise RunInUse(f"run {run_id!r} is running in process {before.owner_pid}")
             if before is None:
                 db.execute(
-                    "INSERT INTO runs VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?)",
-                    (run_id, program, program_digest, policy, pid, host, now, now),
+                    "INSERT INTO runs VALUES (?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?)",
+                    (run_id, program, program_digest, identity, policy, pid, host, now, now),
                 )
             else:
                 db.execute(
@@ -246,14 +254,7 @@ class Journal:
                     "updated_at = ? WHERE run_id = ?",
                     (pid, host, now, run_id),
                 )
-            units = {
-                key: RecordedUnit(kind, status, digest, payload, label)
-                for key, kind, status, digest, payload, label in db.execute(
-                    "SELECT key, kind, status, digest, payload, label FROM units WHERE run_id = ?",
-                    (run_id,),
-                )
-            }
-            return before, units
+            return before, _units(db, run_id)
 
         return self.submit(op).result()
 
@@ -297,17 +298,8 @@ class Journal:
         return self.submit(op).result()
 
     def units(self, run_id: str) -> dict[str, RecordedUnit]:
-        def op(db: sqlite3.Connection) -> dict[str, RecordedUnit]:
-            return {
-                key: RecordedUnit(kind, status, digest, payload, label)
-                for key, kind, status, digest, payload, label in db.execute(
-                    "SELECT key, kind, status, digest, payload, label FROM units "
-                    "WHERE run_id = ? ORDER BY updated_at",
-                    (run_id,),
-                )
-            }
-
-        return self.submit(op).result()
+        """A run's recorded units, in the order they were recorded."""
+        return self.submit(lambda db: _units(db, run_id)).result()
 
     # Units ----------------------------------------------------------------------------------
 
@@ -316,8 +308,18 @@ class Journal:
 
         def op(db: sqlite3.Connection) -> None:
             db.execute(
-                "INSERT OR REPLACE INTO units VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (run_id, key, unit.kind, unit.status, unit.digest, unit.payload, unit.label, now),
+                "INSERT OR REPLACE INTO units VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    key,
+                    unit.seq,
+                    unit.kind,
+                    unit.status,
+                    unit.digest,
+                    unit.payload,
+                    unit.label,
+                    now,
+                ),
             )
 
         return self.submit(op)
@@ -327,6 +329,17 @@ class Journal:
             db.execute("DELETE FROM units WHERE run_id = ? AND key = ?", (run_id, key))
 
         return self.submit(op)
+
+
+def _units(db: sqlite3.Connection, run_id: str) -> dict[str, RecordedUnit]:
+    return {
+        key: RecordedUnit(kind, status, digest, payload, label, seq)
+        for key, seq, kind, status, digest, payload, label in db.execute(
+            "SELECT key, seq, kind, status, digest, payload, label FROM units "
+            "WHERE run_id = ? ORDER BY seq",
+            (run_id,),
+        )
+    }
 
 
 def _alive(pid: int) -> bool:

@@ -13,12 +13,14 @@ from kedi_durable.store import Journal, RecordedUnit
 @pytest.fixture
 def journal(tmp_path: Path):
     with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
-        journal.claim_run("r", program="p", program_digest="d", policy="rerun")
+        journal.claim_run("r", program="p", program_digest="d", identity="{}", policy="rerun")
         yield journal
 
 
 def make_run(journal: Journal, site: str = "s", **kw) -> DurableRun:
-    _, recorded = journal.claim_run("r", program="p", program_digest="d", policy="rerun")
+    _, recorded = journal.claim_run(
+        "r", program="p", program_digest="d", identity="{}", policy="rerun"
+    )
     return DurableRun(journal, "r", recorded, lambda: site, **kw)
 
 
@@ -32,19 +34,25 @@ def test_a_finished_unit_replays_without_running(journal: Journal) -> None:
     assert calls == [] and resumed.counts.replayed == 1
 
 
-def test_a_changed_request_stops_a_strict_run_and_runs_live_in_a_lenient_one(journal: Journal) -> None:
+def test_a_changed_request_stops_a_strict_run_and_runs_live_in_a_lenient_one(
+    journal: Journal,
+) -> None:
     first = make_run(journal)
     first.run(first.name("model", "d1", "a model request"), lambda: "old")
     strict = make_run(journal)
-    with pytest.raises(Divergence, match="differs from the request"):
+    with pytest.raises(Divergence, match="differs from the unit"):
         strict.run(strict.name("model", "d2", "a model request"), lambda: "new")
     lenient = make_run(journal, divergence="lenient")
     assert lenient.run(lenient.name("model", "d2", "a model request"), lambda: "new") == "new"
     assert journal.units("r")["model:s#0"].digest == "d2"
 
 
-def test_an_interrupted_tool_reruns_with_a_warning(journal: Journal, capsys: pytest.CaptureFixture[str]) -> None:
-    journal.put_unit("r", "tool:s:c1", RecordedUnit("tool", "started", "d", None, "tool t()")).result()
+def test_an_interrupted_tool_reruns_with_a_warning(
+    journal: Journal, capsys: pytest.CaptureFixture[str]
+) -> None:
+    journal.put_unit(
+        "r", "tool:s:c1", RecordedUnit("tool", "started", "d", None, "tool t()")
+    ).result()
     run = make_run(journal)
     assert run.run(run.name("tool", "d", "tool t()", call_id="c1"), lambda: "ok") == "ok"
     assert "tool t() started in an earlier attempt and never finished" in capsys.readouterr().err
@@ -52,7 +60,9 @@ def test_an_interrupted_tool_reruns_with_a_warning(journal: Journal, capsys: pyt
 
 
 def test_ask_stops_an_interrupted_tool_unless_confirmed(journal: Journal) -> None:
-    journal.put_unit("r", "tool:s:c1", RecordedUnit("tool", "started", "d", None, "tool t()")).result()
+    journal.put_unit(
+        "r", "tool:s:c1", RecordedUnit("tool", "started", "d", None, "tool t()")
+    ).result()
     refused = make_run(journal, interrupted_tools="ask", confirm=lambda question: False)
     with pytest.raises(UnknownOutcome, match="its outcome is unknown"):
         refused.run(refused.name("tool", "d", "tool t()", call_id="c1"), lambda: "ok")
@@ -60,7 +70,9 @@ def test_ask_stops_an_interrupted_tool_unless_confirmed(journal: Journal) -> Non
     with pytest.raises(UnknownOutcome):
         no_terminal.run(no_terminal.name("tool", "d", "tool t()", call_id="c1"), lambda: "ok")
     confirmed = make_run(journal, interrupted_tools="ask", confirm=lambda question: True)
-    assert confirmed.run(confirmed.name("tool", "d", "tool t()", call_id="c1"), lambda: "ok") == "ok"
+    assert (
+        confirmed.run(confirmed.name("tool", "d", "tool t()", call_id="c1"), lambda: "ok") == "ok"
+    )
 
 
 def test_a_tool_that_raises_forgets_its_start(journal: Journal) -> None:
@@ -75,7 +87,9 @@ def test_a_tool_that_raises_forgets_its_start(journal: Journal) -> None:
 
 
 @pytest.mark.parametrize("stop", [KeyboardInterrupt, asyncio.CancelledError])
-def test_a_tool_stopped_by_ctrl_c_or_cancellation_keeps_its_start(journal: Journal, stop: type[BaseException]) -> None:
+def test_a_tool_stopped_by_ctrl_c_or_cancellation_keeps_its_start(
+    journal: Journal, stop: type[BaseException]
+) -> None:
     run = make_run(journal)
 
     async def interrupted() -> str:
@@ -102,7 +116,9 @@ def test_concurrent_requests_from_one_site_are_refused(journal: Journal) -> None
         release.wait(5)
         return "slow"
 
-    first = threading.Thread(target=lambda: run.run(run.name("model", "d0", "a model request"), slow))
+    first = threading.Thread(
+        target=lambda: run.run(run.name("model", "d0", "a model request"), slow)
+    )
     first.start()
     inside.wait(5)
     with pytest.raises(ConcurrentRepeat, match="same Kedi statement"):
@@ -134,3 +150,132 @@ def test_a_failed_request_gives_its_number_back(journal: Journal) -> None:
         run.run(run.name("model", "d0", "a model request"), fail)
     run.run(run.name("model", "d0", "a model request"), lambda: "ok")
     assert list(journal.units("r")) == ["model:s#0"]
+
+
+def test_a_lenient_run_does_not_replay_what_was_recorded_after_a_changed_unit(
+    journal: Journal,
+) -> None:
+    """A unit recorded after the changed one may have been built from it, so it runs live too.
+    A unit recorded before it replays."""
+    first = make_run(journal)
+    for site, digest in (("a", "da"), ("b", "db"), ("c", "dc")):
+        first.run(
+            first.name("model", digest, f"request {site}", site=site),
+            lambda site=site: f"old {site}",
+        )
+    resumed = make_run(journal, divergence="lenient")
+    answers = [
+        resumed.run(
+            resumed.name("model", digest, f"request {site}", site=site),
+            lambda site=site: f"new {site}",
+        )
+        for site, digest in (("a", "da"), ("b", "changed"), ("c", "dc"))
+    ]
+    assert answers == ["old a", "new b", "new c"]
+    assert (resumed.counts.replayed, resumed.counts.live) == (1, 2)
+
+
+def test_a_strict_divergence_stops_every_later_unit(journal: Journal) -> None:
+    first = make_run(journal)
+    first.run(first.name("model", "d1", "request a", site="a"), lambda: "a")
+    first.run(first.name("model", "d2", "request b", site="b"), lambda: "b")
+    resumed = make_run(journal)
+    with pytest.raises(Divergence):
+        resumed.run(resumed.name("model", "changed", "request a", site="a"), lambda: "x")
+    # b's record matches, but the run has stopped: it neither replays nor runs.
+    with pytest.raises(Divergence, match="request a"):
+        resumed.run(resumed.name("model", "d2", "request b", site="b"), lambda: "x")
+
+
+def test_python_records_reach_the_disk_before_the_next_request_is_sent(journal: Journal) -> None:
+    run = make_run(journal)
+    python = run.name("python", "dp", "Python at line 1", site="p", effectful=True, batched=True)
+    assert run.run(python, lambda: b"value") == b"value"
+    seen: list[bool] = []
+
+    def send() -> str:
+        seen.append(run._queued is not None and run._queued.done())
+        return "answer"
+
+    run.run(run.name("model", "dm", "a request", site="m"), send)
+    assert seen == [True]
+    assert [unit.kind for unit in journal.units("r").values()] == ["python", "model"]
+
+
+def test_a_python_start_is_on_disk_before_it_runs_under_ask(journal: Journal) -> None:
+    run = make_run(journal, interrupted_tools="ask", confirm=lambda question: True)
+    seen: list[str] = []
+
+    def body() -> bytes:
+        seen.append(journal.units("r")["python:p#0"].status)
+        return b"value"
+
+    run.run(
+        run.name("python", "dp", "Python at line 1", site="p", effectful=True, batched=True), body
+    )
+    assert seen == ["started"]
+
+
+def test_a_record_nothing_waited_for_that_failed_stops_the_run(journal: Journal) -> None:
+    from concurrent.futures import Future
+
+    from kedi_durable.engine import DurableError
+
+    run = make_run(journal)
+
+    def fail(*args: object) -> Future[None]:
+        future: Future[None] = Future()
+        future.set_exception(OSError("disk full"))
+        return future
+
+    journal.put_unit = fail  # type: ignore[method-assign]
+    run.run(
+        run.name("python", "dp", "Python at line 1", site="p", effectful=True, batched=True),
+        lambda: b"v",
+    )
+    with pytest.raises(DurableError, match="disk full"):
+        run.run(run.name("model", "dm", "a request", site="m"), lambda: "answer")
+
+
+def test_a_unit_inside_another_is_named_under_it(journal: Journal) -> None:
+    run = make_run(journal)
+    inner: list[str] = []
+
+    def tool() -> bytes:
+        inner.append(
+            run.name("python", "dp", "Python at line 3", site="p", effectful=True, batched=True).key
+        )
+        return b"done"
+
+    run.run(run.name("tool", "dt", "tool t()", call_id="c1", site="s"), tool)
+    assert inner == ["python:tool:s:c1>p#0"]
+
+
+def test_a_finished_tool_with_units_inside_runs_again_and_they_replay(journal: Journal) -> None:
+    first = make_run(journal)
+
+    def tool() -> bytes:
+        inner = first.name(
+            "python", "dp", "Python at line 3", site="p", effectful=True, batched=True
+        )
+        first.run(inner, lambda: b"inner")
+        return b"done"
+
+    first.run(first.name("tool", "dt", "tool t()", call_id="c1", site="s"), tool)
+    first._flushed() and first._flushed().result()
+    resumed = make_run(journal)
+    ran: list[bytes] = []
+
+    def again() -> bytes:
+        inner = resumed.name(
+            "python", "dp", "Python at line 3", site="p", effectful=True, batched=True
+        )
+        ran.append(resumed.run(inner, lambda: b"live"))
+        return b"done"
+
+    assert (
+        resumed.run(resumed.name("tool", "dt", "tool t()", call_id="c1", site="s"), again)
+        == b"done"
+    )
+    assert ran == [b"inner"]  # the tool ran again; the Python inside it replayed
+    assert resumed.counts.replayed == 2 and resumed.counts.live == 0

@@ -1,24 +1,27 @@
 """Run a Kedi program file durably.
 
 ``run(path, run_id=...)`` runs the program with Kedi's own CLI path (optimized prompts, profiles,
-lazy adapters, telemetry) and records every model request and tool call in the journal. Running
-again with the same ``run_id`` resumes: recorded units are replayed without being sent, and the
-program continues live from the first unit that has no record.
+lazy adapters, telemetry) and records every model request, tool call and Python execution in the
+journal. Running again with the same ``run_id`` resumes: recorded units are replayed without
+running, and the program continues live from the first unit that has no record.
 
-Only model requests and tool calls are units. Other Python code in the program runs again on
-resume, so it must give the same results (the usual rule for durable execution).
+What finished does not run again. The exception is what rebuilds the program in memory: the
+prelude, type expressions, defaults and directive values run on every attempt, so their effects
+outside the program must be safe to repeat.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from .engine import DivergenceMode, DurableError, DurableRun, InterruptedTools, UnitCounts
-from .naming import program_digest
+from .naming import digest_of, program_digest
 from .seam import activate, attach, deactivate, detach, install
 from .store import Journal
 
@@ -27,6 +30,10 @@ DEFAULT_JOURNAL = Path(".kedi") / "durable.sqlite"
 
 class ProgramChanged(DurableError):
     """The program file changed since the run started, and divergence is strict."""
+
+
+class RunChanged(DurableError):
+    """A resume asked for another adapter, model, mode or arguments than the run started with."""
 
 
 @dataclass(frozen=True)
@@ -38,12 +45,12 @@ class Outcome:
 
 
 _NOT_DURABLE_SOURCE = (
-    (re.compile(r"^[ \t]*> session\b", re.M), "a `> session`"),
+    (re.compile(r"^[ \t]*> session\b", re.MULTILINE), "a `> session`"),
     (re.compile(r"\bStream\["), "a streamed output (`Stream[...]`)"),
-    (re.compile(r"^[ \t]*early_fields:[ \t]*enabled\b", re.M), "`early_fields: enabled`"),
-    (re.compile(r"^[ \t]*realtime:[ \t]*enabled\b", re.M), "`realtime: enabled`"),
-    (re.compile(r"^[ \t]*> subagent:", re.M), "a `> subagent:`"),
-    (re.compile(r"^[ \t]*> task\b", re.M), "a `> task`"),
+    (re.compile(r"^[ \t]*early_fields:[ \t]*enabled\b", re.MULTILINE), "`early_fields: enabled`"),
+    (re.compile(r"^[ \t]*realtime:[ \t]*enabled\b", re.MULTILINE), "`realtime: enabled`"),
+    (re.compile(r"^[ \t]*> subagent:", re.MULTILINE), "a `> subagent:`"),
+    (re.compile(r"^[ \t]*> task\b", re.MULTILINE), "a `> task`"),
     (re.compile(r"\[[A-Za-z_]\w*[ \t]+@[A-Za-z_]"), "a tool capture (`[x @tool]`)"),
     (re.compile(r":[ \t]*Audio[ \t]*\]"), "an `Audio` output"),
 )
@@ -99,9 +106,15 @@ def run(
         raise ValueError("divergence must be 'strict' or 'lenient'")
     path = Path(source).resolve()
     owns_journal = not isinstance(journal, Journal)
-    store = journal if isinstance(journal, Journal) else Journal(journal or Path.cwd() / DEFAULT_JOURNAL)
+    store = (
+        journal
+        if isinstance(journal, Journal)
+        else Journal(journal or Path.cwd() / DEFAULT_JOURNAL)
+    )
     try:
-        return _run(store, path, run_id, interrupted_tools, divergence, adapter, model, mode, args, confirm)
+        return _run(
+            store, path, run_id, interrupted_tools, divergence, adapter, model, mode, args, confirm
+        )
     finally:
         if owns_journal:
             store.close()
@@ -122,9 +135,33 @@ def _run(
     texts = [p.read_text(encoding="utf-8") for p in program_files(path)]
     refuse_unsupported(path, texts)
     digest = program_digest(*texts)
+    identity = {
+        "adapter": adapter,
+        "model": model,
+        "mode": mode,
+        "args": digest_of(dict(args or {})),
+    }
     before, recorded = store.claim_run(
-        run_id, program=str(path), program_digest=digest, policy=interrupted_tools or "rerun"
+        run_id,
+        program=str(path),
+        program_digest=digest,
+        identity=json.dumps(identity, sort_keys=True),
+        policy=interrupted_tools or "rerun",
     )
+    if before is not None:
+        started_with = json.loads(before.identity)
+        changed = [name for name in identity if started_with.get(name) != identity[name]]
+        if changed:
+            store.release_run(
+                run_id, status=before.status, result=before.result, error=before.error
+            ).result()
+            what = ", ".join(
+                f"{name} {started_with.get(name)!r} (now {identity[name]!r})" for name in changed
+            )
+            raise RunChanged(
+                f"run {run_id!r} started with {what}. Its records answer that run only: resume "
+                "it with the settings it started with, or start a new run id."
+            )
     if before is None:
         policy: InterruptedTools = interrupted_tools or "rerun"
     elif interrupted_tools is None:
@@ -135,7 +172,9 @@ def _run(
             store.update_policy(run_id, policy=policy).result()
     if before is not None and before.program_digest != digest:
         if divergence == "strict":
-            store.release_run(run_id, status=before.status, result=before.result, error=before.error).result()
+            store.release_run(
+                run_id, status=before.status, result=before.result, error=before.error
+            ).result()
             raise ProgramChanged(
                 f"{path.name} changed since run {run_id!r} started. Resume it with the program "
                 "it started with, or pass divergence='lenient' to run changed parts live."
@@ -143,7 +182,7 @@ def _run(
         store.update_program(run_id, program_digest=digest).result()
 
     install()
-    import kedi.app as app
+    from kedi import app
 
     durable = DurableRun(
         store,
@@ -167,6 +206,7 @@ def _run(
             mode=mode,  # type: ignore[arg-type]
             runtime_args=AttrDict(dict(args or {}), default=None),
         )
+        durable.raise_write_failure()
         status = "finished"
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
@@ -179,4 +219,3 @@ def _run(
         deactivate(durable)
         store.release_run(run_id, status=status, result=result, error=error).result()
     return Outcome(run_id, result or "", before is not None, durable.counts)
-
