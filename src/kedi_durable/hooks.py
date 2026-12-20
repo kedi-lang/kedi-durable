@@ -206,6 +206,14 @@ _MODEL_CODECS: dict[
 }
 
 
+def _request_digest(request: Any) -> str:
+    """What tells one model request from another: what it asks, and the model the program wrote
+    it for. That is not a fallback model that serves it, so an answer a fallback gave replays for
+    the first model's request, and no answer replays for a request written for another model."""
+    asks = _MODEL_CODECS[(request.adapter, request.mode)][0]
+    return digest_of({"model": request.model, **asks(request.payload)})
+
+
 def _site(frames: Any) -> str:
     site = call_path(frames)
     if not site:
@@ -247,11 +255,10 @@ class DurableHook:
                 "a decision model's request (decide) is not durable yet; "
                 "run the program without durability"
             )
-        asks, encode, decode = _MODEL_CODECS[(request.adapter, request.mode)]
-        # The model the program wrote the request for, not a fallback that serves it: an answer
-        # recorded for one model is not replayed for a request written for another.
-        digest = digest_of({"model": request.model, **asks(request.payload)})
-        unit = run.name("model", digest, "a model request", site=_site(request.frames))
+        _, encode, decode = _MODEL_CODECS[(request.adapter, request.mode)]
+        unit = run.name(
+            "model", _request_digest(request), "a model request", site=_site(request.frames)
+        )
         return unit, (encode, decode)
 
     async def model_request(self, request: Any, send: Any) -> Any:

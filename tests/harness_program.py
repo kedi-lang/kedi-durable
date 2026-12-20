@@ -227,6 +227,21 @@ SOURCES = {
         "> fallback: test\n> settings:\n    request_retries: 0\n"
         "[a] << Say hi\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n"
     ),
+    # Python assigns one variable again and again, and assigns over a model's answer.
+    "accumulator": (
+        "[n: int] = `0`\n> loop [x]: `[1, 2, 3]`:\n  `n += x`\n[a] << Say hi\n`a = a.upper()`\n"
+        "[b] << Name a fruit for Oslo, after <a> <n>\n= <a> / <n> / <b>\n"
+    ),
+    # One model response calls a procedure tool twice. The calls run at the same time, and the
+    # first one waits, so the second writes first.
+    "two_notes": (
+        "```\nimport time\nfrom harness_tools import counted\n```\n"
+        "~Weather(summary: str, temp: int)\n[log: list[str]] = `[]`\n[last: str] = `''`\n"
+        "@note(x: str) -> str:\n  > tool:\n      risk: read_only\n"
+        "  `time.sleep(0.4 if x == 'a' else 0)`\n  `log.append(counted(x))`\n  `last = x`\n"
+        "  = noted\n> use: note\n[w: Weather] << Note the words a and b\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`log`> / <last> / <b>\n"
+    ),
     "generator": TOOLS
     + "[n: int] = `0`\n> loop [x]: `(i for i in range(2))`:\n  `n += 1`\n= <n>\n",
     "python_block": (
@@ -272,6 +287,12 @@ def tool_args(user_text: str) -> dict[str, str]:
     if "Note" in user_text:
         return {"x": "a"}
     return {"city": "Izmir" if "Izmir" in user_text else "Ankara"}
+
+
+def tool_calls(user_text: str) -> list[tuple[str, dict[str, str]]]:
+    if "words a and b" in user_text:
+        return [("note", {"x": "a"}), ("note", {"x": "b"})]
+    return [(tool_for(user_text), tool_args(user_text))]
 
 
 def site() -> str:
@@ -368,8 +389,9 @@ def pydantic_adapter() -> Any:
             log("request", reply="final", text=user_text[:40])
             return ModelResponse(parts=[TextPart('{"summary": "sunny", "temp": 21}')])
         if kind == "tool_call":
-            city = "Izmir" if "Izmir" in user_text else "Ankara"
-            return ModelResponse(parts=[ToolCallPart(tool_for(user_text), tool_args(user_text))])
+            return ModelResponse(
+                parts=[ToolCallPart(name, args) for name, args in tool_calls(user_text)]
+            )
         return ModelResponse(
             parts=[ToolCallPart(info.output_tools[0].name, {"summary": "sunny", "temp": 21})]
         )
@@ -439,11 +461,12 @@ def langchain_adapter() -> Any:
                 log("request", reply="final", text=user_text[:40])
                 reply = AIMessage('{"summary": "sunny", "temp": 21}')
             elif kind == "tool_call":
-                city = "Izmir" if "Izmir" in user_text else "Ankara"
                 reply = AIMessage(
                     "",
                     tool_calls=[
-                        {"name": tool_for(user_text), "args": tool_args(user_text), "id": "c1"}
+                        # c1, c3: the output call that ends the run is c2.
+                        {"name": name, "args": args, "id": f"c{2 * number + 1}"}
+                        for number, (name, args) in enumerate(tool_calls(user_text))
                     ],
                 )
             else:

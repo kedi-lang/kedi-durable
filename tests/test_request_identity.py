@@ -4,8 +4,14 @@ the same settings. A fallback model that served a request does not change what i
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
 from conftest import Harness
+
+from kedi_durable.hooks import _request_digest
 
 ADAPTERS = ["pydantic", "langchain"]
 MODES = ["direct", "agent"]
@@ -53,3 +59,74 @@ def test_an_answer_a_fallback_model_gave_replays_for_the_first_models_request(
         resumed.outcome
     )
     assert harness.requests("resume") == ["fruit"]
+
+
+def _langchain(model: str = "openai/gpt-a", **asked: Any) -> str:
+    payload = {"messages": [("human", "hi")], "structured": False, "schema": None}
+    payload.update({"settings": {}, "effort": None, **asked})
+    return _request_digest(
+        SimpleNamespace(adapter="langchain", mode="direct", payload=payload, model=model)
+    )
+
+
+def test_a_langchain_request_is_told_by_its_model_its_settings_and_its_effort() -> None:
+    """LangChain shows none of the three in the request, so Kedi hands them over with it. (The
+    crash tests above change a setting on LangChain; no second LangChain model runs offline.)"""
+    same = _langchain()
+    assert _langchain() == same
+    assert _langchain("openai/gpt-b") != same
+    assert _langchain(effort="high") != same
+    assert _langchain(settings={"temperature": 0.9}) != same
+    assert _langchain(settings={"stop": []}) == same  # a setting that says nothing
+
+
+def test_requests_that_spell_none_differently_are_one_request() -> None:
+    """A fallback model's Pydantic AI request has ``[]`` where the first model's has ``None``."""
+
+    def digest(parameters: dict[str, Any], settings: Any, model: str = "openai:gpt-a") -> str:
+        payload = {"messages": [], "parameters": parameters, "settings": settings}
+        return _request_digest(
+            SimpleNamespace(adapter="pydantic", mode="agent", payload=payload, model=model)
+        )
+
+    first = digest({"instruction_parts": None, "allow_text_output": True}, None)
+    assert digest({"instruction_parts": [], "allow_text_output": True}, {}) == first
+    assert digest({"instruction_parts": [], "allow_text_output": False}, {}) != first
+    assert (
+        digest({"instruction_parts": None, "allow_text_output": True}, None, "test:test") != first
+    )
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+@pytest.mark.parametrize("engine", ["", "0"])
+def test_assignments_replay_over_the_values_they_were_made_over(
+    harness: Harness, adapter: str, engine: str
+) -> None:
+    """A loop adds to one variable, and a statement assigns over a model's answer. On resume
+    every assignment finds its variable as it found it the first time, with the parallel engine
+    (where an answer is a promise) and with the sequential one."""
+    env = {"KEDI_PARALLEL": engine} if engine else {}
+    crashed = harness.run(adapter, "accumulator", MODE="direct", CRASH="fruit", **env)
+    assert crashed.returncode == 17
+    resumed = harness.run(adapter, "accumulator", MODE="direct", PHASE="resume", **env)
+    assert resumed.outcome.get("result") == "HI / 6 / fig-Oslo-resume", resumed.outcome
+    assert harness.requests("resume") == ["fruit"]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_writes_two_tool_calls_made_together_never_replay_in_another_order(
+    harness: Harness, adapter: str
+) -> None:
+    """One model response calls a procedure tool twice; both calls append to one list and assign
+    one variable. Whichever order they wrote in, a resume either writes in that order again or
+    stops: it never ends with the values the other order gives."""
+    crashed = harness.run(adapter, "two_notes", CRASH="fruit")
+    assert crashed.returncode == 17
+    order = [row["tool"] for row in harness.events("run", "effect")]
+    assert sorted(order) == ["a", "b"]
+    resumed = harness.run(adapter, "two_notes", PHASE="resume")
+    same_order = f"{json.dumps(order)} / {order[-1]} / fig-Oslo-resume"
+    assert (
+        "is not in the state it" in resumed.outcome.get("error", "")  # the Divergence's text
+        or resumed.outcome.get("result") == same_order
+    ), resumed.outcome

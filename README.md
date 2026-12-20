@@ -93,7 +93,8 @@ directive value that empties a folder empties it again.
     settings: an answer one model gave is not replayed for a request another model would get.
   - A request a `> fallback:` model served is recorded as written for the first model, and
     replays when the first model is asked again. If Kedi had to adapt the request for the
-    fallback, the two differ and the resume stops.
+    fallback, the two differ and the resume stops. This is tested on Pydantic AI; on LangChain
+    the same rule is in place and has no test yet.
 - **A tool or Python started and never finished:** its outcome is unknown.
   - `interrupted_tools="rerun"` (the default) runs it again with a warning.
   - `"ask"` asks on a terminal. Without a terminal it stops with `UnknownOutcome`.
