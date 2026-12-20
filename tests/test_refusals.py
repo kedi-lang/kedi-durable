@@ -19,6 +19,8 @@ from kedi_durable.store import Journal
         ("> settings:\n  realtime: enabled\n", "realtime"),
         ("> profile: lead:\n    > subagent: helper\n", "> subagent:"),
         ("> task [t]: helper:\n  Look it up.\n", "> task"),
+        ("> use: get_weather\n>> The forecast is [weather @get_weather].\n", "tool capture"),
+        ("[speech: Audio] << Say hello\n= <speech>\n", "Audio"),
     ],
 )
 def test_programs_using_what_is_not_durable_are_refused_before_any_request(source: str, what: str) -> None:
@@ -50,3 +52,15 @@ def test_harness_adapters_refuse_to_start_inside_a_durable_run(tmp_path: Path) -
                 CodexAdapter()
         finally:
             seam.deactivate(durable)
+
+
+def test_a_direct_mode_tool_call_is_refused_at_the_hook() -> None:
+    from types import SimpleNamespace
+
+    from kedi_durable.hooks import DurableHook
+
+    durable = SimpleNamespace(name=lambda *a, **k: None)
+    hook = DurableHook(lambda: durable)  # type: ignore[arg-type,return-value]
+    call = SimpleNamespace(mode="direct", name="get_weather", adapter="pydantic", args={}, frames=(), call_id=None, risk="read_only")
+    with pytest.raises(DurableError, match="direct-mode @ call to get_weather"):
+        hook.tool_call_sync(call, lambda: None)

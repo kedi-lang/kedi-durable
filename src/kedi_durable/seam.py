@@ -50,24 +50,36 @@ def deactivate(run: DurableRun) -> None:
 
 
 def install() -> None:
-    """Install the durability hook in Kedi. Idempotent."""
+    """Check that Kedi has the durability seam, and install the adapter refusals. Idempotent."""
     global _installed
     with _lock:
         if _installed:
             return
         try:
-            from kedi import _durability
+            from kedi import _durability  # noqa: F401
         except ImportError as error:
             raise DurableError(
                 "this kedi has no durability seam (kedi._durability); install the kedi build "
                 "from the durable-execution branch"
             ) from error
-
-        from .hooks import DurableHook
-
-        _durability._install(DurableHook(active_run))
         _install_refusals()
         _installed = True
+
+
+def attach() -> None:
+    """Hand Kedi the durability hook for one run. While it is attached, Kedi routes every
+    request and tool call through it, so it is detached when the run ends."""
+    from kedi import _durability
+
+    from .hooks import DurableHook
+
+    _durability._install(DurableHook(active_run))
+
+
+def detach() -> None:
+    from kedi import _durability
+
+    _durability._uninstall()
 
 
 _NOT_DURABLE = (

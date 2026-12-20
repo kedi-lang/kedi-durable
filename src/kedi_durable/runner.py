@@ -19,7 +19,7 @@ from typing import Any, Callable, Mapping
 
 from .engine import DivergenceMode, DurableError, DurableRun, InterruptedTools, UnitCounts
 from .naming import program_digest
-from .seam import activate, deactivate, install
+from .seam import activate, attach, deactivate, detach, install
 from .store import Journal
 
 DEFAULT_JOURNAL = Path(".kedi") / "durable.sqlite"
@@ -44,6 +44,8 @@ _NOT_DURABLE_SOURCE = (
     (re.compile(r"^[ \t]*realtime:[ \t]*enabled\b", re.M), "`realtime: enabled`"),
     (re.compile(r"^[ \t]*> subagent:", re.M), "a `> subagent:`"),
     (re.compile(r"^[ \t]*> task\b", re.M), "a `> task`"),
+    (re.compile(r"\[[A-Za-z_]\w*[ \t]+@[A-Za-z_]"), "a tool capture (`[x @tool]`)"),
+    (re.compile(r":[ \t]*Audio[ \t]*\]"), "an `Audio` output"),
 )
 
 
@@ -153,6 +155,7 @@ def _run(
         confirm=confirm,
     )
     activate(durable)
+    attach()
     status, result, error = "failed", None, None
     try:
         from kedi.utils import AttrDict
@@ -172,6 +175,7 @@ def _run(
         status, error = "interrupted", type(exc).__name__
         raise
     finally:
+        detach()
         deactivate(durable)
         store.release_run(run_id, status=status, result=result, error=error).result()
     return Outcome(run_id, result or "", before is not None, durable.counts)

@@ -57,8 +57,10 @@ pass `journal=` (or `--journal`).
 ## Not durable yet
 
 Refused with an error before the first request:
-- **Programs** that use a `> session`, a `Stream[...]` output, `early_fields: enabled`,
-  `realtime: enabled`, a `> subagent:` or a `> task`.
+- **Programs** that use a `> session`, a `Stream[...]` output, an `Audio` output,
+  `early_fields: enabled`, `realtime: enabled`, a `> subagent:`, a `> task`, or a tool capture
+  (`[x @tool]`), whose result would replay without its type. Only the main file's text is
+  scanned, not imported files.
 - **Default adapters** other than `pydantic` and `langchain`.
 
 Refused when they start inside a durable run:

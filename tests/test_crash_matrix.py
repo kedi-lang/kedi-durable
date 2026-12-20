@@ -43,7 +43,9 @@ def test_a_crashed_run_resumes_sending_only_what_it_had_not_finished(
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
 def test_a_finished_run_replays_everything(harness: Harness, adapter: str) -> None:
-    assert harness.run(adapter, "base").outcome["result"] == RESULT
+    first = harness.run(adapter, "base")
+    assert first.outcome["result"] == RESULT
+    assert first.outcome["hook_left_installed"] is False  # Kedi's hook is detached after a run
     again = harness.run(adapter, "base", PHASE="again")
     assert again.outcome["result"] == RESULT
     assert again.outcome["live"] == 0 and harness.requests("again") == []
@@ -145,12 +147,13 @@ def test_loop_iterations_of_one_site_are_numbered(harness: Harness, adapter: str
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
-def test_a_retried_request_does_not_shift_later_keys(harness: Harness, adapter: str) -> None:
+@pytest.mark.parametrize("mode", ["direct", "agent"])
+def test_a_retried_request_does_not_shift_later_keys(harness: Harness, adapter: str, mode: str) -> None:
     """The first Oslo request fails with a retryable 503 and Kedi retries it. The failed attempt
     leaves no record, so it must not use up an occurrence number at that site."""
-    crashed = harness.run(adapter, "loop", MODE="direct", CRASH="loop_second", FAIL_ONCE="1")
+    crashed = harness.run(adapter, "loop", MODE=mode, CRASH="loop_second", FAIL_ONCE="1")
     assert crashed.returncode == 17 and harness.events("run", "transient")
-    resumed = harness.run(adapter, "loop", MODE="direct", PHASE="resume")
+    resumed = harness.run(adapter, "loop", MODE=mode, PHASE="resume")
     assert resumed.outcome.get("result") == "fig-Oslo-run / fig-Lima-resume", resumed.outcome
     assert harness.requests("resume") == ["fruit"]
 

@@ -148,8 +148,8 @@ _MODEL_CODECS: dict[tuple[str, str], tuple[Callable[..., str], Callable[[Any], s
 
 
 def _tool_encode(call: Any, result: Any) -> str:
-    # An agent's LangChain tool returns a ToolMessage; a direct-mode @ call, the tool's own value.
-    if call.adapter == "langchain" and call.mode == "agent":
+    # An agent's LangChain tool returns a ToolMessage; a Pydantic AI tool, its JSON-able value.
+    if call.adapter == "langchain":
         from langchain_core.messages import messages_to_dict
 
         return json.dumps(messages_to_dict([result]), ensure_ascii=False)
@@ -157,7 +157,7 @@ def _tool_encode(call: Any, result: Any) -> str:
 
 
 def _tool_decode(call: Any, text: str) -> Any:
-    if call.adapter == "langchain" and call.mode == "agent":
+    if call.adapter == "langchain":
         from langchain_core.messages import messages_from_dict
 
         return messages_from_dict(json.loads(text))[0]
@@ -219,6 +219,11 @@ class DurableHook:
         return decode(run.run(unit, lambda: encode(send())), request.payload)
 
     def _tool_unit(self, run: DurableRun, call: Any) -> Any:
+        if call.mode == "direct":
+            raise DurableError(
+                f"the direct-mode @ call to {call.name} is not durable yet: its result would "
+                "replay without its type; run the program without durability"
+            )
         args = to_jsonable_python(call.args)
         return run.name(
             "tool",

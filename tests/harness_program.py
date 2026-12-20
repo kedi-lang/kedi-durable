@@ -289,6 +289,9 @@ def main() -> None:
             adapter=ADAPTER,
             mode=MODE,
         )
+        from kedi import _durability
+
+        outcome["hook_left_installed"] = _durability._active() is not None
         outcome.update(
             result=result.result,
             resumed=result.resumed,
