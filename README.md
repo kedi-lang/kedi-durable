@@ -146,6 +146,8 @@ Refused when it happens:
 - **Two tool calls in one run that reuse a call id at the same statement** (`DuplicateUnit`).
 
 Known gaps:
+- **A Codex turn killed midway** runs again on its thread, which still holds the killed attempt's
+  part of the turn: the rerun turn sees its prompt twice.
 - **Decision models** (`decide`): their requests are refused.
 - **Tool calls at the same time:** two calls of a tool that is a Kedi procedure, made by one
   model response, run together. If both write one value, a resume may replay the writes in

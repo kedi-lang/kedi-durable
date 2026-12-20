@@ -463,13 +463,10 @@ class DurableHook:
         payload = await run.arun(unit, execute)
         return live[0] if live else codec.loads(payload, self._runtime)
 
-    async def harness_turn(self, turn: Any, run_turn: Any) -> Any:
+    def _turn_unit(self, run: DurableRun, turn: Any) -> Any:
         """A harness turn, as a whole: its answer and what it did in Kedi are recorded, and on
         resume replayed without the harness. A turn the run did not finish runs again, under the
         interrupted-tool policy: its steps happened outside Kedi's records."""
-        run = self._active()
-        if run is None:
-            return await run_turn()
         if turn.unrecorded is not None:
             raise run.stop(
                 DurableError(
@@ -478,13 +475,19 @@ class DurableHook:
                 )
             )
         subject = to_jsonable_python(turn.subject, fallback=lambda value: type(value).__name__)
-        unit = run.name(
+        return run.name(
             "turn",
             digest_of(subject),
             f"{turn.adapter} turn",
             site=_site(turn.frames),
             effectful=True,
         )
+
+    async def harness_turn(self, turn: Any, run_turn: Any) -> Any:
+        run = self._active()
+        if run is None:
+            return await run_turn()
+        unit = self._turn_unit(run, turn)
         live: list[Any] = []
 
         async def execute() -> bytes:
@@ -492,6 +495,20 @@ class DurableHook:
             return codec.dumps(live[0], self._runtime, what=unit.label)
 
         payload = await run.arun(unit, execute)
+        return live[0] if live else codec.loads(payload, self._runtime)
+
+    def harness_turn_sync(self, turn: Any, run_turn: Any) -> Any:
+        run = self._active()
+        if run is None:
+            return run_turn()
+        unit = self._turn_unit(run, turn)
+        live: list[Any] = []
+
+        def execute() -> bytes:
+            live.append(run_turn())
+            return codec.dumps(live[0], self._runtime, what=unit.label)
+
+        payload = run.run(unit, execute)
         return live[0] if live else codec.loads(payload, self._runtime)
 
     def harness_tool(self, adapter: str, tool: str, procedure: bool) -> None:
