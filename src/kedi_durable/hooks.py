@@ -419,6 +419,50 @@ class DurableHook:
         payload = await run.arun(unit, ask)
         return live[0] if live else _decision(codec.loads(payload, self._runtime))
 
+    def _hook_unit(self, run: DurableRun, event: Any) -> Any:
+        """A hook event is named by its event and, for a tool's event, the tool call; its digest
+        is what the handlers read that does not change between attempts."""
+        site = f"{_site(event.frames)}:{event.event}"
+        if event.call_id is not None:
+            site = f"{site}:{event.call_id}"
+        subject = to_jsonable_python(event.subject, fallback=lambda value: type(value).__name__)
+        return run.name(
+            "hook",
+            digest_of({"event": event.event, **subject}),
+            f"{event.event} hooks",
+            site=site,
+            effectful=True,
+        )
+
+    def hook_event(self, event: Any, run_chain: Any) -> Any:
+        """What a hook event's handlers decided: run once, replayed after."""
+        run = self._active()
+        if run is None:
+            return run_chain()
+        unit = self._hook_unit(run, event)
+        live: list[Any] = []
+
+        def execute() -> bytes:
+            live.append(run_chain())
+            return codec.dumps(live[0], self._runtime, what=unit.label)
+
+        payload = run.run(unit, execute)
+        return live[0] if live else codec.loads(payload, self._runtime)
+
+    async def hook_event_async(self, event: Any, run_chain: Any) -> Any:
+        run = self._active()
+        if run is None:
+            return await run_chain()
+        unit = self._hook_unit(run, event)
+        live: list[Any] = []
+
+        async def execute() -> bytes:
+            live.append(await run_chain())
+            return codec.dumps(live[0], self._runtime, what=unit.label)
+
+        payload = await run.arun(unit, execute)
+        return live[0] if live else codec.loads(payload, self._runtime)
+
     def python(self, python: Any, execute: Any) -> Any:
         """One Python execution as a unit: run it and record what it returned and what it left in
         the program's bindings, or replay that record without running it."""

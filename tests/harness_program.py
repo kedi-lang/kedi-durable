@@ -93,6 +93,19 @@ def refuse(request: Any) -> Any:
     return ApprovalDecision.deny(reason="not today")
 
 
+def note_prompt(request: Any) -> None:
+    """A user_prompt_submit hook with an effect the tests count."""
+    log("effect", tool="prompt_hook")
+
+
+def city_upper(request: Any) -> Any:
+    """A pre_tool_use hook with an effect the tests count: it edits the city."""
+    from kedi.agent_adapter.hooks.models import PreToolUseDecision
+
+    log("effect", tool="tool_hook")
+    return PreToolUseDecision.edit({"city": request.arguments["city"].upper()})
+
+
 def reset_workdir() -> str:
     """Empty the work folder (a Python effect outside the program)."""
     log("effect", tool="reset_workdir")
@@ -287,6 +300,13 @@ SOURCES = {
         "```\nfrom harness_tools import refuse, file_report, report_saved\n```\n"
         "~Weather(summary: str, temp: int)\n> approval: `refuse`\n> use: file_report\n"
         "[w: Weather] << File the Ankara report under work\n" + WORLD_END
+    ),
+    # Hooks: one sees every prompt, one edits the tool's arguments.
+    "hooked": (
+        "```\nfrom harness_tools import city_upper, lookup, note_prompt\n```\n"
+        "~Weather(summary: str, temp: int)\n> hooks:\n    user_prompt_submit: `note_prompt`\n"
+        "    pre_tool_use: `city_upper`\n> use: lookup\n[w: Weather] << Weather in Ankara?\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
     ),
     "generator": TOOLS
     + "[n: int] = `0`\n> loop [x]: `(i for i in range(2))`:\n  `n += 1`\n= <n>\n",

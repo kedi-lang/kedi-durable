@@ -71,7 +71,7 @@ class DuplicateUnit(DurableError):
 
 @dataclass(frozen=True)
 class Unit:
-    kind: str  # "model", "tool", "python" or "approval"
+    kind: str  # "model", "tool", "python", "approval" or "hook"
     key: str
     digest: str
     label: str  # what a person reads in a warning, e.g. "tool lookup({"city": "Ankara"})"
@@ -408,7 +408,7 @@ class DurableRun:
             self._settled(unit, failed=failed)
 
 
-_KEDI_STEPS = frozenset({"approval"})
+_KEDI_STEPS = frozenset({"approval", "hook"})
 """Units Kedi itself runs around a tool's body (deciding whether it runs), not the tool's code: a
 tool that replays does not reach them, and one that runs again replays them."""
 

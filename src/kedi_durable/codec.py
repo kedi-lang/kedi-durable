@@ -22,7 +22,7 @@ import pickle
 import sys
 from contextvars import ContextVar
 from itertools import compress
-from types import BuiltinFunctionType, FunctionType, MethodType, ModuleType
+from types import BuiltinFunctionType, FunctionType, MappingProxyType, MethodType, ModuleType
 from typing import Any
 
 from kedi.promise import KediPromise, force
@@ -87,6 +87,12 @@ def _same(value: Any) -> Any:
     return value
 
 
+def _read_only(mapping: dict[Any, Any]) -> Any:
+    """A read-only view of ``mapping``, which pickle cannot write as it is (Kedi hands hooks and
+    approval handlers their arguments so)."""
+    return MappingProxyType(mapping)
+
+
 _loading: ContextVar[Any] = ContextVar("kedi_durable_loading")
 """The running program a value is being loaded into, where a recorded name is looked up."""
 
@@ -129,6 +135,8 @@ class _Naming:
         # calls this only for what is neither, so copying a list of 100,000 numbers stays in C.
         if isinstance(obj, (type, FunctionType)):
             return self._by_name(obj)
+        if type(obj) is MappingProxyType:
+            return _read_only, (dict(obj),)
         if isinstance(obj, KediPromise):
             if not self._resolve_promises:
                 raise _Lazy

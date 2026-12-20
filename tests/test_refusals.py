@@ -21,9 +21,6 @@ from kedi_durable.store import Journal
         ("> task [t]: helper:\n  Look it up.\n", "> task"),
         ("> use: get_weather\n>> The forecast is [weather @get_weather].\n", "tool capture"),
         ("[speech: Audio] << Say hello\n= <speech>\n", "Audio"),
-        ("> hooks:\n    pre_tool_use: `check`\n[a] << hi\n", "> hooks:"),
-        ("> profile: p:\n    > hooks: enabled\n", "> hooks:"),
-        ("> guards:\n    pre_tool_use: careful\n", "> guards:"),
     ],
 )
 def test_programs_using_what_is_not_durable_are_refused_before_any_request(
@@ -39,8 +36,11 @@ def test_a_plain_program_passes() -> None:
     # Decisions that are the same on every attempt are durable as they are.
     refuse_unsupported(Path("p.kedi"), ["> approval: allow\n> hooks: disabled\n[a] << hi\n"])
     refuse_unsupported(Path("p.kedi"), ["> approval: deny\n[a] << hi\n"])
-    # An approval handler's or judge's decisions are recorded.
-    refuse_unsupported(Path("p.kedi"), ["> approval: `approve`\n> approval: safe_action\n"])
+    # Approval handlers, judges, hooks and guards: their decisions are recorded.
+    refuse_unsupported(
+        Path("p.kedi"),
+        ["> approval: `approve`\n> hooks:\n    pre_tool_use: `check`\n> guards:\n    x: y\n"],
+    )
 
 
 def test_an_imported_module_is_checked_and_is_part_of_the_program(tmp_path: Path) -> None:

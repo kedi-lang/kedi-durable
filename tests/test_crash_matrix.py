@@ -288,3 +288,19 @@ def test_an_approval_handlers_decision_replays_and_is_not_asked_again(
     effects = [(e["phase"], e["tool"]) for e in harness.effects()]
     assert (("run", handler) in effects) and ("resume", handler) not in effects, effects
     assert ("resume", "file_report") not in effects
+
+
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
+def test_hook_results_replay_and_their_handlers_do_not_run_again(
+    harness: Harness, adapter: str
+) -> None:
+    """A user_prompt_submit hook sees every prompt, and a pre_tool_use hook edits the tool's
+    arguments. On resume neither runs again, and the replayed call keeps the edit."""
+    crashed = harness.run(adapter, "hooked", CRASH="fruit")
+    assert crashed.returncode == 17
+    first = [(e["tool"], e.get("city")) for e in harness.effects()]
+    assert ("lookup", "ANKARA") in first and ("tool_hook", None) in first
+    resumed = harness.run(adapter, "hooked", PHASE="resume")
+    assert resumed.outcome.get("result") == "21 / fig-Oslo-resume", resumed.outcome
+    assert [e for e in harness.effects() if e["phase"] == "resume"] == []
+    assert harness.requests("resume") == ["fruit"]

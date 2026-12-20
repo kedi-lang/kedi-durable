@@ -53,15 +53,6 @@ _NOT_DURABLE_SOURCE = (
     (re.compile(r"^[ \t]*> task\b", re.MULTILINE), "a `> task`"),
     (re.compile(r"\[[A-Za-z_]\w*[ \t]+@[A-Za-z_]"), "a tool capture (`[x @tool]`)"),
     (re.compile(r":[ \t]*Audio[ \t]*\]"), "an `Audio` output"),
-    # Their handlers run again on resume (P1 owes recording them).
-    (
-        re.compile(r"^[ \t]*> hooks:(?![ \t]*disabled[ \t]*$)", re.MULTILINE),
-        "a `> hooks:` handler, which runs again on resume,",
-    ),
-    (
-        re.compile(r"^[ \t]*> guards:", re.MULTILINE),
-        "a `> guards:` judge, which runs again on resume,",
-    ),
 )
 
 
