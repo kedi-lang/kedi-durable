@@ -42,6 +42,8 @@ _NOT_DURABLE_SOURCE = (
     (re.compile(r"\bStream\["), "a streamed output (`Stream[...]`)"),
     (re.compile(r"^[ \t]*early_fields:[ \t]*enabled\b", re.M), "`early_fields: enabled`"),
     (re.compile(r"^[ \t]*realtime:[ \t]*enabled\b", re.M), "`realtime: enabled`"),
+    (re.compile(r"^[ \t]*> subagent:", re.M), "a `> subagent:`"),
+    (re.compile(r"^[ \t]*> task\b", re.M), "a `> task`"),
 )
 
 

@@ -94,6 +94,7 @@ SOURCES = {
         "= `' / '.join(out)`\n"
     ),
     "clock": "```\nimport time\n```\n[t] = `str(time.time_ns())`\n[a] << Say hi at <t>\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n",
+    "budget": "> budget:\n    request_limit: 2\n[a] << Say hi\n[b] << Name a fruit for Oslo, after <a>\n[c] << Name a fruit for Lima, after <b>\n= <a> / <b> / <c>\n",
     "plain": "[a] << Say hi\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n",
     "typed": "~Weather(summary: str, temp: int)\n[a] << Say hi\n[w: Weather] << Weather in Ankara?\n= <a> / <`w.summary`> / <`w.temp`>\n",
     "two_tools": TOOLS + "> use: record\n[r] << Record entries 1 and 2\n= <r>\n",

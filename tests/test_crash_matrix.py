@@ -205,3 +205,16 @@ def test_recorded_keys_carry_the_kedi_call_path(harness: Harness, adapter: str) 
     for key in keys:
         path = key.split(":", 1)[1]
         assert "raw invoke" in path, key  # the Kedi statement that made the request
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+@pytest.mark.parametrize("mode", ["direct", "agent"])
+def test_a_resume_does_not_reset_the_request_budget(harness: Harness, adapter: str, mode: str) -> None:
+    """P1 test 5: with request_limit 2, a, b and c cannot all run. The run dies while b is in
+    flight; on resume a is replayed and still counts, b runs live, and c is refused."""
+    crashed = harness.run(adapter, "budget", MODE=mode, CRASH="fruit")
+    assert crashed.returncode == 17
+    resumed = harness.run(adapter, "budget", MODE=mode, PHASE="resume")
+    assert "result" not in resumed.outcome, resumed.outcome
+    assert "budget" in resumed.outcome.get("error", "").lower() or "limit" in resumed.outcome.get("error", "").lower(), resumed.outcome
+    assert harness.requests("resume") == ["fruit"]  # b only; c is refused before it is sent

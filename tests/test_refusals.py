@@ -17,6 +17,8 @@ from kedi_durable.store import Journal
         ("[s: Stream[str]] << Tell a story\n= <s>\n", "Stream["),
         ("> settings:\n  early_fields: enabled\n[a] << hi\n", "early_fields"),
         ("> settings:\n  realtime: enabled\n", "realtime"),
+        ("> profile: lead:\n    > subagent: helper\n", "> subagent:"),
+        ("> task [t]: helper:\n  Look it up.\n", "> task"),
     ],
 )
 def test_programs_using_what_is_not_durable_are_refused_before_any_request(source: str, what: str) -> None:

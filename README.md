@@ -5,7 +5,8 @@ each model request and tool call as it finishes. If the process dies, running th
 again resumes it: recorded requests are replayed without being sent, and the program continues
 live from where it stopped.
 
-**Status:** early, local development. The Kedi integration point is provisional (see
+**Status:** early, local development. This branch (`core-hook`) needs the Kedi build from the
+`durable-execution` branch, which has a private durability hook (see
 [How it connects to Kedi](#how-it-connects-to-kedi)).
 
 ## Use
@@ -24,6 +25,9 @@ kedi-durable run report.kedi --run-id report-2026-12-20
 kedi-durable list
 kedi-durable show report-2026-12-20
 ```
+
+Interrupted tools: a `read_only` tool runs again with an info line under either policy;
+other tools follow `interrupted_tools`.
 
 The journal is one SQLite file, `.kedi/durable.sqlite` in the working directory unless you
 pass `journal=` (or `--journal`).
@@ -53,8 +57,8 @@ pass `journal=` (or `--journal`).
 ## Not durable yet
 
 Refused with an error before the first request:
-- **Programs** that use a `> session`, a `Stream[...]` output, `early_fields: enabled` or
-  `realtime: enabled`.
+- **Programs** that use a `> session`, a `Stream[...]` output, `early_fields: enabled`,
+  `realtime: enabled`, a `> subagent:` or a `> task`.
 - **Default adapters** other than `pydantic` and `langchain`.
 
 Refused when they start inside a durable run:
@@ -67,16 +71,23 @@ Refused when it happens:
 - **Two tool calls in one run that reuse a call id at the same statement** (`DuplicateUnit`).
 
 Known gaps:
+- **Decision models** (`decide`): their requests are refused.
 - **Approvals:** a decision is not recorded, so an approval may be asked again on resume.
-- **Tool risk:** every interrupted tool follows `interrupted_tools`, `read_only` tools included.
 - **Results:** tool results replay as their JSON form.
-- **Budgets and hooks:** request budgets and hook handlers are not checked across a resume yet.
+- **Hooks and tool attempts:** hook handlers run again on resume, and the `tool_attempt_limit`
+  budget is not checked across a resume yet. The request budget is: a replayed request counts.
 
 ## How it connects to Kedi
 
-Kedi does not offer a durability interface yet. This package reaches into Kedi's internals from
-one module, `kedi_durable/seam.py`, whose docstring lists every internal it uses. That module goes
-away once Kedi has a public seam for it.
+Kedi's `durable-execution` branch has a private hook, `kedi._durability`. It hands this package
+the following, with the trace frames of the Kedi statement that made each one:
+- every model request (direct and agent mode, Pydantic AI and LangChain, decision models);
+- every tool call (an agent's, and a direct-mode `@` call);
+- a tool's declared risk.
+
+The hook sits inside Kedi's request admission, so budgets count replayed requests. It is
+private, and its shape is not a decided contract. `kedi_durable/seam.py` lists what the package
+still reaches into: `kedi.app.run_program_cli`, and the harness adapters it refuses.
 
 ## Development
 

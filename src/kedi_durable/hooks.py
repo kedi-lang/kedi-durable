@@ -147,20 +147,31 @@ _MODEL_CODECS: dict[tuple[str, str], tuple[Callable[..., str], Callable[[Any], s
 # Tool result codecs ----------------------------------------------------------------------
 
 
-def _tool_encode(adapter: str, result: Any) -> str:
-    if adapter == "langchain":
+def _tool_encode(call: Any, result: Any) -> str:
+    # An agent's LangChain tool returns a ToolMessage; a direct-mode @ call, the tool's own value.
+    if call.adapter == "langchain" and call.mode == "agent":
         from langchain_core.messages import messages_to_dict
 
         return json.dumps(messages_to_dict([result]), ensure_ascii=False)
     return json.dumps(to_jsonable_python(result), ensure_ascii=False)
 
 
-def _tool_decode(adapter: str, text: str) -> Any:
-    if adapter == "langchain":
+def _tool_decode(call: Any, text: str) -> Any:
+    if call.adapter == "langchain" and call.mode == "agent":
         from langchain_core.messages import messages_from_dict
 
         return messages_from_dict(json.loads(text))[0]
     return json.loads(text)
+
+
+def _site(frames: Any) -> str:
+    site = call_path(frames)
+    if not site:
+        raise DurableError(
+            "a request arrived with no Kedi call path, so it cannot be named for resume; "
+            "durable runs cover requests made while a program runs"
+        )
+    return site
 
 
 class DurableHook:
@@ -178,9 +189,14 @@ class DurableHook:
     def _model_unit(self, run: DurableRun, request: Any) -> tuple[Any, Any]:
         if request.streamed:
             raise streamed_refusal()
+        if request.mode == "decision":
+            raise DurableError(
+                "a decision model's request (decide) is not durable yet; "
+                "run the program without durability"
+            )
         digest, encode, decode = _MODEL_CODECS[(request.adapter, request.mode)]
         unit = run.name(
-            "model", digest(request.payload), "a model request", site=call_path(request.frames)
+            "model", digest(request.payload), "a model request", site=_site(request.frames)
         )
         return unit, (encode, decode)
 
@@ -209,7 +225,7 @@ class DurableHook:
             digest_of({"tool": call.name, "args": args}),
             _tool_label(call.name, args),
             call_id=call.call_id,
-            site=call_path(call.frames),
+            site=_site(call.frames),
             risk=call.risk,
         )
 
@@ -220,13 +236,13 @@ class DurableHook:
         unit = self._tool_unit(run, call)
 
         async def execute() -> str:
-            return _tool_encode(call.adapter, await send())
+            return _tool_encode(call, await send())
 
-        return _tool_decode(call.adapter, await run.arun(unit, execute))
+        return _tool_decode(call, await run.arun(unit, execute))
 
     def tool_call_sync(self, call: Any, send: Any) -> Any:
         run = self._active()
         if run is None:
             return send()
         unit = self._tool_unit(run, call)
-        return _tool_decode(call.adapter, run.run(unit, lambda: _tool_encode(call.adapter, send())))
+        return _tool_decode(call, run.run(unit, lambda: _tool_encode(call, send())))
