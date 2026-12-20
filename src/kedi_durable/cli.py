@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ns = parser.parse_args(argv)
     if ns.command == "run":
-        journal = ns.journal or ns.program.resolve().parent / DEFAULT_JOURNAL
+        journal = ns.journal or Path.cwd() / DEFAULT_JOURNAL
         try:
             outcome = run(
                 ns.program,

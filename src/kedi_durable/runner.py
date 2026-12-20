@@ -95,7 +95,7 @@ def run(
         raise ValueError("divergence must be 'strict' or 'lenient'")
     path = Path(source).resolve()
     owns_journal = not isinstance(journal, Journal)
-    store = journal if isinstance(journal, Journal) else Journal(journal or path.parent / DEFAULT_JOURNAL)
+    store = journal if isinstance(journal, Journal) else Journal(journal or Path.cwd() / DEFAULT_JOURNAL)
     try:
         return _run(store, path, run_id, interrupted_tools, divergence, adapter, model, mode, args, confirm)
     finally:

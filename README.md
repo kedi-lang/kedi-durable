@@ -25,8 +25,8 @@ kedi-durable list
 kedi-durable show report-2026-12-20
 ```
 
-The journal is one SQLite file, `.kedi/durable.sqlite` next to the program unless you pass
-`journal=` (or `--journal`).
+The journal is one SQLite file, `.kedi/durable.sqlite` in the working directory unless you
+pass `journal=` (or `--journal`).
 
 ## What is recorded
 
@@ -52,13 +52,25 @@ The journal is one SQLite file, `.kedi/durable.sqlite` next to the program unles
 
 ## Not durable yet
 
-- **Streamed requests:** `Stream[...]` and shown streams are refused with an error.
-- **Two requests from the same statement at the same time** are refused with `ConcurrentRepeat`,
-  because their names would depend on timing. Loop iterations that run one after another are fine.
+Refused with an error before the first request:
+- **Programs** that use a `> session`, a `Stream[...]` output, `early_fields: enabled` or
+  `realtime: enabled`.
+- **Default adapters** other than `pydantic` and `langchain`.
+
+Refused when they start inside a durable run:
+- **Harness adapters:** Claude, Codex, ACP, A2A and JSON-RPC.
+- **Package adapters.**
+
+Refused when it happens:
+- **Two requests from the same statement at the same time** (`ConcurrentRepeat`), because their
+  names would depend on timing. Loop iterations that run one after another are fine.
+- **Two tool calls in one run that reuse a call id at the same statement** (`DuplicateUnit`).
+
+Known gaps:
 - **Approvals:** a decision is not recorded, so an approval may be asked again on resume.
 - **Tool risk:** every interrupted tool follows `interrupted_tools`, `read_only` tools included.
 - **Results:** tool results replay as their JSON form.
-- **Sessions:** sessions, realtime, subagents and Codex harness turns are untested.
+- **Budgets and hooks:** request budgets and hook handlers are not checked across a resume yet.
 
 ## How it connects to Kedi
 
