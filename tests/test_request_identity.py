@@ -4,6 +4,7 @@ the same settings. A fallback model that served a request does not change what i
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -127,16 +128,19 @@ def test_assignments_replay_over_the_values_they_were_made_over(
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
-def test_two_procedures_one_response_calls_write_and_replay_in_its_order(
+def test_writes_two_tool_calls_made_together_never_replay_in_another_order(
     harness: Harness, adapter: str
 ) -> None:
     """One model response calls a procedure tool twice; both calls append to one list and assign
-    one variable. The first waits, and the second does not overtake it: a durable run makes the
-    calls of procedure tools one at a time. Run at once, 13 of 16 probes could not be resumed,
-    since the writes replayed in another order than they were made."""
+    one variable. Whichever order they wrote in, a resume either writes in that order again or
+    stops: it never ends with the values the other order gives."""
     crashed = harness.run(adapter, "two_notes", CRASH="fruit")
     assert crashed.returncode == 17
-    assert [row["tool"] for row in harness.events("run", "effect")] == ["a", "b"]
+    order = [row["tool"] for row in harness.events("run", "effect")]
+    assert sorted(order) == ["a", "b"]
     resumed = harness.run(adapter, "two_notes", PHASE="resume")
-    assert resumed.outcome.get("result") == '["a","b"] / b / fig-Oslo-resume', resumed.outcome
-    assert harness.events("resume", "effect") == []
+    same_order = f"{json.dumps(order)} / {order[-1]} / fig-Oslo-resume"
+    assert (
+        "is not in the state it" in resumed.outcome.get("error", "")  # the Divergence's text
+        or resumed.outcome.get("result") == same_order
+    ), resumed.outcome

@@ -109,10 +109,11 @@ the run's artifact lifetime): a journal an older kedi-durable wrote is refused, 
   every request, replayed or not, and returns the live messages: its Python is not recorded. One
   whose output differs between attempts (a summary a model writes outside the program's
   requests) changes the requests it shapes, so a strict resume stops with `Divergence`.
-- **Artifacts:** in a program with an `> artifacts:` block, a tool result over its threshold
-  (`threshold:`, 100 KB when the block does not set one) is kept out of the conversation as an
-  artifact, which the model reads with `read_artifact`. A program run from the command line
-  with no such block makes no artifacts, durable or not. In a
+- **Artifacts:** a tool result over the `> artifacts:` threshold (100 KB unless the program
+  sets another) is kept out of the conversation as an artifact, which the model reads with
+  `read_artifact`. (A known Kedi issue, not a durability matter: a program run from the
+  command line with no `> artifacts:` block gets no artifact handling, though Kedi's docs say
+  agent mode enables it by default. Until that is fixed, add the block.) In a
   durable run its file is written beside the journal (`.kedi/durable.sqlite-artifacts/<run id>-<hash>/`), whatever
   the `store:` setting, and the inventory (each artifact's id, status, digest and policy, and its
   history: made, read, released, expired, each tool result admitted) is recorded with the unit
@@ -155,9 +156,7 @@ the run's artifact lifetime): a journal an older kedi-durable wrote is refused, 
   what they write to shared values is written, and replayed, in one order. A request inside a
   map body therefore runs one at a time; requests in the loop body stay parallel. Before a write
   replays (a change in place, or an assignment), the value must be in the state the write found
-  it in; otherwise the run stops with `Divergence` instead of losing a write. Kedi procedures a
-  model calls as tools in one response also run one at a time in a durable run, in the order
-  the model asked, for the same reason; its Python and MCP tools stay parallel.
+  it in; otherwise the run stops with `Divergence` instead of losing a write.
 - **Direct and agent mode** are both covered, on the Pydantic AI and LangChain adapters.
 
 What runs on every attempt: what rebuilds the program in memory (the prelude, type expressions,

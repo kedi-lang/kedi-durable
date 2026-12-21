@@ -380,8 +380,8 @@ SOURCES = {
         "[n: int] = `0`\n> loop [x]: `[1, 2, 3]`:\n  `n += x`\n[a] << Say hi\n`a = a.upper()`\n"
         "[b] << Name a fruit for Oslo, after <a> <n>\n= <a> / <n> / <b>\n"
     ),
-    # One model response calls a procedure tool twice. The first call waits: run at the same time,
-    # the second would write first.
+    # One model response calls a procedure tool twice. The calls run at the same time, and the
+    # first one waits, so the second writes first.
     "two_notes": (
         "```\nimport time\nfrom harness_tools import counted\n```\n"
         "~Weather(summary: str, temp: int)\n[log: list[str]] = `[]`\n[last: str] = `''`\n"
