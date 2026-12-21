@@ -11,6 +11,7 @@ Python leaves behind are pickled (:mod:`kedi_durable.codec`), so they replay as 
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import sys
@@ -101,6 +102,14 @@ class _TurnState:
     calls: list[tuple[str, Any]]
     reached: set[str] = field(default_factory=set)
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _turn_name(run: DurableRun, unit: Any) -> str:
+    """A name for a turn that is the same on every attempt of the run and no other turn's, in
+    this run or another: a harness names what it keeps for the turn outside Kedi by it (a
+    Claude session), and finds that again after a crash."""
+    whole = f"{run.journal.path.resolve()}\0{run.run_id}\0{unit.key}"
+    return hashlib.sha256(whole.encode()).hexdigest()
 
 
 def _calls_of(run: DurableRun, turn: Any) -> list[tuple[str, Any]]:
@@ -666,7 +675,7 @@ class DurableHook:
             state = self._open_turn(run, unit, turn)
             with _restorable(run, unit) as made:
                 try:
-                    live.append(await run_turn(interrupted))
+                    live.append(await run_turn(interrupted, _turn_name(run, unit)))
                     made.extend(_turn_artifacts(live[0]))
                     if turn.notes.kept:
                         for key, record in self._kept_calls(state, None):
@@ -696,7 +705,7 @@ class DurableHook:
             state = self._open_turn(run, unit, turn)
             with _restorable(run, unit) as made:
                 try:
-                    live.append(run_turn(interrupted))
+                    live.append(run_turn(interrupted, _turn_name(run, unit)))
                     made.extend(_turn_artifacts(live[0]))
                     if turn.notes.kept:
                         for key, record in self._kept_calls(state, None):
@@ -853,7 +862,7 @@ class DurableHook:
                 {k for k, r in unreached if r.status == "failed"} if call.notes.kept else set()
             )
             if call.notes.kept and started:
-                # Codex makes the call it was cut in again (seen live): this is that call.
+                # Codex and Claude make the call they were cut in again (seen live): this is it.
                 key = started[0]
             else:
                 if call.notes.kept and done:
@@ -876,14 +885,15 @@ class DurableHook:
 
     @staticmethod
     def _ambiguous(run: DurableRun, label: str) -> None:
-        """Codex goes on with an attempt that finished this same call, and makes it again: it
-        may be repeating that call (its answer never reached Codex) or making a new one (the
-        same procedure again). The run cannot tell which, and either guess can lose or double a
-        write: a strict run stops; a lenient one takes it as the same call and warns."""
+        """The harness (Codex, Claude) goes on with an attempt that finished this same call, and
+        makes it again: it may be repeating that call (its answer never reached the harness) or
+        making a new one (the same procedure again). The run cannot tell which, and either guess
+        can lose or double a write: a strict run stops; a lenient one takes it as the same call
+        and warns."""
         message = (
-            f"Codex made {label} again in a turn it continued, after an earlier attempt finished "
-            "the same call: it may repeat that call, or make a new one, and the run cannot tell "
-            "which"
+            f"the harness made {label} again in a turn it continued, after an earlier attempt "
+            "finished the same call: it may repeat that call, or make a new one, and the run "
+            "cannot tell which"
         )
         if run.divergence == "strict":
             raise run.stop(Divergence(message))

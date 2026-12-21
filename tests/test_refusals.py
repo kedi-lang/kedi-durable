@@ -85,11 +85,14 @@ def test_other_default_adapters_are_refused(tmp_path: Path) -> None:
     program.write_text("[a] << hi\n= <a>\n")
     with pytest.raises(DurableError, match="select codex in the program"):
         run(program, run_id="r", journal=tmp_path / "j.sqlite", adapter="codex")
-    with pytest.raises(DurableError, match="claude adapter is not durable yet.*langchain$"):
-        run(program, run_id="r", journal=tmp_path / "j.sqlite", adapter="claude")
+    with pytest.raises(DurableError, match="bedrock adapter is not durable yet.*langchain$"):
+        run(program, run_id="r", journal=tmp_path / "j.sqlite", adapter="bedrock")
 
 
-def test_harness_adapters_refuse_to_start_inside_a_durable_run(tmp_path: Path) -> None:
+def test_the_harness_adapters_start_inside_a_durable_run(tmp_path: Path) -> None:
+    """Claude, an ACP agent and an A2A agent pass the seam, turn by turn: none is refused."""
+    from kedi.agent_adapter.adapters.a2a import A2AAdapter
+    from kedi.agent_adapter.adapters.acp import ACPAdapter
     from kedi.agent_adapter.adapters.claude import ClaudeAdapter
 
     seam.install()
@@ -97,8 +100,28 @@ def test_harness_adapters_refuse_to_start_inside_a_durable_run(tmp_path: Path) -
         durable = DurableRun(journal, "r", {}, lambda: "")
         seam.activate(durable)
         try:
-            with pytest.raises(DurableError, match="Claude harness is not durable yet"):
-                ClaudeAdapter()
+            for adapter in (ClaudeAdapter, ACPAdapter, A2AAdapter):
+                adapter()
+        finally:
+            seam.deactivate(durable)
+
+
+def test_a_package_adapter_with_a_python_class_refuses_to_start_inside_a_durable_run(
+    tmp_path: Path,
+) -> None:
+    """A package's JSON-RPC bridge is durable turn by turn; its Python adapter class does not
+    pass the seam."""
+    from kedi.packages.adapters import PackageAdapter
+
+    seam.install()
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        durable = DurableRun(journal, "r", {}, lambda: "")
+        PackageAdapter("pkg", "agent", "agent", class_path="pkg.module:Agent")  # no run: fine
+        seam.activate(durable)
+        try:
+            PackageAdapter("pkg", "bridge", "agent", command=("node", "bridge.js"))
+            with pytest.raises(DurableError, match="Python adapter class is not durable yet"):
+                PackageAdapter("pkg", "agent", "agent", class_path="pkg.module:Agent")
         finally:
             seam.deactivate(durable)
 

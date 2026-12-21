@@ -48,6 +48,31 @@ the run's artifact lifetime): a journal an older kedi-durable wrote is refused, 
   tools it called, and what it did in Kedi (budget admissions, usage reports, in order). A
   resume replays it without the harness and does those again, and the conversation's next turn
   goes from the replayed one (on Codex, the thread the replayed turn ran on).
+- **Claude:** each query to the Claude harness is a unit, and each Kedi tool it calls inside is
+  a unit of its own, as for Codex. A finished turn replays without Claude, and the
+  conversation's next turn goes on from its session.
+  - Every attempt at a turn runs on a Claude session of its own, named from the run and the
+    turn: a later turn forks the session of the turn before. A Claude Code process outlives a
+    Kedi process that dies and goes on with the turn by itself (seen live); no later attempt
+    reads the session it writes.
+  - A turn the run died in is asked to continue, on a fork of the cut attempt's session taken
+    up to its last tool result that is not an error. Claude keeps the calls before: it makes
+    the call it was cut in again (that call meets the `interrupted_tools` policy) and leaves
+    the finished ones alone. An answer the cut session may hold is never taken from it.
+  - What Claude Code did with its own tools in the cut attempt after that result is not in the
+    continued session: Claude may do it again.
+  - The sessions stay where Claude Code keeps them (its config directory, per working
+    directory), outside the journal: a run resumed where they are missing fails at its next
+    Claude turn. Each attempt leaves a session there; none is removed.
+  - A call the journal holds as finished whose result never reached Claude (the run died
+    between the two) is made again by Claude, and a strict run stops there: it cannot tell a
+    repeat from a new call.
+  - The Claude Code process that outlived the run makes a few more requests before it ends.
+    They are outside Kedi's budgets. It cannot use Claude Code's own tools: their approval
+    died with Kedi, and the calls are refused.
+  - A journal moved to another path names its turns anew: a turn cut before the move is sent
+    as written, not continued.
+  - Refused: a turn with code mode, with output fields its tools submit, or with live input.
 - **ACP and A2A agents:** each prompt to an ACP agent and each message to an A2A agent is a
   unit, as a whole. A finished one replays without the agent; on A2A the conversation's next
   message goes on the context the replayed one came back with. One the run died in meets the
@@ -262,12 +287,11 @@ Refused with an error before the first request:
   from `.cache.kedi`.
 - The check reads the program and every `.kedi` module it imports. A module it cannot find stops
   the run.
-- **Default adapters** other than `pydantic` and `langchain`. Codex, an ACP or A2A agent and
-  a JSON-RPC bridge are durable where the program selects them with `> agent:`.
+- **Default adapters** other than `pydantic` and `langchain`. Codex, Claude, an ACP or A2A
+  agent and a JSON-RPC bridge are durable where the program selects them with `> agent:`.
 
-Refused when they start inside a durable run:
-- **The Claude harness.**
-- **Package adapters with a Python class.** A package's JSON-RPC bridge is durable.
+Refused when it starts inside a durable run:
+- **A package adapter with a Python class.** A package's JSON-RPC bridge is durable.
 
 Refused when it happens:
 - **A Codex turn with code mode**, whose submissions are kept outside its answer.

@@ -621,6 +621,21 @@ SOURCES["a2a"] = (
     "> agent: a2a:\n    endpoint: http://127.0.0.1:9\n> history: enabled\n"
     "[a] << first\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n"
 )
+# Two turns of the Claude harness in one conversation: a Kedi tool in the first.
+SOURCES["claude"] = (
+    "```\nfrom harness_tools import lookup\n```\n~Weather(summary: str, temp: int)\n"
+    "> agent: claude\n> history: enabled\n> approval: allow\n> use: lookup\n"
+    "[w: Weather] << Weather in Ankara?\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
+)
+# A judge guards Claude's tool call: it asks Claude too, from inside the turn.
+SOURCES["claude_guarded"] = SOURCES["guarded"].replace(
+    "> use: lookup", "> agent: claude\n> history: enabled\n> approval: allow\n> use: lookup"
+)
+# Claude calls a Kedi procedure twice inside its turn: each appends to an outer list.
+SOURCES["claude_notes"] = SOURCES["bridge_notes"].replace(
+    "> history: enabled\n> use: note", "> agent: claude\n> history: enabled\n> use: note"
+)
 # The program opens an artifact inventory while it runs.
 SOURCES["late_inventory"] = (
     "```\nfrom kedi.artifacts.manager import ArtifactManager\n```\n"
@@ -1117,12 +1132,18 @@ def main() -> None:
     real = app._build_runtime_adapter
 
     def test_adapter(adapter: str, model: Any, **kw: Any) -> Any:
-        # A test model, not a provider; an ACP or A2A agent the program names is the tests' own.
-        return real(adapter, model, **kw) if adapter in ("acp", "a2a") else build()
+        # A test model, not a provider; an ACP or A2A agent the program names is the tests' own,
+        # and so is the Claude SDK.
+        return real(adapter, model, **kw) if adapter in ("acp", "a2a", "claude") else build()
 
     app._build_runtime_adapter = test_adapter
     if ADAPTER == "a2a":
         fake_a2a_agent()
+    if ADAPTER == "claude":
+        import fake_claude_sdk
+
+        os.environ["FAKE_CLAUDE_SESSIONS"] = str(STATE / "claude-sessions")
+        sys.modules["claude_agent_sdk"] = fake_claude_sdk
     if "parallel" in VARIANT:
         from kedi.engine import ThreadEngine
 

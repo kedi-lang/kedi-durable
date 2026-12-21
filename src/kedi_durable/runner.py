@@ -31,9 +31,10 @@ from .store import Journal, RunInfo
 
 DEFAULT_JOURNAL = Path(".kedi") / "durable.sqlite"
 
-_RECORDED_PACKAGES = ("kedi", "pydantic", "pydantic-ai-slim", "langchain-core")
+_RECORDED_PACKAGES = ("kedi", "pydantic", "pydantic-ai-slim", "langchain-core", "claude-agent-sdk")
 """The packages whose objects a run's records hold: Kedi's (decisions, harness turns), Pydantic's
-(typed values), and each framework's messages (a program can select either in its source)."""
+(typed values), each framework's messages (a program can select either in its source), and the
+Claude Agent SDK's result of a turn."""
 
 
 class ProgramChanged(DurableError):
@@ -221,7 +222,7 @@ def run(
         raise ValueError("interrupted_tools must be 'rerun' or 'ask'")
     if adapter not in ("pydantic", "langchain"):
         # A harness the program selects is durable turn by turn; as the run's default it is not.
-        selected = adapter in ("codex", "acp", "a2a", "rpc")
+        selected = adapter in ("codex", "claude", "acp", "a2a", "rpc")
         raise DurableError(
             f"the {adapter} adapter is not durable yet as a run's default adapter; use pydantic "
             "or langchain" + (f", and select {adapter} in the program with `> agent:`" * selected)

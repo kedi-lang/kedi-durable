@@ -133,3 +133,85 @@ def test_an_a2a_message_that_finished_replays_and_one_that_was_cut_meets_the_pol
     ]
     again = harness.run("a2a", "a2a", PHASE="again")
     assert again.outcome.get("result") == result and again.outcome["live"] == 0, again.outcome
+
+
+def claude_sessions(harness: Harness, phase: str) -> list[tuple[str | None, bool]]:
+    """The Claude queries of a phase: the session each went on from, and whether it was asked to
+    continue."""
+    return [(e["resumed"], e["continued"]) for e in harness.events(phase, "claude")]
+
+
+def test_a_claude_turn_that_finished_replays_and_the_one_cut_continues_on_a_session_of_its_own(
+    harness: Harness,
+) -> None:
+    """Two turns of the Claude harness in one conversation; the run dies in the second. On
+    resume the first replays without Claude (its tool does not run again). The second is asked
+    to continue, on a new session forked from the one its first attempt ran on: a Claude Code
+    process that outlived the run may still be writing that one (seen live)."""
+    crashed = harness.run("claude", "claude", CRASH="fruit")
+    assert crashed.returncode == 17, crashed.outcome
+    [(_, _), (first_turn, _)] = claude_sessions(harness, "run")
+    sessions = [e["session"] for e in harness.events("run", "claude")]
+    assert first_turn == sessions[0]  # the second turn forks the first turn's session
+    resumed = harness.run("claude", "claude", PHASE="resume")
+    assert resumed.outcome.get("result") == "21 / fig-Oslo-resume", resumed.outcome
+    assert claude_sessions(harness, "resume") == [(sessions[1], True)]
+    assert harness.events("resume", "claude")[0]["session"] not in sessions
+    assert [e["phase"] for e in harness.effects() if e.get("tool") == "lookup"] == ["run"]
+    again = harness.run("claude", "claude", PHASE="again")
+    assert again.outcome.get("result") == "21 / fig-Oslo-resume", again.outcome
+    assert again.outcome["live"] == 0 and harness.events("again", "claude") == []
+
+
+@pytest.mark.parametrize("survivor", ["", "1"])
+def test_a_claude_turn_cut_inside_a_call_keeps_its_finished_call_and_makes_the_cut_one_again(
+    harness: Harness, survivor: str
+) -> None:
+    """Claude calls a Kedi procedure twice inside its turn; the run dies in the second call.
+    Asked to continue, Claude makes that call again and leaves the first alone. The first call's
+    append is made again from its record, not run, before the second call runs.
+
+    ``survivor``: the Claude Code process outlived the run and went on by itself: it made the
+    cut call again and was refused. Live, a continue that read the refusal never made the call,
+    and the run ended without its write. The continue's session ends at the first call's
+    result, so it holds neither."""
+    crashed = harness.run("claude", "claude_notes", CRASH="note_b")
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run("claude", "claude_notes", PHASE="resume", FAKE_CLAUDE_ORPHAN=survivor)
+    assert resumed.outcome.get("result") == '["a","b"] / fig-Oslo-resume', resumed.outcome
+    assert [e["phase"] for e in harness.effects() if e["tool"] == "a"] == ["run"]
+    first, second = harness.events("resume", "claude")
+    assert first["continued"] and first["resumed"] == harness.events("run", "claude")[0]["session"]
+    assert first["held"] == 3  # the request, the first call and its result
+    assert not second["continued"] and second["resumed"] == first["session"]
+
+
+def test_a_claude_continue_that_is_cut_too_goes_on_from_what_the_first_attempt_kept(
+    harness: Harness,
+) -> None:
+    """The run dies in the turn's second call, and again there while Claude continues. The
+    third attempt forks the second's session up to the first call's result: the continue
+    message of the second attempt is not what it keeps."""
+    assert harness.run("claude", "claude_notes", CRASH="note_b").returncode == 17
+    assert harness.run("claude", "claude_notes", PHASE="resume", CRASH="note_b").returncode == 17
+    resumed = harness.run("claude", "claude_notes", PHASE="resume2")
+    assert resumed.outcome.get("result") == '["a","b"] / fig-Oslo-resume2', resumed.outcome
+    assert [e["phase"] for e in harness.effects() if e["tool"] == "a"] == ["run"]
+    [cut] = harness.events("resume", "claude")
+    third = harness.events("resume2", "claude")[0]
+    assert third["continued"] and third["resumed"] == cut["session"] and third["held"] == 3
+
+
+def test_a_claude_turn_cut_inside_a_mutating_tool_meets_the_policy(harness: Harness) -> None:
+    """The run dies inside a mutating tool Claude called. What the turn did is unknown: ``ask``
+    stops. ``rerun`` asks Claude to continue, and the call it makes again runs again."""
+    env = {"TOOL_RISK": "mutating"}
+    crashed = harness.run("claude", "claude", CRASH="tool_after_effect", **env)
+    assert crashed.returncode == 17, crashed.outcome
+    asked = harness.run("claude", "claude", PHASE="ask", POLICY="ask", **env)
+    assert "UnknownOutcome" in asked.outcome.get("error", ""), asked.outcome
+    assert harness.events("ask", "claude") == []
+    rerun = harness.run("claude", "claude", PHASE="rerun", POLICY="rerun", **env)
+    assert rerun.outcome.get("result") == "21 / fig-Oslo-rerun", rerun.outcome
+    assert rerun.outcome["rerun_interrupted"] == 2  # the turn, and the call inside it
+    assert [e["phase"] for e in harness.effects() if e.get("tool") == "lookup"] == ["run", "rerun"]

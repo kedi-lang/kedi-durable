@@ -10,10 +10,10 @@ Kedi internals still used here, for the contract options:
 
 1. ``kedi.app.run_program_cli``: how a program file runs with Kedi's CLI behaviour (optimized
    prompts, lazy adapters, telemetry, profiles).
-2. The Claude harness (``ClaudeAdapter``) and package adapters with a Python class
-   (``PackageAdapter`` without a command) do not pass the seam, so their constructors are
-   wrapped to refuse under an active durable run instead of running undurably. A JSON-RPC
-   bridge, Codex, an ACP agent and an A2A agent pass it: each of their turns is a unit.
+2. A package adapter with a Python class (``PackageAdapter`` without a command) does not pass
+   the seam, so its constructor is wrapped to refuse under an active durable run instead of
+   running undurably. A JSON-RPC bridge, Codex, Claude, an ACP agent and an A2A agent pass it:
+   each of their turns is a unit.
 """
 
 from __future__ import annotations
@@ -83,43 +83,23 @@ def detach() -> None:
     _durability._uninstall()
 
 
-_NOT_DURABLE = (
-    ("kedi.agent_adapter.adapters.claude", "ClaudeAdapter", "the Claude harness"),
-    ("kedi.packages.adapters", "PackageAdapter", "a package adapter"),
-)
-
-
 def _install_refusals() -> None:
-    import importlib
+    """A package adapter with a Python class does not pass the seam: it refuses to start inside a
+    durable run. A package's JSON-RPC bridge (a command) is durable."""
+    try:
+        from kedi.packages.adapters import PackageAdapter
+    except ImportError:
+        return
+    original = PackageAdapter.__init__
 
-    for module_name, class_name, what in _NOT_DURABLE:
-        try:
-            cls = getattr(importlib.import_module(module_name), class_name)
-        except (ImportError, AttributeError):
-            continue
-        original = cls.__init__
+    def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
+        original(self, *args, **kwargs)
+        run = active_run()
+        if run is not None and self.command is None:
+            raise DurableError(
+                "a package adapter with a Python adapter class is not durable yet: durable run "
+                f"{run.run_id!r} supports a package's JSON-RPC bridge"
+            )
 
-        def __init__(
-            self: Any,
-            *args: Any,
-            _original: Any = original,
-            _what: str = what,
-            _package: bool = class_name == "PackageAdapter",
-            **kwargs: Any,
-        ) -> None:
-            run = active_run()
-            if run is not None and not _package:
-                raise DurableError(
-                    f"{_what} is not durable yet: durable run {run.run_id!r} supports Pydantic AI "
-                    "and LangChain models, Codex, ACP and A2A agents, and JSON-RPC bridges"
-                )
-            _original(self, *args, **kwargs)
-            # A package's JSON-RPC bridge (a command) is durable; its Python adapter class is not.
-            if run is not None and self.command is None:
-                raise DurableError(
-                    f"{_what} with a Python adapter class is not durable yet: durable run "
-                    f"{run.run_id!r} supports a package's JSON-RPC bridge"
-                )
-
-        __init__.__wrapped__ = original  # type: ignore[attr-defined]
-        cls.__init__ = __init__  # type: ignore[method-assign]
+    __init__.__wrapped__ = original  # type: ignore[attr-defined]
+    PackageAdapter.__init__ = __init__  # type: ignore[method-assign]

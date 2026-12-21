@@ -82,6 +82,7 @@ class World:
         self.kill_on = kill_on
         self.notes = Notes()
         self.errors: list[str] = []
+        self.names: list[str | None] = []
         self.bad: tuple[str, ...] = ()
         self.risk = "mutating"
         self.procedure = True
@@ -117,7 +118,8 @@ class World:
         ``"die"`` as a word: the process dies there, after the calls before it; ``"503"``: the
         turn fails there with an ordinary error."""
 
-        def run_turn(interrupted: bool = False) -> Any:
+        def run_turn(interrupted: bool = False, name: str | None = None) -> Any:
+            self.names.append(name)
             self.notes.kept = kept and interrupted
             self.notes.active = True
             try:
@@ -183,6 +185,24 @@ def _killed_in_b(journal: Journal, *words: str) -> None:
     with pytest.raises(Killed):
         first.turn(*(words or ("a", "b")))
     assert first.state == ["a"]
+
+
+def test_a_turn_has_one_name_on_every_attempt_and_no_other_runs(
+    journal: Journal, tmp_path: Any
+) -> None:
+    """A harness names what it keeps for a turn outside Kedi by the turn's name (a Claude
+    session), and finds that again after a crash: the same name on the next attempt, and
+    another for the same turn of a run in another journal."""
+    first = World(journal, kill_in="b")
+    with pytest.raises(Killed):
+        first.turn("a", "b")
+    resumed = World(journal)
+    resumed.turn("a", "b")
+    assert first.names == resumed.names and len(first.names[0] or "") == 64
+    with Journal(tmp_path / "other.sqlite", fullfsync=False) as elsewhere:
+        other = World(elsewhere)
+        other.turn("a", "b")
+    assert other.names != first.names
 
 
 def test_a_kept_turn_makes_a_finished_calls_writes_before_the_next_call(journal: Journal) -> None:
