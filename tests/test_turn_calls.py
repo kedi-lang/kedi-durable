@@ -29,13 +29,13 @@ class Notes:
     active: bool = False
     adapter: str = "codex"
     events: list[Any] = field(default_factory=list)
+    kept: bool = False
 
 
 @dataclass(frozen=True)
 class Turn:
     notes: Notes
     call: Any
-    continues: bool
     adapter: str = "codex"
     subject: Any = field(default_factory=lambda: {"prompt": "note a and b"})
     unrecorded: str | None = None
@@ -56,19 +56,27 @@ class Call:
 class World:
     """One attempt: a run over the journal, the program's state, and the scripted harness."""
 
-    def __init__(self, journal: Journal, *, kill_in: str | None = None, policy: str = "rerun"):
+    def __init__(
+        self,
+        journal: Journal,
+        *,
+        kill_in: str | None = None,
+        policy: str = "rerun",
+        confirm: Any = lambda question: "go on without it" not in question,
+    ):
         self.run = DurableRun(
             journal,
             "r1",
             journal.units("r1"),
             lambda: "",
             interrupted_tools=policy,  # type: ignore[arg-type]
-            confirm=lambda question: "go on without it" not in question,
+            confirm=confirm,
         )
         self.hook = DurableHook(seam.active_run)
         self.state: list[str] = []
         self.kill_in = kill_in
         self.notes = Notes()
+        self.errors: list[str] = []
 
     def note(self, x: str) -> str:
         """The procedure: a unit inside it, then its write to the program."""
@@ -87,26 +95,39 @@ class World:
     def call(self, tool: str, arguments: dict[str, Any], call_id: str | None) -> str:
         return self.note(**arguments)
 
-    def harness_calls(self, *words: str) -> Any:
-        """The harness's turn: it calls ``note`` for each word, through the hook."""
+    def harness_calls(self, *words: str, kept: bool, swallow: bool) -> Any:
+        """The harness's turn: it calls ``note`` for each word, through the hook. ``kept``: on
+        resume, the harness goes on with the earlier attempt (Codex continuing on its thread).
+        ``swallow``: a call's error goes back to the model as text (a Codex tool callback).
+        ``"die"`` as a word: the process dies there, after the calls before it."""
 
         def run_turn(interrupted: bool = False) -> Any:
+            self.notes.kept = kept and interrupted
             self.notes.active = True
             try:
                 for word in words:
+                    if word == "die":
+                        raise Killed
                     call = Call(self.notes, "note", {"x": word})
-                    self.hook.harness_tool_sync(call, lambda w=word: self.note(w))
+                    try:
+                        self.hook.harness_tool_sync(call, lambda w=word: self.note(w))
+                    except Exception as error:
+                        if not swallow:
+                            raise
+                        self.errors.append(type(error).__name__)
             finally:
                 self.notes.active = False
             return Record("answer", ())
 
         return run_turn
 
-    def turn(self, *words: str, continues: bool = True) -> Any:
+    def turn(self, *words: str, kept: bool = False, swallow: bool = False) -> Any:
         seam.activate(self.run)
         try:
-            turn = Turn(self.notes, self.call, continues)
-            return self.hook.harness_turn_sync(turn, self.harness_calls(*words))
+            turn = Turn(self.notes, self.call)
+            return self.hook.harness_turn_sync(
+                turn, self.harness_calls(*words, kept=kept, swallow=swallow)
+            )
         finally:
             seam.deactivate(self.run)
 
@@ -137,47 +158,79 @@ def test_a_finished_turn_replays_its_calls_writes_without_the_harness(journal: J
     assert EFFECTS == ["a", "b"]
 
 
-def test_an_interrupted_turn_makes_its_finished_calls_writes_before_it_continues(
-    journal: Journal,
-) -> None:
-    """The run dies inside the second call. Codex does not repeat the call it finished, so its
-    write is made again first; the call it repeats resumes inside it."""
+def _killed_in_b(journal: Journal, *words: str) -> None:
     first = World(journal, kill_in="b")
     with pytest.raises(Killed):
-        first.turn("a", "b")
+        first.turn(*(words or ("a", "b")))
     assert first.state == ["a"]
+
+
+def test_a_kept_turn_makes_a_finished_calls_writes_before_the_next_call(journal: Journal) -> None:
+    """Codex goes on with the cut attempt and does not repeat the call it finished: that call's
+    write is made, in its place, before the call Codex makes again (it resumes inside it)."""
+    _killed_in_b(journal)
     resumed = World(journal)
-    assert resumed.turn("b", "c").value == "answer"
+    assert resumed.turn("b", "c", kept=True).value == "answer"
     assert resumed.state == ["a", "b", "c"]
     assert EFFECTS == ["a", "b", "b", "c"]  # b's unit never finished: it ran again
 
 
-def test_a_resent_turn_replays_the_calls_it_makes_again(journal: Journal) -> None:
-    """A bridge sends the turn again from the start: its calls arrive again and replay."""
-    first = World(journal, kill_in="b")
-    with pytest.raises(Killed):
-        first.turn("a", "b", continues=False)
+def test_a_kept_turn_whose_harness_repeats_a_finished_call_replays_it(journal: Journal) -> None:
+    """Codex runs a cut cell again, the finished call in it too: the call replays, once."""
+    _killed_in_b(journal)
     resumed = World(journal)
-    assert resumed.turn("a", "b", continues=False).value == "answer"
+    assert resumed.turn("a", "b", kept=True).value == "answer"
+    assert resumed.state == ["a", "b"]
+    assert EFFECTS == ["a", "b", "b"]
+
+
+def test_a_kept_turn_that_makes_no_call_makes_its_finished_calls_writes(journal: Journal) -> None:
+    """The attempt finished on Codex's thread and was never recorded: Codex makes no call, and
+    the writes of the calls it finished are made when the turn ends."""
+    first = World(journal)
+    with pytest.raises(Killed):
+        first.turn("a", "b", "die")
+    resumed = World(journal)
+    assert resumed.turn(kept=True).value == "answer"
+    assert resumed.state == ["a", "b"]
+    assert EFFECTS == ["a", "b"]
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_a_turn_sent_again_replays_the_calls_it_makes_again(journal: Journal, kept: bool) -> None:
+    """A bridge sends the turn again from its start, and so does Codex when the attempt never
+    reached its thread: the calls arrive again and replay, none twice."""
+    _killed_in_b(journal)
+    resumed = World(journal)
+    assert resumed.turn("a", "b", kept=kept).value == "answer"
     assert resumed.state == ["a", "b"]
     assert EFFECTS == ["a", "b", "b"]
 
 
 def test_a_resent_turn_that_skips_a_finished_call_stops_a_strict_run(journal: Journal) -> None:
-    first = World(journal, kill_in="b")
-    with pytest.raises(Killed):
-        first.turn("a", "b", continues=False)
+    _killed_in_b(journal)
     resumed = World(journal)
     with pytest.raises(Divergence, match=r"note.*\"a\".*did not call it again"):
-        resumed.turn("c", continues=False)
+        resumed.turn("c")
 
 
 def test_a_call_the_harness_does_not_make_again_meets_the_interrupted_policy(
     journal: Journal,
 ) -> None:
-    first = World(journal, kill_in="b")
-    with pytest.raises(Killed):
-        first.turn("a", "b")
+    _killed_in_b(journal)
     asked = World(journal, policy="ask")
     with pytest.raises(UnknownOutcome, match="was not run again"):
-        asked.turn("c")
+        asked.turn("c", kept=True)
+
+
+def test_a_stop_a_harness_hands_its_model_still_stops_the_run(journal: Journal) -> None:
+    """Under ask, the call the run died in is not run again (the answer is no): it stops with
+    UnknownOutcome. A Codex tool callback hands that error to the model, and the turn goes on to
+    an answer; the turn is not recorded, and the run stops."""
+    _killed_in_b(journal)
+    asked = World(journal, policy="ask", confirm=lambda question: "turn's tool" not in question)
+    with pytest.raises(UnknownOutcome, match="note"):
+        asked.turn("b", "c", kept=True, swallow=True)
+    assert asked.errors == ["UnknownOutcome", "UnknownOutcome"]
+    [turn] = [record for key, record in journal.units("r1").items() if key.startswith("turn:")]
+    assert turn.status == "started"

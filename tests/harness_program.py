@@ -141,6 +141,13 @@ def big_stream(city: str) -> Any:
     return ArtifactStream.text(iter([f"{city}: sunny 21. ", *["Long report line. "] * 300]))
 
 
+@kedi.tool(risk="read_only")
+def big_set(city: str) -> Any:
+    """Look up the weather, as a long set: no text or JSON a file could hold."""
+    log("effect", tool="big_set", city=city)
+    return {f"{city} reading {n}" for n in range(300)}
+
+
 def reset_workdir() -> str:
     """Empty the work folder (a Python effect outside the program)."""
     log("effect", tool="reset_workdir")
@@ -506,6 +513,18 @@ SOURCES["artifact_release"] = _ARTIFACTS + (
     "[b] << Name a fruit for Oslo, after <x>\n"
     "[r] << Read the report tool_call_result_1 after <b>\n= <`w.temp`> / <x> / <b> / <r>\n"
 )
+# The tool's long result is a set, which no file can hold.
+SOURCES["artifact_set"] = (
+    SOURCES["artifact_read"]
+    .replace("big_lookup, big_stream", "big_lookup, big_set, big_stream")
+    .replace("    big_stream\n", "    big_stream\n    big_set\n")
+    .replace("via big_lookup", "via big_set")
+)
+# The program opens an artifact inventory while it runs.
+SOURCES["late_inventory"] = (
+    "```\nfrom kedi.artifacts.manager import ArtifactManager\n```\n"
+    "[a] << Say hi\n[m] = `ArtifactManager()`\n= <a>\n"
+)
 # The tool streams its long result into an artifact.
 SOURCES["artifact_stream"] = SOURCES["artifact_read"].replace("via big_lookup", "via big_stream")
 
@@ -564,6 +583,8 @@ def quote(returned: str) -> str:
 
 
 def tool_for(user_text: str) -> str:
+    if "big_set" in user_text:
+        return "big_set"
     if "big_stream" in user_text:
         return "big_stream"
     if "big_lookup" in user_text:
@@ -830,6 +851,7 @@ def langchain_adapter() -> Any:
                     "read_skill",
                     "big_lookup",
                     "big_stream",
+                    "big_set",
                     "read_artifact",
                     "release_artifact",
                 )
@@ -859,6 +881,7 @@ def langchain_adapter() -> Any:
                 "read_skill",
                 "big_lookup",
                 "big_stream",
+                "big_set",
             )
             outputs = [n for n in self.names if n not in internal]
             if kind == "record_two":

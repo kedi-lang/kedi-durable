@@ -30,7 +30,8 @@ Interrupted units: a `read_only` tool runs again with an info line under either 
 tools, and Python, follow `interrupted_tools`.
 
 The journal is one SQLite file, `.kedi/durable.sqlite` in the working directory unless you
-pass `journal=` (or `--journal`).
+pass `journal=` (or `--journal`). Its schema is version 5 (artifact inventories): a journal an
+older kedi-durable wrote is refused, so use a new journal file.
 
 ## What is recorded
 
@@ -61,9 +62,15 @@ pass `journal=` (or `--journal`).
   replayed: a Kedi procedure runs again with its units replaying, so what it wrote to the
   program is written again; a Python tool's record stands.
   - A finished turn replays its calls in the order they finished, then its answer.
-  - A Codex turn the run died in: Codex does not repeat the calls it finished, so they replay
-    first, then Kedi asks it to continue. A call it makes again that was in flight at the kill
-    (a live check saw Codex make it again) runs again under the interrupted-tool policy.
+  - A Codex turn the run died in, which Codex goes on with (it is asked to continue, or its
+    thread holds the finished turn): before each call Codex makes, the calls the attempt
+    finished before it replay, in their place; a call Codex makes again (a cell it runs again)
+    replays once; those it never makes again replay when the turn ends. A call that was in
+    flight at the kill, made again, runs again under the interrupted-tool policy (a live check
+    saw Codex make it again). A Codex turn sent as written (a first turn on a new thread, or one
+    that never reached its thread) is matched as a bridge's.
+  - A stop raised inside a call (`UnknownOutcome` under `ask`, an artifact that cannot be kept)
+    stops the run even when the harness hands it to its model as the tool's error.
   - A bridge's turn is sent again from its start: its calls arrive again and replay.
   - When the turn ends, a finished call the harness did not make again (a model that chose
     otherwise) stops a strict run with `Divergence`; a started one it did not make again meets
@@ -106,6 +113,12 @@ pass `journal=` (or `--journal`).
   runs on the clock: resumed after it, the run finds the artifact expired. A tool result that is
   no text or JSON data cannot be kept on disk, and stops the run. The files stay after the run
   ends: delete the run's directory with its journal records.
+  A row holds the inventory as the unit left it, with what units still running had made by
+  then: if the run dies before such a unit finishes, the resume keeps its artifact, and the unit,
+  run again, finds it when it makes the same content (the same id), or makes a new one beside
+  it; the history then holds both attempts' admissions. An inventory opened while the program
+  runs (an evaluation row's, a conversation made in Python) stops the run: it could take another
+  inventory's name on resume.
 - **Values** of Python and tool results are pickled, so they replay as the same objects. The
   program's own classes and functions (a `~Type`, a class from the prelude) are written by name
   and looked up in the program again. A value pickle cannot write (a generator, an open

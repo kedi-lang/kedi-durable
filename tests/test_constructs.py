@@ -202,3 +202,18 @@ def test_an_artifact_a_bridge_turns_tool_makes_is_read_after_a_resume(harness: H
     resumed = harness.run("jsonrpc", "bridge_artifact", PHASE="resume")
     assert resumed.outcome.get("result") == "21 / fig-Oslo-resume / read Ankara", resumed.outcome
     assert [e["tool"] for e in harness.effects()] == ["big_lookup"]
+
+
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
+def test_a_long_result_no_file_can_hold_stops_the_run(harness: Harness, adapter: str) -> None:
+    """A durable run keeps artifacts on disk: a long tool result that is no text or JSON data
+    (a set) cannot be kept, and the tool's unit stops the run, not the model."""
+    stopped = harness.run(adapter, "artifact_set")
+    error = stopped.outcome.get("error", "")
+    assert "cannot keep as an artifact on disk" in error and "big_set" in error, stopped.outcome
+
+
+def test_an_inventory_opened_while_the_program_runs_stops_the_run(harness: Harness) -> None:
+    stopped = harness.run("pydantic", "late_inventory", MODE="direct")
+    error = stopped.outcome.get("error", "")
+    assert "opened an artifact inventory while it ran" in error, stopped.outcome

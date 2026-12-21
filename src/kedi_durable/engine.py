@@ -33,9 +33,8 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
-from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -51,17 +50,6 @@ _current_unit: ContextVar[Unit | None] = ContextVar("kedi_durable_current_unit",
 def current_unit() -> Unit | None:
     """The unit whose call is running in this context (None outside a unit)."""
     return _current_unit.get()
-
-
-@contextmanager
-def within(unit: Unit) -> Iterator[None]:
-    """Name units as inside ``unit`` here: a harness turn's calls arrive in contexts the turn's
-    unit is not current in."""
-    token = _current_unit.set(unit)
-    try:
-        yield
-    finally:
-        _current_unit.reset(token)
 
 
 class DurableError(RuntimeError):
@@ -169,7 +157,7 @@ class DurableRun:
             site = self.path()
         parent = _current_unit.get()
         if parent is not None:
-            if parent.kind == "turn" and kind != "tool":
+            if parent.kind == "turn":
                 raise self.stop(
                     DurableError(
                         f"Kedi ran {label} inside {parent.label}, which a durable run replays "
@@ -216,23 +204,20 @@ class DurableRun:
             kind, f"{kind}:{site}#{n}", digest, label, effectful, slot, n, risk, batched, reentrant
         )
 
-    def named(self, key: str, record: RecordedUnit, *, reentrant: bool = False) -> Unit:
-        """The unit recorded under ``key``, named again to replay it out of its order of
-        occurrence (a harness turn's calls, replayed in the order they finished): later units
-        from its site take the numbers after it."""
-        kind, rest = key.split(":", 1)
-        site, number = rest.rsplit("#", 1)
-        slot, n = (kind, site), int(number)
-        with self._lock:
-            if self._in_flight.get(slot):
-                raise ConcurrentRepeat(
-                    f"{record.label} runs at the same time as another {kind} unit"
-                )
-            self._occurrences[slot] = max(self._occurrences.get(slot, 0), n + 1)
-            self._in_flight[slot] = 1
-        return Unit(
-            kind, key, record.digest, record.label, kind == "tool", slot, n, reentrant=reentrant
-        )
+    def unit_at(
+        self,
+        key: str,
+        digest: str,
+        label: str,
+        *,
+        risk: str | None = None,
+        reentrant: bool = False,
+    ) -> Unit:
+        """A tool unit under a key its caller chose (a harness turn's call, named by its tool,
+        arguments and occurrence in the turn; or such a call replayed out of that order)."""
+        if key in self._settled_keys:
+            raise DuplicateUnit(f"{label} was named twice in this attempt ({key})")
+        return Unit("tool", key, digest, label, True, risk=risk, reentrant=reentrant)
 
     def _settled(self, unit: Unit, *, failed: bool) -> None:
         with self._lock:
@@ -367,6 +352,13 @@ class DurableRun:
                 self._stopped = error
         return self._stopped
 
+    def _raise_swallowed_stop(self) -> None:
+        """A unit whose call returned after the run stopped is not recorded: the stop may have
+        been raised inside it and handed to a model as a tool's error (a Codex tool callback
+        does that), so what the call returned is not what the run would have done."""
+        if self._stopped is not None:
+            raise self._stopped
+
     def raise_write_failure(self) -> None:
         """Stop the run if a record that nothing waited for did not reach the journal: later
         records would replay without it."""
@@ -386,6 +378,7 @@ class DurableRun:
                 token = _current_unit.set(unit)
                 try:
                     payload = await call()
+                    self._raise_swallowed_stop()
                 finally:
                     _current_unit.reset(token)
                 self.counts.replayed += 1
@@ -407,6 +400,7 @@ class DurableRun:
             token = _current_unit.set(unit)
             try:
                 payload = await call()
+                self._raise_swallowed_stop()
             except Exception as error:
                 # The unit failed and its failure reaches the program, so its outcome is known.
                 # Cancellation and Ctrl-C are not Exceptions: a unit stopped that way keeps its
@@ -436,6 +430,7 @@ class DurableRun:
                 token = _current_unit.set(unit)
                 try:
                     payload = call()
+                    self._raise_swallowed_stop()
                 finally:
                     _current_unit.reset(token)
                 self.counts.replayed += 1
@@ -457,6 +452,7 @@ class DurableRun:
             token = _current_unit.set(unit)
             try:
                 payload = call()
+                self._raise_swallowed_stop()
             except Exception as error:
                 if unit.effectful and error is not self._stopped:
                     forgotten = self._forget(unit)
