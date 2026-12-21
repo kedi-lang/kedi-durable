@@ -177,3 +177,25 @@ def test_a_failing_operation_fails_only_its_own_caller(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="boom"):
             bad.result()
         assert "k" in journal.units("r")
+
+
+def test_an_inventory_row_is_written_with_its_unit_record(tmp_path: Path) -> None:
+    """A unit's record and the artifact inventories it leaves commit in one transaction, and a
+    run's rows come back in the order of the units that wrote them."""
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        journal.claim_run("r", program="p", program_digest="d", identity="{}", policy="rerun")
+        journal.put_unit(
+            "r", "tool:x#1", RecordedUnit("tool", "done", "d", b"", "x", 2), [("session_1", "b")]
+        ).result()
+        journal.put_unit(
+            "r",
+            "tool:x#0",
+            RecordedUnit("tool", "done", "d", b"", "x", 1),
+            [("session_1", "a"), ("session_2", "c")],
+        ).result()
+        assert journal.inventories("r") == [
+            ("session_1", "a"),
+            ("session_2", "c"),
+            ("session_1", "b"),
+        ]
+        assert journal.inventories("other") == []

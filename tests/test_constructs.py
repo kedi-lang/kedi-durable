@@ -193,10 +193,12 @@ def test_an_artifact_outlives_a_run_that_failed_and_closed_its_inventory(
     assert [e["tool"] for e in harness.effects()] == ["big_lookup"]
 
 
-def test_an_artifact_a_bridge_turns_tool_makes_stops_the_run(harness: Harness) -> None:
-    """The bridge's Kedi tool returns a long result, kept as an artifact. The turn replays whole
-    on resume and would not make it again, so the turn stops the run before it is recorded."""
-    stopped = harness.run("jsonrpc", "bridge_artifact")
-    error = stopped.outcome.get("error", "")
-    assert "turn made the artifact tool_call_result_1" in error, error
+def test_an_artifact_a_bridge_turns_tool_makes_is_read_after_a_resume(harness: Harness) -> None:
+    """The bridge's Kedi tool returns a long result, kept as an artifact. Its call is a unit
+    inside the turn, so the inventory is recorded with it; after the crash the turn replays and
+    the bridge's model reads the artifact live."""
+    crashed = harness.run("jsonrpc", "bridge_artifact", CRASH="fruit")
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run("jsonrpc", "bridge_artifact", PHASE="resume")
+    assert resumed.outcome.get("result") == "21 / fig-Oslo-resume / read Ankara", resumed.outcome
     assert [e["tool"] for e in harness.effects()] == ["big_lookup"]

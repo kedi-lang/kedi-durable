@@ -51,10 +51,25 @@ pass `journal=` (or `--journal`).
   thread's latest turns. An unfinished attempt gets a turn asking Codex to continue without
   repeating finished steps (that message stays in the conversation); a finished one that was
   never recorded gives its answer; nothing there, and the turn is sent as written. A first turn
-  starts over on a new thread. The killed attempt's requests are not counted against the budget. Kedi's steps inside a turn (approvals, hooks, a judge's requests,
-  tool calls) are part of it. A turn the run did not finish runs again, under the
-  interrupted-tool policy. Bridges are tested with Kedi's reference bridge, whose conversation
-  is Kedi's transcript; a bridge that keeps its own session state is not tested yet.
+  starts over on a new thread. The killed attempt's requests are not counted against the budget.
+  A turn the run did not finish runs again, under the interrupted-tool policy. Bridges are
+  tested with Kedi's reference bridge, whose conversation is Kedi's transcript; a bridge that
+  keeps its own session state is not tested yet.
+- **A Kedi tool a turn calls** (a Python tool or a Kedi procedure) is a unit inside the turn's,
+  named by its tool and arguments and their occurrence in the turn, and recorded when it
+  finishes: a turn that dies keeps the calls it finished. A replayed call is a tool unit
+  replayed: a Kedi procedure runs again with its units replaying, so what it wrote to the
+  program is written again; a Python tool's record stands.
+  - A finished turn replays its calls in the order they finished, then its answer.
+  - A Codex turn the run died in: Codex does not repeat the calls it finished, so they replay
+    first, then Kedi asks it to continue. A call it makes again that was in flight at the kill
+    (a live check saw Codex make it again) runs again under the interrupted-tool policy.
+  - A bridge's turn is sent again from its start: its calls arrive again and replay.
+  - When the turn ends, a finished call the harness did not make again (a model that chose
+    otherwise) stops a strict run with `Divergence`; a started one it did not make again meets
+    the interrupted-tool policy (`ask` stops with `UnknownOutcome`).
+  - The bridge's own steps inside a turn (its native tools' approvals and hooks, a judge's
+    requests) are part of the turn.
 - **Approvals** a handler decides (a Python handler, a judge, the CLI's question) are units: a
   resume replays the decision without asking again. An answer that allowed a tool for the rest
   of the run still holds after a resume. A decision the run died in is asked again, as a hook
@@ -180,16 +195,14 @@ Refused when they start inside a durable run:
 
 Refused when it happens:
 - **A Codex turn with code mode**, whose submissions are kept outside its answer.
-- **A harness turn whose Kedi tool made an artifact.** The turn is one unit: a turn the run
-  died in would lose the artifacts its finished calls made, so the turn stops the run.
+- **An artifact made in an inventory the run does not keep** (one Python opens with a session
+  of its own): the unit that makes it stops the run, since a resume could not restore it.
 - **Code mode turned on from Python** (an adapter's `codemode=`): its first cell, before it runs.
   A cell's variables live in its sandbox, so a resume that replays one cell would leave them
   unset for the next.
 - **A subagent a Python capability contributes** (no source line names it): its first request
   runs inside the `delegate_task` call, which is not a Kedi procedure, and stops the run before
   it is sent. The `> workflow:` modes need such children too.
-- **A Kedi procedure a harness calls inside its turn.** The turn replays whole, so what
-  the procedure writes to the program would be lost on resume.
 - **Two units from the same statement at the same time** (`ConcurrentRepeat`), because their
   names would depend on timing. Loop iterations are told apart by their index, so they are fine.
 - **Two tool calls in one run that reuse a call id at the same statement** (`DuplicateUnit`).

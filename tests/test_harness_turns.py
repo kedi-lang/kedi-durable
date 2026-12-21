@@ -39,12 +39,28 @@ def test_a_replayed_turn_counts_its_requests_against_the_budget(harness: Harness
     assert "raw invoke c" in resumed.outcome["error"] or "Lima" in resumed.outcome["error"]
 
 
-def test_a_kedi_procedure_called_inside_a_turn_stops_the_run(harness: Harness) -> None:
-    """A replayed turn would lose what the procedure writes to the program: refused until P3."""
-    attempt = harness.run("jsonrpc", "bridge_procedure", MODE="agent")
-    error = attempt.outcome.get("error", "")
-    assert "Kedi procedure 'lookup_city' inside its turn" in error, attempt.outcome
-    assert "not durable yet" in error
+def test_a_finished_turns_procedure_calls_make_their_writes_again(harness: Harness) -> None:
+    """The bridge's turn calls a Kedi procedure twice; each appends to an outer list. The run
+    dies after the turn. On resume the turn replays without the bridge, and each call runs again
+    with its Python replaying: the appends are made again, and nothing runs twice."""
+    crashed = harness.run("jsonrpc", "bridge_notes", MODE="agent", CRASH="fruit")
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run("jsonrpc", "bridge_notes", MODE="agent", PHASE="resume")
+    assert resumed.outcome.get("result") == '["a","b"] / fig-Oslo-resume', resumed.outcome
+    assert [e["tool"] for e in harness.effects()] == ["a", "b"]
+    assert harness.requests("resume") == ["fruit"]
+
+
+def test_a_turn_killed_inside_a_call_is_sent_again_and_its_finished_call_replays(
+    harness: Harness,
+) -> None:
+    """The run dies inside the turn's second call. The bridge sends the turn again from the
+    start: the first call replays (its append made again, not run), the second runs again."""
+    crashed = harness.run("jsonrpc", "bridge_notes", MODE="agent", CRASH="note_b")
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run("jsonrpc", "bridge_notes", MODE="agent", PHASE="resume")
+    assert resumed.outcome.get("result") == '["a","b"] / fig-Oslo-resume', resumed.outcome
+    assert [e["tool"] for e in harness.effects() if e["tool"] == "a"] == ["a"]
 
 
 def test_an_approval_and_a_hook_inside_a_turn_replay_with_it(harness: Harness) -> None:

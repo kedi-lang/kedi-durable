@@ -11,7 +11,9 @@ Python leaves behind are pickled (:mod:`kedi_durable.codec`), so they replay as 
 
 from __future__ import annotations
 
+import inspect
 import json
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -24,7 +26,7 @@ from pydantic_ai.messages import ModelResponse
 from pydantic_core import to_jsonable_python
 
 from . import codec
-from .engine import Divergence, DurableError, DurableRun
+from .engine import Divergence, DurableError, DurableRun, within
 from .naming import call_path, canonical_langchain_messages, canonical_pydantic_messages, digest_of
 
 _RESPONSE = TypeAdapter(ModelResponse)
@@ -76,6 +78,19 @@ def _restorable(run: DurableRun, unit: Any) -> Iterator[list[str]]:
                 "so the result stays in the conversation"
             )
         )
+
+
+def _calls_of(run: DurableRun, turn: Any) -> list[tuple[str, Any]]:
+    """The calls an earlier attempt recorded inside ``turn``, in the order they were recorded."""
+    prefix = f"tool:{turn.key}>"
+    return sorted(
+        (
+            (key, record)
+            for key, record in run.recorded.items()
+            if key.startswith(prefix) and ">" not in key[len(prefix) :]
+        ),
+        key=lambda item: item[1].seq,
+    )
 
 
 def streamed_refusal() -> DurableError:
@@ -291,6 +306,8 @@ class DurableHook:
     def __init__(self, active: Callable[[], DurableRun | None]) -> None:
         self._active = active
         self._runtime: Any = None
+        # A running turn's unit, and the keys of the calls it reached, by its notes' id.
+        self._turns: dict[int, tuple[Any, set[str]]] = {}
 
     def run_started(self, runtime: Any) -> None:
         self._runtime = runtime
@@ -547,13 +564,19 @@ class DurableHook:
         interrupted = run.started_before(unit)
 
         async def execute() -> bytes:
-            with _restorable(run, unit) as made:
+            with self._turn_calls(run, unit, turn), _restorable(run, unit) as made:
+                if interrupted and turn.continues:
+                    # The harness does not repeat the calls it finished: make their writes again.
+                    await self._replay_calls(run, unit, turn)
                 live.append(await run_turn(interrupted))
                 made.extend(_turn_artifacts(live[0]))
             return codec.dumps(live[0], self._runtime, what=unit.label)
 
         payload = await run.arun(unit, execute)
-        return live[0] if live else codec.loads(payload, self._runtime)
+        if live:
+            return live[0]
+        await self._replay_calls(run, unit, turn)  # a finished turn: its calls' writes, in order
+        return codec.loads(payload, self._runtime)
 
     def harness_turn_sync(self, turn: Any, run_turn: Any) -> Any:
         run = self._active()
@@ -564,28 +587,161 @@ class DurableHook:
         interrupted = run.started_before(unit)
 
         def execute() -> bytes:
-            with _restorable(run, unit) as made:
+            with self._turn_calls(run, unit, turn), _restorable(run, unit) as made:
+                if interrupted and turn.continues:
+                    self._replay_calls_sync(run, unit, turn)
                 live.append(run_turn(interrupted))
                 made.extend(_turn_artifacts(live[0]))
             return codec.dumps(live[0], self._runtime, what=unit.label)
 
         payload = run.run(unit, execute)
-        return live[0] if live else codec.loads(payload, self._runtime)
+        if live:
+            return live[0]
+        self._replay_calls_sync(run, unit, turn)
+        return codec.loads(payload, self._runtime)
 
-    def harness_tool(self, adapter: str, tool: str, procedure: bool) -> None:
-        """A Kedi tool a harness calls inside its turn. A Kedi procedure is refused: the turn
-        replays whole, so the procedure would not run, and its writes to the program's values
-        would be lost (P3: record them with the turn)."""
-        run = self._active()
-        if run is not None and procedure:
+    @contextmanager
+    def _turn_calls(self, run: DurableRun, unit: Any, turn: Any) -> Iterator[None]:
+        """While a turn runs, the Kedi tools it calls are units inside it. After it, a call an
+        earlier attempt of the turn recorded and this one did not reach is reported: a finished
+        one the harness did not call again (a resent turn the model answered otherwise) stops a
+        strict run; one that never finished meets the interrupted-tool policy."""
+        reached: set[str] = set()
+        self._turns[id(turn.notes)] = (unit, reached)
+        try:
+            yield
+        finally:
+            del self._turns[id(turn.notes)]
+        for key, record in _calls_of(run, unit):
+            if key in reached:
+                continue
+            if record.status == "done":
+                message = (
+                    f"{record.label} ran in an earlier attempt of the {turn.adapter} turn, and the "
+                    "harness did not call it again: what it did is not in this run"
+                )
+                if run.divergence == "strict":
+                    raise run.stop(Divergence(message))
+                print(f"kedi-durable: warning: {message}", file=sys.stderr, flush=True)
+            else:
+                run.unfinished(record.label)
+
+    def _recorded_calls(
+        self, run: DurableRun, unit: Any, turn: Any
+    ) -> list[tuple[Any, dict[str, Any]]]:
+        """The calls a turn finished in an earlier attempt, in the order they finished. Replayed,
+        a Kedi procedure runs again with its units replaying, so its writes to the program are
+        made again; a Python tool's record stands."""
+        running = self._turns.get(id(turn.notes))
+        calls = []
+        for key, record in _calls_of(run, unit):
+            if record.status == "done":
+                data = codec.loads(cast(bytes, record.payload), self._runtime)
+                calls.append((run.named(key, record, reentrant=data["procedure"]), data))
+                if running is not None:
+                    running[1].add(key)
+        return calls
+
+    async def _replay_calls(self, run: DurableRun, unit: Any, turn: Any) -> None:
+        for call_unit, data in self._recorded_calls(run, unit, turn):
+            ran: list[bool] = []
+
+            async def again(
+                data: dict[str, Any] = data, label: str = call_unit.label, ran: list[bool] = ran
+            ) -> bytes:
+                ran.append(True)
+                value = turn.call(data["tool"], data["arguments"], data["call_id"])
+                if inspect.isawaitable(value):
+                    value = await value
+                return codec.dumps({**data, "value": value}, self._runtime, what=label)
+
+            await run.arun(call_unit, again)
+            if not ran:
+                _durability()._admit_tool_attempts(data["attempts"])
+
+    def _replay_calls_sync(self, run: DurableRun, unit: Any, turn: Any) -> None:
+        for call_unit, data in self._recorded_calls(run, unit, turn):
+            ran: list[bool] = []
+
+            def again(
+                data: dict[str, Any] = data, label: str = call_unit.label, ran: list[bool] = ran
+            ) -> bytes:
+                ran.append(True)
+                value = turn.call(data["tool"], data["arguments"], data["call_id"])
+                return codec.dumps({**data, "value": value}, self._runtime, what=label)
+
+            run.run(call_unit, again)
+            if not ran:
+                _durability()._admit_tool_attempts(data["attempts"])
+
+    def _turn_call_unit(self, run: DurableRun, call: Any) -> tuple[Any, dict[str, Any]]:
+        found = self._turns.get(id(call.notes))
+        if found is None:
             raise run.stop(
                 DurableError(
-                    f"the {adapter} harness called the Kedi procedure {tool!r} inside its turn, "
-                    "which is not durable yet: a resume replays the turn whole, and would lose "
-                    "what the procedure writes to the program. Give the harness a Python tool, "
-                    "or call the procedure from Kedi."
+                    f"the {call.adapter} harness called the Kedi tool {call.tool!r} outside a turn "
+                    "the run knows"
                 )
             )
+        turn, reached = found
+        arguments = to_jsonable_python(call.arguments)
+        digest = digest_of({"tool": call.tool, "args": arguments})
+        with within(turn):
+            unit = run.name(
+                "tool",
+                digest,
+                f"{call.adapter} turn's {_tool_label(call.tool, arguments)}",
+                site=digest[:16],
+                risk=call.risk,
+                reentrant=call.procedure,
+            )
+        reached.add(unit.key)
+        record = {
+            "tool": call.tool,
+            "arguments": call.arguments,
+            "call_id": call.call_id,
+            "procedure": call.procedure,
+        }
+        return unit, record
+
+    async def harness_tool(self, call: Any, run_call: Any) -> Any:
+        """A Kedi tool a harness calls inside its turn: a unit inside the turn's. It is recorded
+        when it finishes, with its arguments, so the turn's replay can make its writes again."""
+        run = self._active()
+        if run is None:
+            return await run_call()
+        unit, record = self._turn_call_unit(run, call)
+        live: list[Any] = []
+
+        async def execute() -> bytes:
+            with _restorable(run, unit), _durability()._counting_tool_attempts() as attempts:
+                live.append(await run_call())
+            data = {**record, "value": live[0], "attempts": attempts[0]}
+            return codec.dumps(data, self._runtime, what=unit.label)
+
+        payload = await run.arun(unit, execute)
+        return live[0] if live else self._replayed_call(payload)
+
+    def harness_tool_sync(self, call: Any, run_call: Any) -> Any:
+        run = self._active()
+        if run is None:
+            return run_call()
+        unit, record = self._turn_call_unit(run, call)
+        live: list[Any] = []
+
+        def execute() -> bytes:
+            with _restorable(run, unit), _durability()._counting_tool_attempts() as attempts:
+                live.append(run_call())
+            data = {**record, "value": live[0], "attempts": attempts[0]}
+            return codec.dumps(data, self._runtime, what=unit.label)
+
+        payload = run.run(unit, execute)
+        return live[0] if live else self._replayed_call(payload)
+
+    def _replayed_call(self, payload: bytes) -> Any:
+        data = codec.loads(payload, self._runtime)
+        _durability()._admit_tool_attempts(data["attempts"])
+        return data["value"]
 
     def python(self, python: Any, execute: Any) -> Any:
         """One Python execution as a unit: run it and record what it returned and what it left in

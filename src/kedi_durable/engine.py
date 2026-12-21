@@ -15,6 +15,9 @@ unit runs, the run looks it up by its key:
 - **A finished tool with units inside it** (a tool that is a Kedi procedure) runs again with its
   inner units replaying, so what they did to the program's values is done again too. Nothing in
   it runs for real: its requests, tools and Python are units.
+- **A harness turn** is a unit, and each Kedi tool it calls is a unit inside it, named by its
+  tool and arguments and their occurrence in the turn: a turn's calls are recorded as they
+  finish, so a turn that dies keeps the calls it finished.
 
 Records reach the journal in the order they are made, through one writer, so a record on disk
 always has every record made before it there as well. A tool's start, and every model response,
@@ -30,8 +33,9 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -47,6 +51,17 @@ _current_unit: ContextVar[Unit | None] = ContextVar("kedi_durable_current_unit",
 def current_unit() -> Unit | None:
     """The unit whose call is running in this context (None outside a unit)."""
     return _current_unit.get()
+
+
+@contextmanager
+def within(unit: Unit) -> Iterator[None]:
+    """Name units as inside ``unit`` here: a harness turn's calls arrive in contexts the turn's
+    unit is not current in."""
+    token = _current_unit.set(unit)
+    try:
+        yield
+    finally:
+        _current_unit.reset(token)
 
 
 class DurableError(RuntimeError):
@@ -154,11 +169,11 @@ class DurableRun:
             site = self.path()
         parent = _current_unit.get()
         if parent is not None:
-            if parent.kind == "turn":
+            if parent.kind == "turn" and kind != "tool":
                 raise self.stop(
                     DurableError(
                         f"Kedi ran {label} inside {parent.label}, which a durable run replays "
-                        "whole: a step inside it cannot be a unit of its own"
+                        "whole: only a Kedi tool the harness calls is a unit of its own in it"
                     )
                 )
             if parent.kind == "tool" and not parent.reentrant and kind not in _KEDI_STEPS:
@@ -199,6 +214,24 @@ class DurableRun:
             self._in_flight[slot] = 1
         return Unit(
             kind, f"{kind}:{site}#{n}", digest, label, effectful, slot, n, risk, batched, reentrant
+        )
+
+    def named(self, key: str, record: RecordedUnit, *, reentrant: bool = False) -> Unit:
+        """The unit recorded under ``key``, named again to replay it out of its order of
+        occurrence (a harness turn's calls, replayed in the order they finished): later units
+        from its site take the numbers after it."""
+        kind, rest = key.split(":", 1)
+        site, number = rest.rsplit("#", 1)
+        slot, n = (kind, site), int(number)
+        with self._lock:
+            if self._in_flight.get(slot):
+                raise ConcurrentRepeat(
+                    f"{record.label} runs at the same time as another {kind} unit"
+                )
+            self._occurrences[slot] = max(self._occurrences.get(slot, 0), n + 1)
+            self._in_flight[slot] = 1
+        return Unit(
+            kind, key, record.digest, record.label, kind == "tool", slot, n, reentrant=reentrant
         )
 
     def _settled(self, unit: Unit, *, failed: bool) -> None:
@@ -248,6 +281,21 @@ class DurableRun:
         if unit.reentrant and unit.key in self._parents:
             return _REENTER
         return record
+
+    def unfinished(self, label: str) -> None:
+        """A unit an earlier attempt started and never finished, which this attempt did not
+        reach (a harness turn's call the harness did not make again): its outcome stays unknown.
+        ``ask`` asks whether to go on, and otherwise stops with :class:`UnknownOutcome`."""
+        message = f"{label} started in an earlier attempt, never finished, and was not run again"
+        if self.interrupted_tools == "ask":
+            confirm = self.confirm
+            if confirm is None and sys.stdin is not None and sys.stdin.isatty():
+                confirm = _ask_on_terminal
+            if confirm is None or not confirm(f"{message}; go on without it?"):
+                self._stopped = UnknownOutcome(f"{message}; its outcome is unknown")
+                raise self._stopped
+        else:
+            print(f"kedi-durable: warning: {message}", file=sys.stderr, flush=True)
 
     def _interrupted(self, unit: Unit) -> None:
         message = f"{unit.label} started in an earlier attempt and never finished"

@@ -433,12 +433,14 @@ SOURCES = {
         "> history: enabled\n> use: lookup\n[w: Weather] << Weather in Ankara?\n"
         "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
     ),
-    # The bridge's Kedi tool returns a long result, which Kedi keeps as an artifact.
+    # The bridge's Kedi tool returns a long result, which Kedi keeps as an artifact; after the
+    # crash the bridge's model reads it.
     "bridge_artifact": (
         "```\nfrom harness_tools import big_lookup\n```\n~Weather(summary: str, temp: int)\n"
         "> history: enabled\n> artifacts:\n    threshold: 1kb\n> use: big_lookup\n"
         "[w: Weather] << Weather via big_lookup for Ankara?\n"
-        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n"
+        "[r] << Read the report tool_call_result_1 after <b>\n= <`w.temp`> / <b> / <r>\n"
     ),
     # The bridge's turns under a request budget: three requests, then a fourth.
     "bridge_budget": (
@@ -454,11 +456,13 @@ SOURCES = {
         "> hooks:\n    pre_tool_use: `city_upper`\n> use: file_report\n"
         "[w: Weather] << File the Ankara report under work\n" + WORLD_END
     ),
-    # A harness calls a Kedi procedure inside its turn.
-    "bridge_procedure": (
-        "~Weather(summary: str, temp: int)\n@lookup_city(city: str) -> str:\n  > tool:\n"
-        "      risk: read_only\n  = <city>: sunny\n> use: lookup_city\n"
-        "[w: Weather] << Weather in Ankara?\n= <`w.temp`>\n"
+    # A harness calls a Kedi procedure inside its turn, twice: it appends to an outer list.
+    "bridge_notes": (
+        "```\nfrom harness_tools import counted, crash_at\n```\n~Weather(summary: str, temp: int)\n"
+        "[log: list[str]] = `[]`\n@note(x: str) -> str:\n  > tool:\n      risk: read_only\n"
+        "  `log.append(counted(x))`\n  `crash_at('note_' + x)`\n  = noted\n"
+        "> history: enabled\n> use: note\n[w: Weather] << Note the words a and b\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`log`> / <b>\n"
     ),
     "generator": TOOLS
     + "[n: int] = `0`\n> loop [x]: `(i for i in range(2))`:\n  `n += 1`\n= <n>\n",
@@ -684,21 +688,31 @@ def jsonrpc_adapter() -> Any:
             for part in call.messages[last_user]["parts"]
             if part.get("type") == "text"
         )
-        returned = any(m["role"] == "tool" for m in call.messages[last_user + 1 :])
-        kind = reply_kind(user_text, returned)
+        tool_results = [m for m in call.messages[last_user + 1 :] if m["role"] == "tool"]
+        kind = reply_kind(user_text, bool(tool_results))
         log("seen", messages=len(call.messages), reply=kind)
         on_request(kind, user_text)
-        if kind == "tool_call":
+        if kind in ("tool_call", "read", "release"):
             names = {tool["name"] for tool in call.tools}
-            name = "lookup_city" if "lookup_city" in names else tool_for(user_text)
             parts = [
-                {"type": "toolCall", "id": f"t{i}", "name": name, "arguments": args}
-                for i, (_, args) in enumerate(tool_calls(user_text), 1)
+                {
+                    "type": "toolCall",
+                    "id": f"t{i}",
+                    "name": "lookup_city" if "lookup_city" in names else name,
+                    "arguments": args,
+                }
+                for i, (name, args) in enumerate(tool_calls(user_text), 1)
             ]
             return {"parts": parts}
         if kind == "final":
             return json.dumps({"summary": "sunny", "temp": 21}) if call.output else "sunny"
-        text = {"hi": "hi", "fruit": fruit_for(user_text), "done": "both recorded"}[kind]
+        text = {
+            "hi": "hi",
+            "fruit": fruit_for(user_text),
+            "done": "both recorded",
+            "quote": quote(json.dumps(tool_results)),
+            "released": "released",
+        }[kind]
         return json.dumps({"response": text}) if call.output else text
 
     if not _BRIDGE:
