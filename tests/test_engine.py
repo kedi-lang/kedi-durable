@@ -378,3 +378,36 @@ def test_a_turn_a_harness_cannot_record_whole_is_refused(tmp_path: Path) -> None
         run = DurableRun(journal, "r", recorded, lambda: "site")
         with pytest.raises(DurableError, match="codex turn with code mode is not durable yet"):
             asyncio.run(DurableHook(lambda: run).harness_turn(turn, never))
+
+
+def test_started_before_tells_a_started_unfinished_unit_as_it_is_now(tmp_path: Path) -> None:
+    """What a harness turn is told on resume: a started record of this unit, with this digest,
+    that never finished. A finished record, or one for another request, is not that."""
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        _, recorded = journal.claim_run(
+            "r", program="p", program_digest="d", identity="{}", policy="rerun"
+        )
+        first = DurableRun(journal, "r", recorded, lambda: "site")
+        started = first.name("turn", "digest-a", "codex turn", site="s1", effectful=True)
+        done = first.name("turn", "digest-b", "codex turn", site="s2", effectful=True)
+        assert not first.started_before(started)
+        first.run(done, lambda: b"answer")
+        with pytest.raises(KeyboardInterrupt):
+            first.run(started, lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
+        _, recorded = journal.claim_run(
+            "r", program="p", program_digest="d", identity="{}", policy="rerun"
+        )
+        again = DurableRun(journal, "r", recorded, lambda: "site")
+        assert (
+            again.started_before(
+                again.name("turn", "digest-b", "codex turn", site="s2", effectful=True)
+            )
+            is False
+        )
+        assert again.started_before(
+            again.name("turn", "digest-a", "codex turn", site="s1", effectful=True)
+        )
+        changed = DurableRun(journal, "r", recorded, lambda: "site")
+        assert not changed.started_before(
+            changed.name("turn", "digest-other", "codex turn", site="s1", effectful=True)
+        )

@@ -267,9 +267,12 @@ class DurableRun:
                 self._stopped = UnknownOutcome(f"{message}; its outcome is unknown")
                 raise self._stopped
         else:
-            print(
-                f"kedi-durable: warning: {message}; running it again", file=sys.stderr, flush=True
+            again = (
+                "the harness continues it where it can"
+                if unit.kind == "turn"
+                else "running it again"
             )
+            print(f"kedi-durable: warning: {message}; {again}", file=sys.stderr, flush=True)
         self.counts.rerun_interrupted += 1
 
     def _record(self, unit: Unit, status: str, payload: str | bytes | None) -> Future[None]:
