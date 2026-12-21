@@ -61,7 +61,9 @@ class World:
         journal: Journal,
         *,
         kill_in: str | None = None,
+        kill_on: int = 1,
         policy: str = "rerun",
+        divergence: str = "strict",
         confirm: Any = lambda question: "go on without it" not in question,
     ):
         self.run = DurableRun(
@@ -70,11 +72,13 @@ class World:
             journal.units("r1"),
             lambda: "",
             interrupted_tools=policy,  # type: ignore[arg-type]
+            divergence=divergence,  # type: ignore[arg-type]
             confirm=confirm,
         )
         self.hook = DurableHook(seam.active_run)
         self.state: list[str] = []
         self.kill_in = kill_in
+        self.kill_on = kill_on
         self.notes = Notes()
         self.errors: list[str] = []
 
@@ -84,7 +88,7 @@ class World:
 
         def body() -> bytes:
             EFFECTS.append(x)
-            if x == self.kill_in:
+            if x == self.kill_in and EFFECTS.count(x) == self.kill_on:
                 raise Killed
             return b""
 
@@ -175,13 +179,48 @@ def test_a_kept_turn_makes_a_finished_calls_writes_before_the_next_call(journal:
     assert EFFECTS == ["a", "b", "b", "c"]  # b's unit never finished: it ran again
 
 
-def test_a_kept_turn_whose_harness_repeats_a_finished_call_replays_it(journal: Journal) -> None:
-    """Codex runs a cut cell again, the finished call in it too: the call replays, once."""
+def test_a_kept_turn_whose_harness_makes_a_finished_call_again_stops_a_strict_run(
+    journal: Journal,
+) -> None:
+    """Codex goes on with an attempt that finished ``a``, and makes ``a`` again: a call whose
+    answer never reached it, or a new one (the same procedure again)? Either guess can lose or
+    double a write: a strict run stops; a lenient one takes it as the same call."""
+    _killed_in_b(journal)
+    with pytest.raises(Divergence, match="it may repeat that call, or make a new one"):
+        World(journal).turn("a", "b", kept=True)
+    lenient = World(journal, divergence="lenient")
+    assert lenient.turn("a", "b", kept=True).value == "answer"
+    assert lenient.state == ["a", "b"]
+
+
+def test_a_kept_turn_cut_after_a_call_stops_when_the_call_comes_again(journal: Journal) -> None:
+    first = World(journal)
+    with pytest.raises(Killed):
+        first.turn("a", "die")
+    with pytest.raises(Divergence, match="cannot tell"):
+        World(journal).turn("a", kept=True)
+
+
+def test_a_kept_turn_cut_in_a_repeated_call_takes_the_cut_one(journal: Journal) -> None:
+    """The turn made ``a`` twice and was cut in the second; Codex makes the cut call again (as
+    the live check saw): it is the cut one, and the first one's write is made before it."""
+    first = World(journal, kill_in="a", kill_on=2)
+    with pytest.raises(Killed):
+        first.turn("a", "a")
+    resumed = World(journal)
+    assert resumed.turn("a", kept=True).value == "answer"
+    assert resumed.state == ["a", "a"]
+    assert EFFECTS == ["a", "a", "a"]  # the cut call's unit ran again, the first did not
+
+
+def test_a_kept_turn_makes_a_new_call_after_the_cut_one(journal: Journal) -> None:
+    """After the call it was cut in, Codex makes the finished call's tool again: by then that
+    call's write was made in its place, so this one is new, and runs."""
     _killed_in_b(journal)
     resumed = World(journal)
-    assert resumed.turn("a", "b", kept=True).value == "answer"
-    assert resumed.state == ["a", "b"]
-    assert EFFECTS == ["a", "b", "b"]
+    assert resumed.turn("b", "a", kept=True).value == "answer"
+    assert resumed.state == ["a", "b", "a"]
+    assert EFFECTS == ["a", "b", "b", "a"]
 
 
 def test_a_kept_turn_that_makes_no_call_makes_its_finished_calls_writes(journal: Journal) -> None:
@@ -196,13 +235,12 @@ def test_a_kept_turn_that_makes_no_call_makes_its_finished_calls_writes(journal:
     assert EFFECTS == ["a", "b"]
 
 
-@pytest.mark.parametrize("kept", [False, True])
-def test_a_turn_sent_again_replays_the_calls_it_makes_again(journal: Journal, kept: bool) -> None:
+def test_a_turn_sent_again_replays_the_calls_it_makes_again(journal: Journal) -> None:
     """A bridge sends the turn again from its start, and so does Codex when the attempt never
     reached its thread: the calls arrive again and replay, none twice."""
     _killed_in_b(journal)
     resumed = World(journal)
-    assert resumed.turn("a", "b", kept=kept).value == "answer"
+    assert resumed.turn("a", "b").value == "answer"
     assert resumed.state == ["a", "b"]
     assert EFFECTS == ["a", "b", "b"]
 

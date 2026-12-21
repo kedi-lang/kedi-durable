@@ -734,13 +734,23 @@ class DurableHook:
         arguments = to_jsonable_python(call.arguments)
         digest = digest_of({"tool": call.tool, "args": arguments})
         prefix = f"tool:{state.unit.key}>{digest[:16]}#"
-        with state.lock:
-            n = 0
-            while f"{prefix}{n}" in state.reached:
-                n += 1
-            key = f"{prefix}{n}"
-            state.reached.add(key)
         label = f"{call.adapter} turn's {_tool_label(call.tool, arguments)}"
+        with state.lock:
+            unreached = [
+                (k, r) for k, r in state.calls if k.startswith(prefix) and k not in state.reached
+            ]
+            started = [k for k, r in unreached if r.status != "done"]
+            if call.notes.kept and started:
+                # Codex makes the call it was cut in again (seen live): this is that call.
+                key = started[0]
+            else:
+                if call.notes.kept and unreached:
+                    self._ambiguous(run, label)
+                n = 0
+                while f"{prefix}{n}" in state.reached:
+                    n += 1
+                key = f"{prefix}{n}"
+            state.reached.add(key)
         unit = run.unit_at(key, digest, label, risk=call.risk, reentrant=call.procedure)
         record = {
             "tool": call.tool,
@@ -749,6 +759,21 @@ class DurableHook:
             "procedure": call.procedure,
         }
         return unit, record, state
+
+    @staticmethod
+    def _ambiguous(run: DurableRun, label: str) -> None:
+        """Codex goes on with an attempt that finished this same call, and makes it again: it
+        may be repeating that call (its answer never reached Codex) or making a new one (the
+        same procedure again). The run cannot tell which, and either guess can lose or double a
+        write: a strict run stops; a lenient one takes it as the same call and warns."""
+        message = (
+            f"Codex made {label} again in a turn it continued, after an earlier attempt finished "
+            "the same call: it may repeat that call, or make a new one, and the run cannot tell "
+            "which"
+        )
+        if run.divergence == "strict":
+            raise run.stop(Divergence(message))
+        print(f"kedi-durable: warning: {message}; taking it as the same call", file=sys.stderr)
 
     async def harness_tool(self, call: Any, run_call: Any) -> Any:
         """A Kedi tool a harness calls inside its turn: a unit inside the turn's. It is recorded

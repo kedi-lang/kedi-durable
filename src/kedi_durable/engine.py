@@ -352,11 +352,12 @@ class DurableRun:
                 self._stopped = error
         return self._stopped
 
-    def _raise_swallowed_stop(self) -> None:
-        """A unit whose call returned after the run stopped is not recorded: the stop may have
-        been raised inside it and handed to a model as a tool's error (a Codex tool callback
-        does that), so what the call returned is not what the run would have done."""
-        if self._stopped is not None:
+    def _raise_swallowed_stop(self, unit: Unit) -> None:
+        """A harness turn that ends after the run stopped is not recorded: the stop may have
+        been raised inside one of its calls and handed to the model as the tool's error (a Codex
+        tool callback does that), so its answer is not what the run would have given. Other
+        units that finish then are recorded: they did their work."""
+        if unit.kind == "turn" and self._stopped is not None:
             raise self._stopped
 
     def raise_write_failure(self) -> None:
@@ -378,7 +379,7 @@ class DurableRun:
                 token = _current_unit.set(unit)
                 try:
                     payload = await call()
-                    self._raise_swallowed_stop()
+                    self._raise_swallowed_stop(unit)
                 finally:
                     _current_unit.reset(token)
                 self.counts.replayed += 1
@@ -400,7 +401,7 @@ class DurableRun:
             token = _current_unit.set(unit)
             try:
                 payload = await call()
-                self._raise_swallowed_stop()
+                self._raise_swallowed_stop(unit)
             except Exception as error:
                 # The unit failed and its failure reaches the program, so its outcome is known.
                 # Cancellation and Ctrl-C are not Exceptions: a unit stopped that way keeps its
@@ -430,7 +431,7 @@ class DurableRun:
                 token = _current_unit.set(unit)
                 try:
                     payload = call()
-                    self._raise_swallowed_stop()
+                    self._raise_swallowed_stop(unit)
                 finally:
                     _current_unit.reset(token)
                 self.counts.replayed += 1
@@ -452,7 +453,7 @@ class DurableRun:
             token = _current_unit.set(unit)
             try:
                 payload = call()
-                self._raise_swallowed_stop()
+                self._raise_swallowed_stop(unit)
             except Exception as error:
                 if unit.effectful and error is not self._stopped:
                     forgotten = self._forget(unit)

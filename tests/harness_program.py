@@ -129,6 +129,8 @@ def city_upper(request: Any) -> Any:
 def big_lookup(city: str) -> str:
     """Look up the weather, with a long report (an effect the tests count)."""
     log("effect", tool="big_lookup", city=city)
+    if city == "Ankara" and CRASH == "izmir_in_flight":
+        time.sleep(0.5)  # Izmir's artifact is made first; Ankara's unit finishes after it
     return f"{city}: sunny 21. " + "Long report line. " * 300
 
 
@@ -949,6 +951,21 @@ def main() -> None:
         skill.write_text(
             "---\nname: weather\ndescription: How to report weather.\n---\nSay sunny.\n"
         )
+    if CRASH == "izmir_in_flight":
+        # Izmir's artifact is made, Ankara's unit finishes and records the inventory with it,
+        # and the process dies before Izmir's unit is recorded.
+        from kedi.artifacts.manager import ArtifactManager
+
+        made = ArtifactManager._store_serialized
+
+        def slow(self: Any, value: Any, *a: Any, **kw: Any) -> Any:
+            handle = made(self, value, *a, **kw)
+            if "Izmir:" in str(value):
+                time.sleep(1.5)
+                crash_at("izmir_in_flight")
+            return handle
+
+        ArtifactManager._store_serialized = slow  # type: ignore[method-assign]
     if CRASH == "after_artifact":
         # The process dies after Kedi wrote the artifact, before the unit that made it is recorded.
         from kedi.artifacts.manager import ArtifactManager

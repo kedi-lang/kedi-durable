@@ -64,13 +64,17 @@ older kedi-durable wrote is refused, so use a new journal file.
   - A finished turn replays its calls in the order they finished, then its answer.
   - A Codex turn the run died in, which Codex goes on with (it is asked to continue, or its
     thread holds the finished turn): before each call Codex makes, the calls the attempt
-    finished before it replay, in their place; a call Codex makes again (a cell it runs again)
-    replays once; those it never makes again replay when the turn ends. A call that was in
+    finished before it replay, in their place; those it never makes again replay when the turn
+    ends. A call Codex makes again with a cut call's tool and arguments is that call. One that
+    matches only a finished call is ambiguous (its answer may never have reached Codex, or it
+    is a new call of the same procedure): a strict run stops with `Divergence`, a lenient one
+    takes it as the finished call and warns. A call that was in
     flight at the kill, made again, runs again under the interrupted-tool policy (a live check
     saw Codex make it again). A Codex turn sent as written (a first turn on a new thread, or one
     that never reached its thread) is matched as a bridge's.
   - A stop raised inside a call (`UnknownOutcome` under `ask`, an artifact that cannot be kept)
-    stops the run even when the harness hands it to its model as the tool's error.
+    stops the run even when the harness hands it to its model as the tool's error: the turn
+    that ends after it is not recorded.
   - A bridge's turn is sent again from its start: its calls arrive again and replay.
   - When the turn ends, a finished call the harness did not make again (a model that chose
     otherwise) stops a strict run with `Divergence`; a started one it did not make again meets
@@ -115,8 +119,8 @@ older kedi-durable wrote is refused, so use a new journal file.
   ends: delete the run's directory with its journal records.
   A row holds the inventory as the unit left it, with what units still running had made by
   then: if the run dies before such a unit finishes, the resume keeps its artifact, and the unit,
-  run again, finds it when it makes the same content (the same id), or makes a new one beside
-  it; the history then holds both attempts' admissions. An inventory opened while the program
+  run again, finds it when it makes the same content (the same id; tested), or makes a new one
+  beside it, which leaves the first unread; the history then holds both attempts' admissions. An inventory opened while the program
   runs (an evaluation row's, a conversation made in Python) stops the run: it could take another
   inventory's name on resume.
 - **Values** of Python and tool results are pickled, so they replay as the same objects. The

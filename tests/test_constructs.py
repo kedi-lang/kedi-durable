@@ -217,3 +217,23 @@ def test_an_inventory_opened_while_the_program_runs_stops_the_run(harness: Harne
     stopped = harness.run("pydantic", "late_inventory", MODE="direct")
     error = stopped.outcome.get("error", "")
     assert "opened an artifact inventory while it ran" in error, stopped.outcome
+
+
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
+def test_an_artifact_a_running_unit_made_is_found_again_under_its_id(
+    harness: Harness, adapter: str
+) -> None:
+    """Izmir's artifact is in the inventory Ankara's unit recorded, and the run dies before
+    Izmir's unit is recorded. The resume keeps the artifact; the tool, run again, makes the same
+    content and finds it under the same id, so there is one artifact for Izmir, made once."""
+    crashed = harness.run(adapter, "artifact_two", CRASH="izmir_in_flight")
+    assert crashed.returncode == 17, crashed.outcome
+    kept = {ref for ref, _ in _created(_inventory(harness))}
+    assert len(kept) == 2, kept  # Izmir's, recorded with Ankara's unit
+    resumed = harness.run(adapter, "artifact_two", PHASE="resume")
+    assert resumed.outcome.get("result") == "21 / fig-Oslo-resume / read Ankara+Izmir", (
+        resumed.outcome
+    )
+    after = _inventory(harness)
+    assert sorted(ref for ref, _ in _created(after)) == sorted(kept)
+    assert len(after["records"]) == 2
