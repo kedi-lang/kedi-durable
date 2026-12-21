@@ -213,6 +213,11 @@ class DurableRun:
 
     # Running ---------------------------------------------------------------------------------
 
+    def started_before(self, unit: Unit) -> bool:
+        """Whether an earlier attempt started this unit, as it is now, and never finished it."""
+        record = self.recorded.get(unit.key)
+        return record is not None and record.status != "done" and record.digest == unit.digest
+
     def _before(self, unit: Unit) -> RecordedUnit | None:
         """The recorded payload to replay, or None to run the unit live (after any warnings)."""
         self.raise_write_failure()

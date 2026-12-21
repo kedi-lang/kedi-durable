@@ -42,7 +42,12 @@ pass `journal=` (or `--journal`).
 - **JSON-RPC bridges and Codex:** each turn (a bridge's `run` request, a Codex turn) is a unit, as a whole: its answer, the Kedi
   tools it called, and what it did in Kedi (budget admissions, usage reports, in order). A
   resume replays it without the harness and does those again, and the conversation's next turn
-  goes from the replayed one (on Codex, the thread the replayed turn ran on). Kedi's steps inside a turn (approvals, hooks, a judge's requests,
+  goes from the replayed one (on Codex, the thread the replayed turn ran on).
+  A Codex turn the run died in, on a thread the run knows, continues there: Kedi reads the
+  thread's latest turns. An unfinished attempt gets a turn asking Codex to continue without
+  repeating finished steps (that message stays in the conversation); a finished one that was
+  never recorded gives its answer; nothing there, and the turn is sent as written. A first turn
+  starts over on a new thread. The killed attempt's requests are not counted against the budget. Kedi's steps inside a turn (approvals, hooks, a judge's requests,
   tool calls) are part of it. A turn the run did not finish runs again, under the
   interrupted-tool policy. Bridges are tested with Kedi's reference bridge, whose conversation
   is Kedi's transcript; a bridge that keeps its own session state is not tested yet.
@@ -147,8 +152,6 @@ Refused when it happens:
 - **Two tool calls in one run that reuse a call id at the same statement** (`DuplicateUnit`).
 
 Known gaps:
-- **A Codex turn killed midway** runs again on its thread, which still holds the killed attempt's
-  part of the turn: the rerun turn sees its prompt twice.
 - **Decision models** (`decide`): their requests are refused.
 - **Tool calls at the same time:** two calls of a tool that is a Kedi procedure, made by one
   model response, run together. If both write one value, a resume may replay the writes in

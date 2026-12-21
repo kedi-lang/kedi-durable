@@ -489,9 +489,11 @@ class DurableHook:
             return await run_turn()
         unit = self._turn_unit(run, turn)
         live: list[Any] = []
+        # An earlier attempt started this turn: the harness may hold part of it.
+        interrupted = run.started_before(unit)
 
         async def execute() -> bytes:
-            live.append(await run_turn())
+            live.append(await run_turn(interrupted))
             return codec.dumps(live[0], self._runtime, what=unit.label)
 
         payload = await run.arun(unit, execute)
@@ -503,9 +505,10 @@ class DurableHook:
             return run_turn()
         unit = self._turn_unit(run, turn)
         live: list[Any] = []
+        interrupted = run.started_before(unit)
 
         def execute() -> bytes:
-            live.append(run_turn())
+            live.append(run_turn(interrupted))
             return codec.dumps(live[0], self._runtime, what=unit.label)
 
         payload = run.run(unit, execute)
