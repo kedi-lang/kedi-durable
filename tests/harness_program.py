@@ -515,6 +515,10 @@ SOURCES["artifact_release"] = _ARTIFACTS + (
     "[b] << Name a fruit for Oslo, after <x>\n"
     "[r] << Read the report tool_call_result_1 after <b>\n= <`w.temp`> / <x> / <b> / <r>\n"
 )
+# The program sets its artifacts' lifetime: a second.
+SOURCES["artifact_ttl"] = SOURCES["artifact_read"].replace(
+    "    threshold: 1kb\n", "    threshold: 1kb\n    ttl: 1s\n"
+)
 # The tool's long result is a set, which no file can hold.
 SOURCES["artifact_set"] = (
     SOURCES["artifact_read"]
@@ -1010,6 +1014,8 @@ def main() -> None:
             # A bridge is selected in the program, by its package; the run's default adapter stays.
             adapter="pydantic" if ADAPTER == "jsonrpc" else ADAPTER,
             mode=MODE,
+            keep_artifacts=bool(os.environ.get("KEEP_ARTIFACTS")),
+            artifact_expiry=os.environ.get("ARTIFACT_EXPIRY"),
         )
         from kedi import _durability
 

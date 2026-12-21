@@ -199,3 +199,21 @@ def test_an_inventory_row_is_written_with_its_unit_record(tmp_path: Path) -> Non
             ("session_1", "b"),
         ]
         assert journal.inventories("other") == []
+
+
+def test_a_runs_artifact_lifetime_is_recorded_and_replaced(tmp_path: Path) -> None:
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        journal.claim_run(
+            "r",
+            program="p",
+            program_digest="d",
+            identity="{}",
+            policy="rerun",
+            artifact_lifetime="keep",
+        )
+        before, _ = journal.claim_run(
+            "r", program="p", program_digest="d", identity="{}", policy="rerun"
+        )
+        assert before is not None and before.artifact_lifetime == "keep"
+        journal.update_artifact_lifetime("r", lifetime="3600.0").result()
+        assert journal.runs()[0].artifact_lifetime == "3600.0"

@@ -30,8 +30,8 @@ Interrupted units: a `read_only` tool runs again with an info line under either 
 tools, and Python, follow `interrupted_tools`.
 
 The journal is one SQLite file, `.kedi/durable.sqlite` in the working directory unless you
-pass `journal=` (or `--journal`). Its schema is version 5 (artifact inventories): a journal an
-older kedi-durable wrote is refused, so use a new journal file.
+pass `journal=` (or `--journal`). Its schema is version 6 (artifact inventories, and the run's
+artifact lifetime): a journal an older kedi-durable wrote is refused, so use a new journal file.
 
 ## What is recorded
 
@@ -113,16 +113,16 @@ older kedi-durable wrote is refused, so use a new journal file.
   ids, creation times, provenance and history, so a live `read_artifact` after a resume finds
   what the first attempt made, and an artifact released before the crash stays released. The
   file of an artifact no record names (its unit never finished) is deleted, and the unit that
-  runs again makes it again under the same id. An artifact's time to live (an hour by default)
-  runs on the clock: resumed after it, the run finds the artifact expired. A tool result that is
-  no text or JSON data cannot be kept on disk, and stops the run. The files stay after the run
-  ends: delete the run's directory with its journal records.
+  runs again makes it again under the same id. How long an artifact lives is set for the run:
+  see [Artifact lifetime](#artifact-lifetime). A tool result that is no text or JSON data
+  cannot be kept on disk, and stops the run. The files stay after the run ends: delete the
+  run's directory with its journal records.
   A row holds the inventory as the unit left it, with what units still running had made by
   then: if the run dies before such a unit finishes, the resume keeps its artifact, and the unit,
   run again, finds it when it makes the same content (the same id; tested), or makes a new one
-  beside it, which leaves the first unread; the history then holds both attempts' admissions. An inventory opened while the program
-  runs (an evaluation row's, a conversation made in Python) stops the run: it could take another
-  inventory's name on resume.
+  beside it, which leaves the first unread; the history then holds both attempts' admissions.
+  An inventory opened while the program runs (an evaluation row's, a conversation made in
+  Python) stops the run: it could take another inventory's name on resume.
 - **Values** of Python and tool results are pickled, so they replay as the same objects. The
   program's own classes and functions (a `~Type`, a class from the prelude) are written by name
   and looked up in the program again. A value pickle cannot write (a generator, an open
@@ -154,6 +154,50 @@ What runs on every attempt: what rebuilds the program in memory (the prelude, ty
 defaults, a judge's definition), and values that are functions or connections (a history
 processor, MCP servers, an agent's connection). Their effects outside the program repeat on
 resume, so they must be safe to repeat.
+
+## Artifact lifetime
+
+A plain Kedi run ends an artifact an hour after it was made (`> artifacts: ttl: 1h`, the
+default). There the hour frees memory. A durable run keeps its artifacts on disk, where the
+files stay until the run's directory is deleted, so the hour would free nothing. It would only
+take artifacts away from a run resumed after a long outage. A durable run therefore has its own
+default, and two settings that override it:
+
+| Setting | An artifact ends |
+| --- | --- |
+| (none, the default) | only by a `ttl` or `idle_ttl` the program sets in `> artifacts:`; without one, never during the run |
+| `--keep-artifacts` (`keep_artifacts=True`) | never during the run, whatever the program sets |
+| `--artifact-expiry 24h` (`artifact_expiry="24h"`) | that long after it was made, whatever the program sets (`ms`, `s`, `m`, `h`, `d`) |
+
+- **One clock: the wall clock, from when the artifact was made.** The time the run was down
+  counts. This is a choice: a resume one day later is not the run that would have gone on at
+  once, and data a day old may be stale. `--artifact-expiry` is how a run says how old is too
+  old. An `idle_ttl` (time since the last read) applies only by default, when the program sets
+  it. Either setting turns it off.
+- **The run records the setting,** as it does `--interrupted-tools`. A resume uses it, unless the
+  resume passes a setting, which replaces it. An artifact the run recorded as active is then
+  judged again by the new setting, from when it was made. One recorded as expired or released
+  stays that way. An artifact's own record (`expires_at`, which the model can read) is not
+  rewritten.
+- **Quota:** an expired artifact frees its place under `max_artifacts` (128) and
+  `session_quota` (256 MB). An artifact that never expires does not. A long run that keeps
+  everything can reach the quota, and the model then reads "release artifacts that are no
+  longer needed".
+- Expiry is checked at most once per `cleanup_interval` (a minute by default), so an artifact
+  can be read for up to that long after its end.
+
+An example. The artifact is made at 10:00 and the power goes at 10:20.
+
+| Setting | Power back 10:40 | Power back the next day, 10:00 |
+| --- | --- | --- |
+| default, program sets no `ttl` | readable | readable |
+| default, program sets `ttl: 1h` | readable | expired |
+| `--artifact-expiry 2h` | readable | expired |
+| `--keep-artifacts` | readable | readable |
+
+The setting is on `kedi_durable.run()` and `kedi-durable run` for now. A durable switch on the
+`kedi` command itself waits for the decision on how durability is exposed, and these settings
+would move with it.
 
 ## When a resume finds something different
 

@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _SCHEMA = """
 CREATE TABLE runs (
@@ -40,7 +40,8 @@ CREATE TABLE runs (
     owner_pid INTEGER,
     owner_host TEXT,
     created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    artifact_lifetime TEXT
 );
 CREATE TABLE units (
     run_id TEXT NOT NULL REFERENCES runs(run_id),
@@ -98,6 +99,7 @@ class RunInfo:
     owner_host: str | None
     created_at: float
     updated_at: float
+    artifact_lifetime: str | None = None  # "keep", seconds, or None: the durable default
 
 
 _STOP = object()
@@ -231,7 +233,14 @@ class Journal:
     # Runs -----------------------------------------------------------------------------------
 
     def claim_run(
-        self, run_id: str, *, program: str, program_digest: str, identity: str, policy: str
+        self,
+        run_id: str,
+        *,
+        program: str,
+        program_digest: str,
+        identity: str,
+        policy: str,
+        artifact_lifetime: str | None = None,
     ) -> tuple[RunInfo | None, dict[str, RecordedUnit]]:
         """Take ownership of ``run_id`` for this process and load what it recorded.
 
@@ -254,8 +263,19 @@ class Journal:
                     raise RunInUse(f"run {run_id!r} is running in process {before.owner_pid}")
             if before is None:
                 db.execute(
-                    "INSERT INTO runs VALUES (?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?)",
-                    (run_id, program, program_digest, identity, policy, pid, host, now, now),
+                    "INSERT INTO runs VALUES (?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?, ?)",
+                    (
+                        run_id,
+                        program,
+                        program_digest,
+                        identity,
+                        policy,
+                        pid,
+                        host,
+                        now,
+                        now,
+                        artifact_lifetime,
+                    ),
                 )
             else:
                 db.execute(
@@ -296,6 +316,15 @@ class Journal:
             db.execute(
                 "UPDATE runs SET policy = ?, updated_at = ? WHERE run_id = ?",
                 (policy, time.time(), run_id),
+            )
+
+        return self.submit(op)
+
+    def update_artifact_lifetime(self, run_id: str, *, lifetime: str | None) -> Future[None]:
+        def op(db: sqlite3.Connection) -> None:
+            db.execute(
+                "UPDATE runs SET artifact_lifetime = ?, updated_at = ? WHERE run_id = ?",
+                (lifetime, time.time(), run_id),
             )
 
         return self.submit(op)

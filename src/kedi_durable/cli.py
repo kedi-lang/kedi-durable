@@ -35,6 +35,19 @@ def main(argv: list[str] | None = None) -> int:
     run_cmd.add_argument(
         "--lenient", action="store_true", help="run changed requests live instead of stopping"
     )
+    lifetime = run_cmd.add_mutually_exclusive_group()
+    lifetime.add_argument(
+        "--keep-artifacts",
+        action="store_true",
+        help="keep every artifact for the whole run, whatever ttl the program sets",
+    )
+    lifetime.add_argument(
+        "--artifact-expiry",
+        metavar="DURATION",
+        help="end each artifact this long after it was made (24h, 90m, 2d), the time the run "
+        "was down included, whatever ttl the program sets. Default: an artifact ends only by "
+        "a ttl the program sets. A resume uses the setting the run recorded unless given again",
+    )
     run_cmd.add_argument("--adapter", default="pydantic")
     run_cmd.add_argument("--model")
     run_cmd.add_argument("--agent", action="store_true", help="agent mode")
@@ -56,8 +69,10 @@ def main(argv: list[str] | None = None) -> int:
                 adapter=ns.adapter,
                 model=ns.model,
                 mode="agent" if ns.agent else "direct",
+                keep_artifacts=ns.keep_artifacts,
+                artifact_expiry=ns.artifact_expiry,
             )
-        except DurableError as error:
+        except (DurableError, ValueError) as error:
             print(f"kedi-durable: {error}", file=sys.stderr)
             return 1
         if outcome.result:

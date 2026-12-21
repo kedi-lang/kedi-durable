@@ -94,6 +94,26 @@ def _release(store: Journal, before: RunInfo) -> None:
     ).result()
 
 
+def artifact_lifetime(keep: bool, expiry: str | float | None) -> str | None:
+    """The run's artifact setting as the journal holds it: ``"keep"``, seconds, or None (the
+    durable default)."""
+    if keep and expiry is not None:
+        raise ValueError("pass keep_artifacts or artifact_expiry, not both")
+    if keep:
+        return "keep"
+    if expiry is None:
+        return None
+    from kedi.artifacts.policy import ArtifactPolicyError, parse_duration
+
+    try:
+        seconds = parse_duration(expiry, field_name="artifact_expiry")
+    except ArtifactPolicyError as error:
+        raise ValueError(str(error)) from error
+    if seconds is None or seconds <= 0:
+        raise ValueError("artifact_expiry must be a positive duration, such as '24h'")
+    return repr(float(seconds))
+
+
 def refuse_generation(path: Path) -> None:
     """Stop before the first request when a `> auto:` procedure is not generated yet: Kedi
     generates it, and runs its generated tests, outside the run's records. A generated and
@@ -183,11 +203,19 @@ def run(
     mode: str = "direct",
     args: Mapping[str, Any] | None = None,
     confirm: Callable[[str], bool] | None = None,
+    keep_artifacts: bool = False,
+    artifact_expiry: str | float | None = None,
 ) -> Outcome:
     """Run ``source`` under ``run_id``, resuming it if the journal already has that run.
 
     ``interrupted_tools`` defaults to the policy the run recorded when it started (``rerun`` for a
     new run); passing it on a resume replaces the recorded policy.
+
+    How long artifacts live (see the README's "Artifact lifetime"): by default only a ``ttl`` or
+    ``idle_ttl`` the program sets ends one. ``keep_artifacts`` keeps every artifact for the whole
+    run; ``artifact_expiry`` (``"24h"``, or seconds) ends each that long after it was made,
+    whatever the program set. Like ``interrupted_tools``, the run records the setting, and one
+    passed on a resume replaces it.
     """
     if interrupted_tools not in (None, "rerun", "ask"):
         raise ValueError("interrupted_tools must be 'rerun' or 'ask'")
@@ -195,6 +223,7 @@ def run(
         raise DurableError(f"the {adapter} adapter is not durable yet; use pydantic or langchain")
     if divergence not in ("strict", "lenient"):
         raise ValueError("divergence must be 'strict' or 'lenient'")
+    lifetime = artifact_lifetime(keep_artifacts, artifact_expiry)
     path = Path(source).resolve()
     owns_journal = not isinstance(journal, Journal)
     store = (
@@ -204,7 +233,17 @@ def run(
     )
     try:
         return _run(
-            store, path, run_id, interrupted_tools, divergence, adapter, model, mode, args, confirm
+            store,
+            path,
+            run_id,
+            interrupted_tools,
+            divergence,
+            adapter,
+            model,
+            mode,
+            args,
+            confirm,
+            lifetime,
         )
     finally:
         if owns_journal:
@@ -222,6 +261,7 @@ def _run(
     mode: str,
     args: Mapping[str, Any] | None,
     confirm: Callable[[str], bool] | None,
+    lifetime: str | None,
 ) -> Outcome:
     files = program_files(path)
     for file in files:
@@ -243,6 +283,7 @@ def _run(
         program_digest=digest,
         identity=json.dumps({**settings, "versions": packages}, sort_keys=True),
         policy=interrupted_tools or "rerun",
+        artifact_lifetime=lifetime,
     )
 
     if before is not None:
@@ -293,6 +334,11 @@ def _run(
             )
         store.update_program(run_id, program_digest=digest).result()
 
+    if before is not None:
+        if lifetime is None:
+            lifetime = before.artifact_lifetime
+        elif lifetime != before.artifact_lifetime:
+            store.update_artifact_lifetime(run_id, lifetime=lifetime).result()
     install()
     from kedi import app
 
@@ -304,7 +350,11 @@ def _run(
         interrupted_tools=policy,
         divergence=divergence,
         confirm=confirm,
-        artifacts=Inventories(run_directory(store.path, run_id), store.inventories(run_id)),
+        artifacts=Inventories(
+            run_directory(store.path, run_id),
+            store.inventories(run_id),
+            "default" if lifetime is None else "keep" if lifetime == "keep" else float(lifetime),
+        ),
     )
     activate(durable)
     attach()

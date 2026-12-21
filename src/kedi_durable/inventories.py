@@ -16,8 +16,13 @@ policy's store:
 
 An inventory's state is the run's last, not the state at the point a replay has reached: nothing
 that replays reads an artifact (a replayed unit returns its record), and what runs live after the
-replay meets the inventory as the run left it. An artifact's time to live runs on the clock: a
-run resumed after it finds the artifact expired, as it would have been had the run not stopped.
+replay meets the inventory as the run left it.
+
+How long an artifact lives is the run's setting (``keep_artifacts``, ``artifact_expiry``), and
+by default only a ``ttl`` or ``idle_ttl`` the program set: Kedi's own one-hour default does not
+apply, since the files stay on disk anyway and a resume after an outage would find the
+artifacts gone. A lifetime is counted on the clock from when the artifact was made, the time
+the run was down included.
 """
 
 from __future__ import annotations
@@ -41,8 +46,11 @@ class _Inventory:
 class Inventories:
     """The artifact inventories of one durable run (``DurableRun.artifacts``)."""
 
-    def __init__(self, root: Path, rows: list[tuple[str, str]]) -> None:
+    def __init__(
+        self, root: Path, rows: list[tuple[str, str]], lifetime: str | float = "default"
+    ) -> None:
         self.root = root
+        self.lifetime = lifetime  # "default", "keep", or seconds after an artifact is made
         self._last = _fold(rows)
         self._opened: list[_Inventory] = []
         self._lock = threading.Lock()
@@ -57,7 +65,7 @@ class Inventories:
             history = checkpoint["history"] if checkpoint else None
             recorded = history["first_sequence"] + len(history["events"]) - 1 if history else 0
             self._opened.append(_Inventory(manager, session, recorded))
-        return _durability._ArtifactPlace(self.root, session, checkpoint)
+        return _durability._ArtifactPlace(self.root, session, checkpoint, self.lifetime)
 
     def session_of(self, manager: Any) -> str | None:
         with self._lock:

@@ -230,10 +230,62 @@ def test_an_artifact_a_running_unit_made_is_found_again_under_its_id(
     assert crashed.returncode == 17, crashed.outcome
     kept = {ref for ref, _ in _created(_inventory(harness))}
     assert len(kept) == 2, kept  # Izmir's, recorded with Ankara's unit
-    resumed = harness.run(adapter, "artifact_two", PHASE="resume")
+    # The resume sets an expiry the first attempt did not: Izmir's artifact is still found.
+    resumed = harness.run(adapter, "artifact_two", PHASE="resume", ARTIFACT_EXPIRY="1h")
     assert resumed.outcome.get("result") == "21 / fig-Oslo-resume / read Ankara+Izmir", (
         resumed.outcome
     )
     after = _inventory(harness)
     assert sorted(ref for ref, _ in _created(after)) == sorted(kept)
     assert len(after["records"]) == 2
+
+
+def _metadata(harness: Harness) -> dict[str, Any]:
+    import json
+
+    [path] = (harness.state / "journal-artifacts" / "r1" / "session_1").glob("*.json")
+    return json.loads(path.read_text())
+
+
+def test_an_artifact_lives_the_whole_run_by_default(harness: Harness) -> None:
+    """Kedi's own one-hour default does not apply in a durable run: the artifact has no end."""
+    crashed = harness.run("pydantic", "artifact_read", CRASH="fruit")
+    assert crashed.returncode == 17, crashed.outcome
+    assert _metadata(harness)["ref"]["expires_at"] is None
+
+
+@pytest.mark.parametrize(
+    ("variant", "env", "resume_env", "read"),
+    [
+        # The run's expiry, recorded at the start: it passes while the run is down.
+        ("artifact_read", {"ARTIFACT_EXPIRY": "1s"}, {}, False),
+        # The same, and the resume keeps artifacts: the one recorded active lives again.
+        ("artifact_read", {"ARTIFACT_EXPIRY": "1s"}, {"KEEP_ARTIFACTS": "1"}, True),
+        # The program's own ttl applies when the run sets nothing.
+        ("artifact_ttl", {}, {}, False),
+        # The run's setting overrides the program's ttl.
+        ("artifact_ttl", {"KEEP_ARTIFACTS": "1"}, {}, True),
+    ],
+)
+def test_an_artifacts_lifetime_counts_the_time_the_run_was_down(
+    harness: Harness, variant: str, env: dict[str, str], resume_env: dict[str, str], read: bool
+) -> None:
+    import time
+
+    crashed = harness.run("pydantic", variant, CRASH="fruit", **env)
+    assert crashed.returncode == 17, crashed.outcome
+    time.sleep(1.5)  # the power comes back later
+    resumed = harness.run("pydantic", variant, PHASE="resume", **resume_env)
+    result = resumed.outcome.get("result", "")
+    if read:
+        assert result == "21 / fig-Oslo-resume / read Ankara", resumed.outcome
+    else:
+        assert "unread" in result and "expired" in result, resumed.outcome
+    assert [e["tool"] for e in harness.effects()] == ["big_lookup"]
+
+
+def test_an_artifact_setting_that_cannot_be_read_is_refused(harness: Harness) -> None:
+    refused = harness.run("pydantic", "artifact_read", KEEP_ARTIFACTS="1", ARTIFACT_EXPIRY="1h")
+    assert "not both" in refused.outcome.get("error", ""), refused.outcome
+    bad = harness.run("pydantic", "artifact_read", ARTIFACT_EXPIRY="soon")
+    assert "artifact_expiry" in bad.outcome.get("error", ""), bad.outcome
