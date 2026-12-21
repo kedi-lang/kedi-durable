@@ -22,6 +22,9 @@ from kedi_durable.store import Journal
         ("> use: get_weather\n>> The forecast is [weather @get_weather].\n", "tool capture"),
         ("[speech: Audio] << Say hello\n= <speech>\n", "Audio"),
         ("> history:\n    enabled: true\n    compaction_mode: native\n", "native compaction"),
+        ("> history:\n    enabled: true\n    compaction_mode: `MODE`\n", "native compaction"),
+        ("> profile: coder:\n    > codemode: enabled\n", "code mode"),
+        ("> codemode:\n    preload_tools: lookup\n", "code mode"),
     ],
 )
 def test_programs_using_what_is_not_durable_are_refused_before_any_request(
@@ -37,6 +40,10 @@ def test_a_plain_program_passes() -> None:
     # Decisions that are the same on every attempt are durable as they are.
     refuse_unsupported(Path("p.kedi"), ["> approval: allow\n> hooks: disabled\n[a] << hi\n"])
     refuse_unsupported(Path("p.kedi"), ["> approval: deny\n[a] << hi\n"])
+    refuse_unsupported(Path("p.kedi"), ["> codemode: disabled\n[a] << hi\n"])
+    refuse_unsupported(
+        Path("p.kedi"), ["> history:\n    enabled: true\n    compaction_mode: disabled\n"]
+    )
     # Approval handlers, judges, hooks and guards: their decisions are recorded.
     refuse_unsupported(
         Path("p.kedi"),
@@ -159,3 +166,12 @@ def test_an_auto_procedure_runs_durably_only_once_generated(tmp_path: Path) -> N
         program, "echo", "", "@echo(x: str) -> str:\n  = <x>\n", validated=True
     )
     assert run(program, run_id="r", journal=journal).result == "a"
+
+    module = tmp_path / "helpers.kedi"
+    module.write_text(
+        "@shout(x: str) -> str:\n  > auto:\n    Return x in capitals.\n> export:\n  shout\n"
+    )
+    outer = tmp_path / "outer.kedi"
+    outer.write_text("> import: helpers\n= done\n")
+    with pytest.raises(DurableError, match="helpers.kedi: the `> auto:` procedure shout"):
+        run(outer, run_id="r2", journal=journal)

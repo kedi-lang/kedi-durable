@@ -61,8 +61,13 @@ _NOT_DURABLE_SOURCE = (
     (re.compile(r"\[[A-Za-z_]\w*[ \t]+@[A-Za-z_]"), "a tool capture (`[x @tool]`)"),
     (re.compile(r":[ \t]*Audio[ \t]*\]"), "an `Audio` output"),
     (
-        re.compile(r"^[ \t]*compaction_mode:[ \t]*native\b", re.MULTILINE),
-        "native compaction (`compaction_mode: native`), whose provider requests no record holds",
+        re.compile(r"^[ \t]*> codemode:(?![ \t]*disabled[ \t]*$)", re.MULTILINE),
+        "code mode (`> codemode:`), whose cells keep variables a resume cannot restore",
+    ),
+    (
+        # Any value but `disabled`, a computed one too: native is the only other public mode.
+        re.compile(r"^[ \t]*compaction_mode:(?![ \t]*disabled[ \t]*$)", re.MULTILINE),
+        "native compaction (`compaction_mode:`), whose provider requests no record holds",
     ),
 )
 
@@ -211,7 +216,8 @@ def _run(
     files = program_files(path)
     for file in files:
         refuse_unsupported(file, [file.read_text(encoding="utf-8")])
-    refuse_generation(path)
+        if file.suffix == ".kedi" and not file.name.endswith(".val.kedi"):
+            refuse_generation(file)
     texts = [p.read_text(encoding="utf-8") for p in files]
     digest = program_digest(*texts)
     settings = {

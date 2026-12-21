@@ -12,7 +12,8 @@ Python leaves behind are pickled (:mod:`kedi_durable.codec`), so they replay as 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, cast
@@ -23,7 +24,7 @@ from pydantic_ai.messages import ModelResponse
 from pydantic_core import to_jsonable_python
 
 from . import codec
-from .engine import Divergence, DurableError, DurableRun, current_unit
+from .engine import Divergence, DurableError, DurableRun
 from .naming import call_path, canonical_langchain_messages, canonical_pydantic_messages, digest_of
 
 _RESPONSE = TypeAdapter(ModelResponse)
@@ -41,6 +42,29 @@ def _durability() -> Any:
     from kedi import _durability
 
     return _durability
+
+
+def _turn_artifacts(record: Any) -> list[str]:
+    """The artifacts a harness turn's Kedi tools made, as its notes name them."""
+    return [value for kind, value in record.events if kind == "artifact"]
+
+
+@contextmanager
+def _restorable(run: DurableRun, unit: Any) -> Iterator[list[str]]:
+    """A unit's record must restore what the unit made. An artifact Kedi keeps in its session (a
+    tool result over the artifacts threshold) would be missing after a replay, and a live read of
+    it would fail, so a unit that makes one stops the run. A harness turn's tools run in contexts
+    of their own: the turn adds the artifacts its notes name."""
+    with _durability()._collecting_artifacts() as made:
+        yield made
+    if made:
+        raise run.stop(
+            DurableError(
+                f"{unit.label} made the artifact {made[0]}, which a resume could not restore "
+                "yet; run the program without durability, or raise the `> artifacts:` threshold "
+                "so the result stays in the conversation"
+            )
+        )
 
 
 def streamed_refusal() -> DurableError:
@@ -284,7 +308,8 @@ class DurableHook:
         unit, (encode, decode) = self._model_unit(run, request)
 
         async def call() -> str:
-            return encode(await send())
+            with _restorable(run, unit):
+                return encode(await send())
 
         return decode(await run.arun(unit, call), request.payload)
 
@@ -293,7 +318,12 @@ class DurableHook:
         if run is None:
             return send()
         unit, (encode, decode) = self._model_unit(run, request)
-        return decode(run.run(unit, lambda: encode(send())), request.payload)
+
+        def call() -> str:
+            with _restorable(run, unit):
+                return encode(send())
+
+        return decode(run.run(unit, call), request.payload)
 
     def _tool_unit(self, run: DurableRun, call: Any) -> Any:
         if call.mode == "direct":
@@ -301,14 +331,13 @@ class DurableHook:
                 f"the direct-mode @ call to {call.name} is not durable yet: its result would "
                 "replay without its type; run the program without durability"
             )
-        outer = current_unit()
-        if outer is not None and outer.label.startswith("tool execute_code("):
-            # Pydantic AI's code mode calls a cell's tools through the agent, and gives each a
-            # new id: they cannot be recorded inside the cell yet. LangChain's cell is one tool.
+        if call.name == "execute_code" and call.risk is None:
+            # Kedi's code mode tool (a scoped tool of that name has a risk). A cell's variables
+            # live in the sandbox: a replayed cell would leave them unset for the next one.
             raise run.stop(
                 DurableError(
-                    f"code mode on Pydantic AI is not durable yet: a cell called {call.name}; run "
-                    "the program without durability, or on LangChain"
+                    "code mode is not durable yet: a cell's variables live in its sandbox, which "
+                    "a resume cannot restore; run the program without durability"
                 )
             )
         args = to_jsonable_python(call.args)
@@ -330,7 +359,7 @@ class DurableHook:
         live: list[_Outcome] = []
 
         async def execute() -> bytes:
-            with _durability()._counting_tool_attempts() as attempts:
+            with _restorable(run, unit), _durability()._counting_tool_attempts() as attempts:
                 try:
                     outcome = _Outcome(value=await send())
                 except ToolRetryError as error:
@@ -349,7 +378,7 @@ class DurableHook:
         live: list[_Outcome] = []
 
         def execute() -> bytes:
-            with _durability()._counting_tool_attempts() as attempts:
+            with _restorable(run, unit), _durability()._counting_tool_attempts() as attempts:
                 try:
                     outcome = _Outcome(value=send())
                 except ToolRetryError as error:
@@ -500,7 +529,9 @@ class DurableHook:
         interrupted = run.started_before(unit)
 
         async def execute() -> bytes:
-            live.append(await run_turn(interrupted))
+            with _restorable(run, unit) as made:
+                live.append(await run_turn(interrupted))
+                made.extend(_turn_artifacts(live[0]))
             return codec.dumps(live[0], self._runtime, what=unit.label)
 
         payload = await run.arun(unit, execute)
@@ -515,7 +546,9 @@ class DurableHook:
         interrupted = run.started_before(unit)
 
         def execute() -> bytes:
-            live.append(run_turn(interrupted))
+            with _restorable(run, unit) as made:
+                live.append(run_turn(interrupted))
+                made.extend(_turn_artifacts(live[0]))
             return codec.dumps(live[0], self._runtime, what=unit.label)
 
         payload = run.run(unit, execute)
@@ -561,7 +594,8 @@ class DurableHook:
             inner: dict[int, tuple[Any, str]] = {}
             token = _inner_changes.set(inner)
             try:
-                result = execute()
+                with _restorable(run, unit):
+                    result = execute()
             finally:
                 _inner_changes.reset(token)
             live.append(result)

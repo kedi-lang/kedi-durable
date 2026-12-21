@@ -7,30 +7,17 @@ import pytest
 from conftest import Harness
 
 
-def test_a_code_mode_cell_on_langchain_is_one_tool_call(harness: Harness) -> None:
-    """LangChain's code mode runs a cell's tool calls inside the execute_code tool: the cell is
-    recorded, and replayed, as one call. A run killed inside it meets the interrupted-tool
-    policy, as any tool does."""
-    crashed = harness.run("langchain", "codemode", CRASH="fruit")
-    assert crashed.returncode == 17, crashed.outcome
-    resumed = harness.run("langchain", "codemode", PHASE="resume")
-    assert resumed.outcome.get("result") == "21 / fig-Oslo-resume", resumed.outcome
-    assert [e["tool"] for e in harness.effects()] == ["lookup"]
-    assert harness.requests("resume") == ["fruit"]
-
-    killed = harness.run("langchain", "codemode", "r2", CRASH="tool_after_effect")
-    assert killed.returncode == 17, killed.outcome
-    asked = harness.run("langchain", "codemode", "r2", PHASE="ask", POLICY="ask")
-    assert "UnknownOutcome" in asked.outcome.get("error", ""), asked.outcome
-    assert "tool execute_code(" in asked.outcome["error"]
-
-
-def test_a_code_mode_cell_on_pydantic_ai_is_refused(harness: Harness) -> None:
-    """Pydantic AI's code mode calls a cell's tools through the agent, each with a new id: they
-    cannot be recorded inside the cell yet, so the first call stops the run before it runs."""
-    refused = harness.run("pydantic", "codemode")
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
+def test_code_mode_switched_on_from_python_is_refused_at_its_first_cell(
+    harness: Harness, adapter: str
+) -> None:
+    """A cell's variables live in its sandbox: a resume that replays one cell leaves them unset
+    for the next (a probe saw NameError in the second cell, with a run that seemed to succeed).
+    The source check refuses `> codemode:`; code mode an adapter turns on stops at its first
+    cell, before the cell runs."""
+    refused = harness.run(adapter, "codemode_python")
     error = refused.outcome.get("error", "")
-    assert "code mode on Pydantic AI is not durable yet: a cell called lookup" in error, error
+    assert "code mode is not durable yet" in error, error
     assert harness.effects() == []
 
 
@@ -114,3 +101,28 @@ def test_a_history_processor_runs_again_and_its_requests_replay(
     resumed = harness.run(adapter, variant, PHASE="resume")
     assert resumed.outcome.get("result") == "hi / 21 / fig-Oslo-resume", resumed.outcome
     assert harness.requests("resume") == ["fruit"]
+
+
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
+@pytest.mark.parametrize("variant", ["artifact", "artifact_file"])
+def test_a_tool_result_kept_as_an_artifact_stops_the_run(
+    harness: Harness, adapter: str, variant: str
+) -> None:
+    """Kedi keeps a long tool result as an artifact in its session. A replayed call would not
+    make it again, and a probe saw the model's live read_artifact fail after a resume ("not
+    found") in a run that seemed to succeed, in a memory and in a file store. Until a record
+    can restore artifacts, the call that makes one stops the run."""
+    stopped = harness.run(adapter, variant)
+    error = stopped.outcome.get("error", "")
+    assert "big_lookup" in error and "made the artifact tool_call_result_1" in error, error
+    assert harness.requests("run") == ["tool_call"]
+    assert [e["tool"] for e in harness.effects()] == ["big_lookup"]
+
+
+def test_an_artifact_a_bridge_turns_tool_makes_stops_the_run(harness: Harness) -> None:
+    """The bridge's Kedi tool returns a long result, kept as an artifact. The turn replays whole
+    on resume and would not make it again, so the turn stops the run before it is recorded."""
+    stopped = harness.run("jsonrpc", "bridge_artifact")
+    error = stopped.outcome.get("error", "")
+    assert "turn made the artifact tool_call_result_1" in error, error
+    assert [e["tool"] for e in harness.effects()] == ["big_lookup"]

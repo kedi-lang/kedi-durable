@@ -125,6 +125,13 @@ def city_upper(request: Any) -> Any:
     return PreToolUseDecision.edit({"city": request.arguments["city"].upper()})
 
 
+@kedi.tool(risk="read_only")
+def big_lookup(city: str) -> str:
+    """Look up the weather, with a long report (an effect the tests count)."""
+    log("effect", tool="big_lookup", city=city)
+    return f"{city}: sunny 21. " + "Long report line. " * 300
+
+
 def reset_workdir() -> str:
     """Empty the work folder (a Python effect outside the program)."""
     log("effect", tool="reset_workdir")
@@ -217,6 +224,13 @@ SOURCES = {
         "[w: Weather] << Weather in Ankara?\n[b] << Name a fruit for Oslo, after <`w.temp`>\n"
         "= <a> / <`w.temp`> / <b>\n"
     ),
+    # A long tool result becomes an artifact.
+    "artifact": (
+        "```\nfrom harness_tools import big_lookup\n```\n~Weather(summary: str, temp: int)\n"
+        "> artifacts:\n    store: memory\n    threshold: 1kb\n> use: big_lookup\n"
+        "[w: Weather] << Weather via big_lookup for Ankara?\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
+    ),
     # An MCP server's tool.
     "mcp": (
         "```\nfrom harness_tools import MCP_COMMAND, MCP_ARGS\n```\n"
@@ -224,10 +238,10 @@ SOURCES = {
         "    args: `MCP_ARGS`\n[w: Weather] << Weather via forecast for Ankara?\n"
         "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
     ),
-    # Code mode: the model calls lookup from an execute_code cell.
-    "codemode": (
-        TOOLS + "~Weather(summary: str, temp: int)\n> codemode:\n    preload_tools: lookup\n"
-        "> approval: allow\n> use: lookup\n[w: Weather] << Weather via code for Ankara?\n"
+    # Code mode switched on by the adapter (Python), which no source line names.
+    "codemode_python": (
+        TOOLS + "~Weather(summary: str, temp: int)\n> approval: allow\n> use: lookup\n"
+        "[w: Weather] << Weather via code for Ankara?\n"
         "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
     ),
     "base_allow": (
@@ -410,6 +424,13 @@ SOURCES = {
         "> history: enabled\n> use: lookup\n[w: Weather] << Weather in Ankara?\n"
         "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
     ),
+    # The bridge's Kedi tool returns a long result, which Kedi keeps as an artifact.
+    "bridge_artifact": (
+        "```\nfrom harness_tools import big_lookup\n```\n~Weather(summary: str, temp: int)\n"
+        "> history: enabled\n> artifacts:\n    threshold: 1kb\n> use: big_lookup\n"
+        "[w: Weather] << Weather via big_lookup for Ankara?\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
+    ),
     # The bridge's turns under a request budget: three requests, then a fourth.
     "bridge_budget": (
         "```\nfrom harness_tools import lookup\n```\n~Weather(summary: str, temp: int)\n"
@@ -442,6 +463,8 @@ SOURCES = {
     + "> use: lookup\n[w: `Forecast`] << Weather in Ankara?\n[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n",
 }
 
+
+SOURCES["artifact_file"] = SOURCES["artifact"].replace("store: memory", "store: file")
 
 MODULES = {
     "imported": {
@@ -486,6 +509,8 @@ MCP_ARGS = [str(Path(__file__).with_name("mcp_server.py")), str(STATE / "events.
 
 
 def tool_for(user_text: str) -> str:
+    if "big_lookup" in user_text:
+        return "big_lookup"
     if "forecast" in user_text:
         return "forecast"
     if "retry_once" in user_text:
@@ -670,7 +695,9 @@ def pydantic_adapter() -> Any:
             )
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, weather(user_text))])
 
-    return PydanticAdapter(FunctionModel(model), name="kedi-durable-harness")
+    return PydanticAdapter(
+        FunctionModel(model), name="kedi-durable-harness", codemode=VARIANT == "codemode_python"
+    )
 
 
 def langchain_adapter() -> Any:
@@ -714,6 +741,7 @@ def langchain_adapter() -> Any:
                     "execute_code",
                     "forecast",
                     "read_skill",
+                    "big_lookup",
                 )
                 for m in messages[last_human + 1 :]
             )
@@ -736,6 +764,7 @@ def langchain_adapter() -> Any:
                 "forecast",
                 "list_skills",
                 "read_skill",
+                "big_lookup",
             )
             outputs = [n for n in self.names if n not in internal]
             if kind == "record_two":
@@ -775,7 +804,7 @@ def langchain_adapter() -> Any:
                 )
             return ChatResult(generations=[ChatGeneration(message=reply)])
 
-    return LangChainAdapter(Scripted())
+    return LangChainAdapter(Scripted(), codemode=VARIANT == "codemode_python")
 
 
 def main() -> None:

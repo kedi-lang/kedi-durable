@@ -75,7 +75,9 @@ pass `journal=` (or `--journal`).
 - **Also crash-tested:** MCP server tools, a skill the agent reads (`read_skill`), answers that
   `> retries:` sent back and their corrections, requests with attached media (`<<image>>`), and
   history processors. A history processor, a Kedi procedure or a Python function, runs before
-  every request, replayed or not, and returns the live messages: its Python is not recorded.
+  every request, replayed or not, and returns the live messages: its Python is not recorded. One
+  whose output differs between attempts (a summary a model writes outside the program's
+  requests) changes the requests it shapes, so a strict resume stops with `Divergence`.
 - **Values** of Python and tool results are pickled, so they replay as the same objects. The
   program's own classes and functions (a `~Type`, a class from the prelude) are written by name
   and looked up in the program again. A value pickle cannot write (a generator, an open
@@ -147,11 +149,13 @@ Python start is on disk before it runs).
 Refused with an error before the first request:
 - **Programs** that use a `> session`, a `Stream[...]` output, an `Audio` output,
   `early_fields: enabled`, `realtime: enabled`, a `> subagent:`, a `> task`, a tool capture
-  (`[x @tool]`), whose result would replay without its type, or native compaction
-  (`compaction_mode: native`), whose provider requests no record holds.
-- **A `> auto:` procedure not generated yet:** Kedi generates it, and runs its generated tests,
-  outside the run's records. Run the program once without durability; once generated and
-  validated, the procedure is ordinary Kedi code read from `.cache.kedi`.
+  (`[x @tool]`), whose result would replay without its type, code mode (`> codemode:`), whose
+  cells keep variables a resume cannot restore, or native compaction (`compaction_mode:`),
+  whose provider requests no record holds.
+- **A `> auto:` procedure not generated yet**, in the program or a module it imports: Kedi
+  generates it, and runs its generated tests, outside the run's records. Run the program once
+  without durability; once generated and validated, the procedure is ordinary Kedi code read
+  from `.cache.kedi`.
 - The check reads the program and every `.kedi` module it imports. A module it cannot find stops
   the run.
 - **Default adapters** other than `pydantic` and `langchain`.
@@ -162,10 +166,14 @@ Refused when they start inside a durable run:
 
 Refused when it happens:
 - **A Codex turn with code mode**, whose submissions are kept outside its answer.
-- **A code mode cell on Pydantic AI** that calls a tool: Pydantic AI calls a cell's tools through
-  the agent, each with a new id, so they cannot be recorded inside the cell. On LangChain a cell
-  is one tool call: recorded and replayed whole, and a run killed inside it meets
-  `interrupted_tools`.
+- **A call that makes an artifact:** a tool result over the `> artifacts:` threshold (100 KB by
+  default), or a bridge turn whose Kedi tool made one. Kedi keeps the artifact in its session; a
+  replayed call would not make it again, so a live `read_artifact` after a resume would fail.
+  The run stops at that call: raise the threshold so the result stays in the conversation, or
+  run without durability.
+- **Code mode turned on from Python** (an adapter's `codemode=`): its first cell, before it runs.
+  A cell's variables live in its sandbox, so a resume that replays one cell would leave them
+  unset for the next.
 - **A subagent a Python capability contributes** (no source line names it): its first request
   runs inside the `delegate_task` call, which is not a Kedi procedure, and stops the run before
   it is sent. The `> workflow:` modes need such children too.
