@@ -111,3 +111,31 @@ def test_a_direct_mode_tool_call_is_refused_at_the_hook() -> None:
     )
     with pytest.raises(DurableError, match="direct-mode @ call to get_weather"):
         hook.tool_call_sync(call, lambda: None)
+
+
+def test_a_resume_with_other_package_versions_stops_unless_lenient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A run's records hold objects of Kedi, Pydantic and the adapter: another version of one
+    stops a strict resume and warns on a lenient one. A run recorded before versions were noted
+    names them as unknown."""
+    from kedi_durable import runner
+
+    program = tmp_path / "p.kedi"
+    program.write_text("= done\n")
+    journal = tmp_path / "j.sqlite"
+    real = runner.versions("pydantic")
+    monkeypatch.setattr(runner, "versions", lambda adapter: {**real, "kedi": "0.0.0"})
+    assert run(program, run_id="r", journal=journal).result == "done"
+    monkeypatch.setattr(runner, "versions", lambda adapter: real)
+    with pytest.raises(runner.RunChanged, match=rf"kedi 0\.0\.0 \(now {real['kedi']}\)"):
+        run(program, run_id="r", journal=journal)
+    lenient = run(program, run_id="r", journal=journal, divergence="lenient")
+    assert lenient.result == "done"
+    assert "started with kedi 0.0.0" in capsys.readouterr().err
+
+    monkeypatch.setattr(runner, "versions", lambda adapter: {})
+    assert run(program, run_id="old", journal=journal).result == "done"
+    monkeypatch.setattr(runner, "versions", lambda adapter: real)
+    with pytest.raises(runner.RunChanged, match=r"kedi unknown \(now "):
+        run(program, run_id="old", journal=journal)

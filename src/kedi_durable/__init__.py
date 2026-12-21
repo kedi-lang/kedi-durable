@@ -5,6 +5,7 @@ process dies, the same run ID resumes: recorded units are replayed without runni
 program goes on live from where it stopped.
 """
 
+from ._version import __version__
 from .codec import Unrecordable
 from .engine import (
     ConcurrentRepeat,
@@ -33,5 +34,6 @@ __all__ = [
     "RunInfo",
     "UnknownOutcome",
     "Unrecordable",
+    "__version__",
     "run",
 ]

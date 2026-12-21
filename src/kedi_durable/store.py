@@ -80,7 +80,7 @@ class RunInfo:
     run_id: str
     program: str
     program_digest: str
-    identity: str  # JSON: the adapter, model, mode and arguments the run started with
+    identity: str  # JSON: the adapter, model, mode, arguments and package versions it started with
     policy: str
     status: str  # "running", "finished", "failed" or "interrupted"
     result: str | None

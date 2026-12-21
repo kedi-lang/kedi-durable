@@ -290,12 +290,14 @@ def test_an_approval_handlers_decision_replays_and_is_not_asked_again(
     assert ("resume", "file_report") not in effects
 
 
+SAVED = "fig-Oslo-resume / report saved: true"
+
+
 @pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
 @pytest.mark.parametrize(
     ("variant", "crash", "handler", "tool", "result"),
     [
-        ("approval_allowed", "in_approval", "approve", "file_report", "fig-Oslo-resume / "
-         "report saved: true"),
+        ("approval_allowed", "in_approval", "approve", "file_report", SAVED),
         ("hooked", "in_hook", "prompt_hook", "lookup", "21 / fig-Oslo-resume"),
     ],
 )

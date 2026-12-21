@@ -15,17 +15,23 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
+from ._version import __version__
 from .engine import DivergenceMode, DurableError, DurableRun, InterruptedTools, UnitCounts
 from .naming import digest_of, program_digest
 from .seam import activate, attach, deactivate, detach, install
-from .store import Journal
+from .store import Journal, RunInfo
 
 DEFAULT_JOURNAL = Path(".kedi") / "durable.sqlite"
+
+_ADAPTER_PACKAGES = {"pydantic": ("pydantic-ai-slim",), "langchain": ("langchain-core",)}
+"""The packages whose messages an adapter's request records hold."""
 
 
 class ProgramChanged(DurableError):
@@ -33,7 +39,8 @@ class ProgramChanged(DurableError):
 
 
 class RunChanged(DurableError):
-    """A resume asked for another adapter, model, mode or arguments than the run started with."""
+    """A resume asked for another adapter, model, mode or arguments than the run started with,
+    or runs with other versions of the packages its records hold objects of."""
 
 
 @dataclass(frozen=True)
@@ -67,6 +74,22 @@ def refuse_unsupported(path: Path, texts: list[str]) -> None:
                     f"{path.name}:{line} uses {what}, which is not durable yet; "
                     "run the program without durability"
                 )
+
+
+def _release(store: Journal, before: RunInfo) -> None:
+    """Leave the run as it was: a resume that stops before it runs changes nothing."""
+    store.release_run(
+        before.run_id, status=before.status, result=before.result, error=before.error
+    ).result()
+
+
+def versions(adapter: str) -> dict[str, str]:
+    """The versions of the packages a run's records hold objects of: Kedi's (decisions, harness
+    turns), Pydantic's (typed values), the adapter's messages, and this package's record shapes.
+    Records pickled by one version may not load, or may load with another meaning, in another."""
+    found = {name: version(name) for name in ("kedi", "pydantic", *_ADAPTER_PACKAGES[adapter])}
+    found["kedi-durable"] = __version__
+    return found
 
 
 def program_files(path: Path) -> list[Path]:
@@ -166,32 +189,51 @@ def _run(
         refuse_unsupported(file, [file.read_text(encoding="utf-8")])
     texts = [p.read_text(encoding="utf-8") for p in files]
     digest = program_digest(*texts)
-    identity = {
+    settings = {
         "adapter": adapter,
         "model": model,
         "mode": mode,
         "args": digest_of(dict(args or {})),
     }
+    packages = versions(adapter)
     before, recorded = store.claim_run(
         run_id,
         program=str(path),
         program_digest=digest,
-        identity=json.dumps(identity, sort_keys=True),
+        identity=json.dumps({**settings, "versions": packages}, sort_keys=True),
         policy=interrupted_tools or "rerun",
     )
+
     if before is not None:
         started_with = json.loads(before.identity)
-        changed = [name for name in identity if started_with.get(name) != identity[name]]
+        changed = [name for name in settings if started_with.get(name) != settings[name]]
         if changed:
-            store.release_run(
-                run_id, status=before.status, result=before.result, error=before.error
-            ).result()
+            _release(store, before)
             what = ", ".join(
-                f"{name} {started_with.get(name)!r} (now {identity[name]!r})" for name in changed
+                f"{name} {started_with.get(name)!r} (now {settings[name]!r})" for name in changed
             )
             raise RunChanged(
                 f"run {run_id!r} started with {what}. Its records answer that run only: resume "
                 "it with the settings it started with, or start a new run id."
+            )
+        wrote = started_with.get("versions", {})
+        moved = [name for name in packages if wrote.get(name) != packages[name]]
+        if moved:
+            what = ", ".join(
+                f"{name} {wrote.get(name, 'unknown')} (now {packages[name]})" for name in moved
+            )
+            if divergence == "strict":
+                _release(store, before)
+                raise RunChanged(
+                    f"run {run_id!r} started with {what}. Its records hold objects those "
+                    "versions wrote: resume it with them, or pass divergence='lenient' to read "
+                    "them with these."
+                )
+            print(
+                f"kedi-durable: warning: run {run_id!r} started with {what}; reading its "
+                "records with these",
+                file=sys.stderr,
+                flush=True,
             )
     if before is None:
         policy: InterruptedTools = interrupted_tools or "rerun"
@@ -203,9 +245,7 @@ def _run(
             store.update_policy(run_id, policy=policy).result()
     if before is not None and before.program_digest != digest:
         if divergence == "strict":
-            store.release_run(
-                run_id, status=before.status, result=before.result, error=before.error
-            ).result()
+            _release(store, before)
             raise ProgramChanged(
                 f"{path.name} changed since run {run_id!r} started. Resume it with the program "
                 "it started with, or pass divergence='lenient' to run changed parts live."

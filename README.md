@@ -108,6 +108,10 @@ resume, so they must be safe to repeat.
 
 - **The run's settings changed:** another adapter, model, mode or arguments. The run stops with
   `RunChanged` whatever the divergence mode: its records answer the run it started as.
+- **Another version** of Kedi, Pydantic, the adapter's framework (`pydantic-ai-slim`,
+  `langchain-core`) or kedi-durable: the records hold objects those versions wrote, which may
+  not load, or may load with another meaning. The strict run stops with `RunChanged`; a lenient
+  one warns and reads them.
 - **The program changed** since the run started (its file, or a `.kedi` module it imports): the
   run stops with `ProgramChanged`. With
   `divergence="lenient"` (`--lenient`) it continues, and every unit that changed runs live.
