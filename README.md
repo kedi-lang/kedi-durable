@@ -30,8 +30,8 @@ Interrupted units: a `read_only` tool runs again with an info line under either 
 tools, and Python, follow `interrupted_tools`.
 
 The journal is one SQLite file, `.kedi/durable.sqlite` in the working directory unless you
-pass `journal=` (or `--journal`). Its schema is version 6 (artifact inventories, and the run's
-artifact lifetime): a journal an older kedi-durable wrote is refused, so use a new journal file.
+pass `journal=` (or `--journal`). Its schema is version 7 (failed units, artifact inventories, and
+the run's artifact lifetime): a journal an older kedi-durable wrote is refused, so use a new journal file.
 
 ## What is recorded
 
@@ -109,8 +109,10 @@ artifact lifetime): a journal an older kedi-durable wrote is refused, so use a n
   every request, replayed or not, and returns the live messages: its Python is not recorded. One
   whose output differs between attempts (a summary a model writes outside the program's
   requests) changes the requests it shapes, so a strict resume stops with `Divergence`.
-- **Artifacts:** a tool result over the `> artifacts:` threshold (100 KB by default) is kept
-  out of the conversation as an artifact, which the model reads with `read_artifact`. In a
+- **Artifacts:** in a program with an `> artifacts:` block, a tool result over its threshold
+  (`threshold:`, 100 KB when the block does not set one) is kept out of the conversation as an
+  artifact, which the model reads with `read_artifact`. A program run from the command line
+  with no such block makes no artifacts, durable or not. In a
   durable run its file is written beside the journal (`.kedi/durable.sqlite-artifacts/<run id>-<hash>/`), whatever
   the `store:` setting, and the inventory (each artifact's id, status, digest and policy, and its
   history: made, read, released, expired, each tool result admitted) is recorded with the unit
@@ -153,7 +155,9 @@ artifact lifetime): a journal an older kedi-durable wrote is refused, so use a n
   what they write to shared values is written, and replayed, in one order. A request inside a
   map body therefore runs one at a time; requests in the loop body stay parallel. Before a write
   replays (a change in place, or an assignment), the value must be in the state the write found
-  it in; otherwise the run stops with `Divergence` instead of losing a write.
+  it in; otherwise the run stops with `Divergence` instead of losing a write. Kedi procedures a
+  model calls as tools in one response also run one at a time in a durable run, in the order
+  the model asked, for the same reason; its Python and MCP tools stay parallel.
 - **Direct and agent mode** are both covered, on the Pydantic AI and LangChain adapters.
 
 What runs on every attempt: what rebuilds the program in memory (the prelude, type expressions,
@@ -293,8 +297,9 @@ Known gaps:
   makes the list again, empty. The same holds for state inside an imported Python module,
   whoever changes it. Return the value from the tool, or make the tool a Kedi procedure that
   writes to a program binding: both are recorded. (What a Python *line* of the program does to
-  the prelude's values is recorded, itself or through the prelude functions it calls. A value
-  pickle cannot write, such as a connection, is not.)
+  the prelude's values is recorded, itself or through the prelude functions, classes and methods
+  it calls. A value pickle cannot write, such as a connection or a client made on first use, is
+  not.)
 - **What a harness keeps in its own process** is gone after a resume: Codex's `exec` cells can
   `store` a value for a later cell, and a live check saw Codex miss it. The thread, the Kedi
   tools' records and the artifacts are there.

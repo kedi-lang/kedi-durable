@@ -356,3 +356,15 @@ def test_a_value_that_cannot_be_recorded_stops_a_run_whose_harness_swallows_erro
     first.note = lambda x: (n for n in range(2))  # type: ignore[assignment,method-assign,return-value]
     with pytest.raises(Unrecordable):
         first.turn("a", "b", swallow=True)
+
+
+def test_a_turn_sent_again_tries_a_failed_call_again(journal: Journal) -> None:
+    """A bridge's turn died after a call that failed. Sent again, the call is made again: what it
+    finished replays, and the step that failed runs, as for a tool the run died in."""
+    first = World(journal)
+    first.bad = ("a",)
+    with pytest.raises(Killed):
+        first.turn("a", "die", swallow=True)
+    resumed = World(journal)
+    assert resumed.turn("a").value == "answer" and resumed.errors == []
+    assert resumed.state == ["a"] and EFFECTS == ["a"]

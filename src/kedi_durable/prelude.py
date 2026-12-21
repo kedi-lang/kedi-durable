@@ -1,20 +1,22 @@
 """What Python in the program body does to the prelude's own values.
 
 The prelude runs again on every attempt, so a list it defines starts empty again. A replayed line
-does not run, so what the line (or a prelude function it calls) did to that list must be done
-again from its record, as for a program binding. Which values a line can reach is told from the
-names in its code, and in the code of the prelude functions it names.
+does not run, so what the line did to that list, itself or through the prelude's functions and
+classes, must be done again from its record, as for a program binding. Which values a line can
+reach is told from names: those in its code, and in the code of the functions, methods and
+classes it reaches through them.
 
-Not seen: a value pickle cannot write (a connection, a lock), state inside an imported module, and
-what a *tool* changes in the prelude (its unit records its result only).
+Not seen: a value pickle cannot write (a connection, a lock), what a closure or a module keeps to
+itself, and what a *tool* changes in the prelude (its unit records its result only).
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import lru_cache
-from types import CodeType, FunctionType, ModuleType
+from functools import lru_cache, partial
+from types import CellType, CodeType, FunctionType, MethodType, ModuleType
 from typing import Any
 
 from . import codec
@@ -29,6 +31,43 @@ def _names_in(code: CodeType) -> frozenset[str]:
     return frozenset(names)
 
 
+def _functions(value: Any, *, deep: bool = True) -> list[FunctionType]:
+    """The functions ``value`` runs when code uses it: itself, what it wraps, a class's methods,
+    or those of what a container or a partial holds."""
+    if isinstance(value, FunctionType):
+        wrapped = getattr(value, "__wrapped__", None)
+        cells = [cell.cell_contents for cell in value.__closure__ or () if cell != _EMPTY]
+        held = [cell for cell in cells if isinstance(cell, FunctionType)]
+        return [value, *(_functions(wrapped) if wrapped is not None else []), *held]
+    if isinstance(value, (staticmethod, classmethod, MethodType)):
+        return _functions(value.__func__)
+    if isinstance(value, property):
+        return [f for part in (value.fget, value.fset, value.fdel) for f in _functions(part)]
+    if isinstance(value, partial):
+        return _functions(value.func)
+    if isinstance(value, type):
+        return [
+            function
+            for base in value.__mro__
+            for member in list(vars(base).values())
+            if not isinstance(member, type)
+            for function in _functions(member, deep=False)
+        ]
+    if deep and isinstance(value, (list, tuple, set, frozenset, dict)) and len(value) <= 1000:
+        items = value.values() if isinstance(value, dict) else value
+        return [
+            function
+            for item in list(items)
+            if isinstance(item, (FunctionType, MethodType, partial, type))
+            for function in _functions(item, deep=False)
+        ]
+    wrapped = getattr(value, "__wrapped__", None)
+    return _functions(wrapped, deep=False) if isinstance(wrapped, FunctionType) else []
+
+
+_EMPTY = CellType()
+
+
 def _reachable(namespace: Mapping[str, Any], names: Iterable[str]) -> dict[str, Any]:
     """The prelude's data that code naming ``names`` can reach, by name."""
     found: dict[str, Any] = {}
@@ -40,19 +79,15 @@ def _reachable(namespace: Mapping[str, Any], names: Iterable[str]) -> dict[str, 
             continue
         seen.add(name)
         value = dict.__getitem__(namespace, name)
-        function = value
-        while not isinstance(function, FunctionType) and hasattr(function, "__wrapped__"):
-            function = function.__wrapped__
-        if isinstance(function, FunctionType):
-            while hasattr(function, "__wrapped__") and isinstance(
-                function.__wrapped__, FunctionType
-            ):
-                pending.extend(_names_in(function.__code__))
-                function = function.__wrapped__
+        if isinstance(value, ModuleType):
+            continue
+        runs = _functions(value)
+        if not isinstance(value, (type, FunctionType)):
+            found[name] = value
+            runs += _functions(type(value))
+        for function in runs:
             if function.__globals__ is namespace:
                 pending.extend(_names_in(function.__code__))
-        elif not isinstance(value, (type, ModuleType)):
-            found[name] = value
     return found
 
 
@@ -75,12 +110,14 @@ class Watch:
         }
         self._changes: dict[tuple[int, str], str] = {}
 
-    def __enter__(self) -> Watch:
-        self._token = _inner.set(self._changes)
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        _inner.reset(self._token)
+    @contextmanager
+    def running(self) -> Iterator[None]:
+        """While the line runs: units inside it report what they change in the prelude."""
+        token = _inner.set(self._changes)
+        try:
+            yield
+        finally:
+            _inner.reset(token)
 
     def record(self) -> dict[str, tuple[Any, str]]:
         """What changed: each value now, and the fingerprint of the state it was changed from."""
@@ -89,8 +126,8 @@ class Watch:
             if not dict.__contains__(self._namespace, name):
                 continue
             now = dict.__getitem__(self._namespace, name)
-            if snap is codec.OPAQUE:
-                continue
+            if snap is codec.OPAQUE or codec.snapshot(now, self._runtime) is codec.OPAQUE:
+                continue  # pickle cannot write it: a client the prelude makes on first use
             if snap is codec.SKIP:
                 if now is value or (type(now) is type(value) and now == value):
                     continue

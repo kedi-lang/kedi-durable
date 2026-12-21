@@ -206,7 +206,12 @@ def test_a_directives_value_is_recorded_and_does_not_run_again(
 @pytest.mark.parametrize("adapter", ADAPTERS)
 @pytest.mark.parametrize(
     ("variant", "values"),
-    [("prelude_values", '[["direct","p1","p2"],2]'), ("prelude_inner", '["p"]')],
+    [
+        ("prelude_values", '[["direct","p1","p2"],2]'),
+        ("prelude_inner", '["p"]'),
+        ("prelude_class", '["first","p","pq"]'),
+        ("prelude_client", "q"),
+    ],
 )
 def test_what_python_does_to_the_preludes_values_is_done_again(
     harness: Harness, adapter: str, variant: str, values: str

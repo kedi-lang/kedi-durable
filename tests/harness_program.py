@@ -380,8 +380,8 @@ SOURCES = {
         "[n: int] = `0`\n> loop [x]: `[1, 2, 3]`:\n  `n += x`\n[a] << Say hi\n`a = a.upper()`\n"
         "[b] << Name a fruit for Oslo, after <a> <n>\n= <a> / <n> / <b>\n"
     ),
-    # One model response calls a procedure tool twice. The calls run at the same time, and the
-    # first one waits, so the second writes first.
+    # One model response calls a procedure tool twice. The first call waits: run at the same time,
+    # the second would write first.
     "two_notes": (
         "```\nimport time\nfrom harness_tools import counted\n```\n"
         "~Weather(summary: str, temp: int)\n[log: list[str]] = `[]`\n[last: str] = `''`\n"
@@ -514,6 +514,20 @@ SOURCES["prelude_values"] = (
     "    NOTES.append(x + str(COUNT))\n    return x\ndef twice(x):\n    return bump(bump(x))\n```\n"
     "`NOTES.append('direct')`\n[p: str] = `twice('p')`\n[a] << Say hi, <p>\n"
     "[b] << Name a fruit for Oslo, after <a>\n= <`(b, NOTES, COUNT)[1:]`> / <b>\n"
+)
+# The same through a class the prelude defines: its method, and making one.
+SOURCES["prelude_class"] = (
+    "```\nNOTES = []\nclass Keeper:\n    def __init__(self, x):\n        NOTES.append(x)\n"
+    "    def keep(self, x):\n        NOTES.append(x)\n        return x\nKEEPER = Keeper('first')\n```\n"
+    "[p: str] = `KEEPER.keep('p')`\n[q: str] = `(Keeper(p + 'q'), p)[1]`\n[a] << Say hi, <q>\n"
+    "[b] << Name a fruit for Oslo, after <a>\n= <`(b, NOTES)[1]`> / <b>\n"
+)
+# A client the prelude makes on first use: pickle cannot write it, and every attempt makes its own.
+SOURCES["prelude_client"] = (
+    "```\nimport threading\nCLIENT = None\ndef client():\n    global CLIENT\n"
+    "    CLIENT = CLIENT or threading.Lock()\n    return CLIENT\ndef ask(x):\n"
+    "    return x if client() else ''\n```\n[p: str] = `ask('p')`\n[a] << Say hi, <p>\n"
+    "[b] << Name a fruit for Oslo, after <a>\n= <`(b, ask('q'))[1]`> / <b>\n"
 )
 # The same, by Python in a procedure that Python calls: only the outer line replays.
 SOURCES["prelude_inner"] = (

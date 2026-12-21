@@ -938,7 +938,7 @@ class DurableHook:
             watch = prelude.Watch(runtime, python.names())
             token = _inner_changes.set(inner)
             try:
-                with _restorable(run, unit), watch:
+                with _restorable(run, unit), watch.running():
                     result = execute()
             finally:
                 _inner_changes.reset(token)
