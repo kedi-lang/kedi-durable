@@ -356,11 +356,12 @@ class DurableRun:
             token = _current_unit.set(unit)
             try:
                 payload = await call()
-            except Exception:
+            except Exception as error:
                 # The unit failed and its failure reaches the program, so its outcome is known.
                 # Cancellation and Ctrl-C are not Exceptions: a unit stopped that way keeps its
-                # started marker, and a resume warns before running it again.
-                if unit.effectful:
+                # started marker, and a resume warns before running it again. So does a unit
+                # the run itself stopped in: it may have done its work first.
+                if unit.effectful and error is not self._stopped:
                     forgotten = self._forget(unit)
                     if not unit.batched:
                         await asyncio.wrap_future(forgotten)
@@ -405,8 +406,8 @@ class DurableRun:
             token = _current_unit.set(unit)
             try:
                 payload = call()
-            except Exception:
-                if unit.effectful:
+            except Exception as error:
+                if unit.effectful and error is not self._stopped:
                     forgotten = self._forget(unit)
                     if not unit.batched:
                         forgotten.result()

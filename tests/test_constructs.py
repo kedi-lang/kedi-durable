@@ -111,11 +111,14 @@ def test_a_tool_result_kept_as_an_artifact_stops_the_run(
     """Kedi keeps a long tool result as an artifact in its session. A replayed call would not
     make it again, and a probe saw the model's live read_artifact fail after a resume ("not
     found") in a run that seemed to succeed, in a memory and in a file store. Until a record
-    can restore artifacts, the call that makes one stops the run."""
-    stopped = harness.run(adapter, variant)
+    can restore artifacts, the call that makes one stops the run. It keeps its start record: the
+    tool did its work, so a resume meets the interrupted-tool policy."""
+    stopped = harness.run(adapter, variant, TOOL_RISK="mutating")
     error = stopped.outcome.get("error", "")
     assert "big_lookup" in error and "made the artifact tool_call_result_1" in error, error
     assert harness.requests("run") == ["tool_call"]
+    asked = harness.run(adapter, variant, PHASE="ask", POLICY="ask", TOOL_RISK="mutating")
+    assert "UnknownOutcome" in asked.outcome.get("error", ""), asked.outcome
     assert [e["tool"] for e in harness.effects()] == ["big_lookup"]
 
 

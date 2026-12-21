@@ -132,19 +132,20 @@ def test_a_resume_with_other_package_versions_stops_unless_lenient(
     program = tmp_path / "p.kedi"
     program.write_text("= done\n")
     journal = tmp_path / "j.sqlite"
-    real = runner.versions("pydantic")
-    monkeypatch.setattr(runner, "versions", lambda adapter: {**real, "kedi": "0.0.0"})
+    real = runner.versions()
+    assert {"kedi", "pydantic", "pydantic-ai-slim", "langchain-core", "kedi-durable"} <= set(real)
+    monkeypatch.setattr(runner, "versions", lambda: {**real, "kedi": "0.0.0"})
     assert run(program, run_id="r", journal=journal).result == "done"
-    monkeypatch.setattr(runner, "versions", lambda adapter: real)
+    monkeypatch.setattr(runner, "versions", lambda: real)
     with pytest.raises(runner.RunChanged, match=rf"kedi 0\.0\.0 \(now {real['kedi']}\)"):
         run(program, run_id="r", journal=journal)
     lenient = run(program, run_id="r", journal=journal, divergence="lenient")
     assert lenient.result == "done"
     assert "started with kedi 0.0.0" in capsys.readouterr().err
 
-    monkeypatch.setattr(runner, "versions", lambda adapter: {})
+    monkeypatch.setattr(runner, "versions", dict)
     assert run(program, run_id="old", journal=journal).result == "done"
-    monkeypatch.setattr(runner, "versions", lambda adapter: real)
+    monkeypatch.setattr(runner, "versions", lambda: real)
     with pytest.raises(runner.RunChanged, match=r"kedi unknown \(now "):
         run(program, run_id="old", journal=journal)
 
@@ -155,6 +156,8 @@ def test_an_auto_procedure_runs_durably_only_once_generated(tmp_path: Path) -> N
     from kedi.codegen.manager import CodegenManager
     from kedi.codegen.mock_agents import MockPassingAgent
 
+    from kedi_durable import runner
+
     program = tmp_path / "p.kedi"
     program.write_text(
         "@echo(x: str) -> str:\n  > auto:\n    Return x unchanged.\n= <`echo('a')`>\n"
@@ -162,10 +165,13 @@ def test_an_auto_procedure_runs_durably_only_once_generated(tmp_path: Path) -> N
     journal = tmp_path / "j.sqlite"
     with pytest.raises(DurableError, match="the `> auto:` procedure echo is not generated yet"):
         run(program, run_id="r", journal=journal)
-    CodegenManager(MockPassingAgent()).write_cache(
-        program, "echo", "", "@echo(x: str) -> str:\n  = <x>\n", validated=True
-    )
+    manager = CodegenManager(MockPassingAgent())
+    manager.write_cache(program, "echo", "", "@echo(x: str) -> str:\n  = <x>\n", validated=True)
     assert run(program, run_id="r", journal=journal).result == "a"
+    # The generated code is part of the program: generating it again is an edit.
+    manager.write_cache(program, "echo", "", "@echo(x: str) -> str:\n  = <x>!\n", validated=True)
+    with pytest.raises(runner.ProgramChanged):
+        run(program, run_id="r", journal=journal)
 
     module = tmp_path / "helpers.kedi"
     module.write_text(

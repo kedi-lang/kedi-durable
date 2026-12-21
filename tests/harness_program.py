@@ -125,7 +125,7 @@ def city_upper(request: Any) -> Any:
     return PreToolUseDecision.edit({"city": request.arguments["city"].upper()})
 
 
-@kedi.tool(risk="read_only")
+@kedi.tool(risk=os.environ.get("TOOL_RISK", "read_only"))  # type: ignore[arg-type]
 def big_lookup(city: str) -> str:
     """Look up the weather, with a long report (an effect the tests count)."""
     log("effect", tool="big_lookup", city=city)
@@ -227,8 +227,8 @@ SOURCES = {
     # A long tool result becomes an artifact.
     "artifact": (
         "```\nfrom harness_tools import big_lookup\n```\n~Weather(summary: str, temp: int)\n"
-        "> artifacts:\n    store: memory\n    threshold: 1kb\n> use: big_lookup\n"
-        "[w: Weather] << Weather via big_lookup for Ankara?\n"
+        "> artifacts:\n    store: memory\n    threshold: 1kb\n> approval: allow\n"
+        "> use: big_lookup\n[w: Weather] << Weather via big_lookup for Ankara?\n"
         "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
     ),
     # An MCP server's tool.
