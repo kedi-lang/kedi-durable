@@ -51,8 +51,8 @@ the run's artifact lifetime): a journal an older kedi-durable wrote is refused, 
 - **Claude:** each query to the Claude harness is a unit, and each Kedi tool it calls inside is
   a unit of its own, as for Codex. A finished turn replays without Claude, and the
   conversation's next turn goes on from its session.
-  - Every attempt at a turn runs on a Claude session of its own, named from the run and the
-    turn: a later turn forks the session of the turn before. A Claude Code process outlives a
+  - Every attempt at a turn runs on a Claude session of its own, named from the run (as this
+    journal first took it), the turn and its request: a later turn forks the session of the turn before. A Claude Code process outlives a
     Kedi process that dies and goes on with the turn by itself (seen live); no later attempt
     reads the session it writes.
   - A turn the run died in is asked to continue, on a fork of the cut attempt's session taken
@@ -70,14 +70,14 @@ the run's artifact lifetime): a journal an older kedi-durable wrote is refused, 
   - The Claude Code process that outlived the run makes a few more requests before it ends.
     They are outside Kedi's budgets. It cannot use Claude Code's own tools: their approval
     died with Kedi, and the calls are refused.
-  - A journal moved to another path names its turns anew: a turn cut before the move is sent
-    as written, not continued.
   - Refused: a turn with code mode, with output fields its tools submit, or with live input.
 - **ACP and A2A agents:** each prompt to an ACP agent and each message to an A2A agent is a
   unit, as a whole. A finished one replays without the agent; on A2A the conversation's next
   message goes on the context the replayed one came back with. One the run died in meets the
   `interrupted_tools` policy: what the agent did with it is unknown. Sent again, an A2A agent
   starts a second task for it (the first task's id is not recorded yet, so it is not picked up).
+  A send that fails with an error (also one that may have reached the agent, or timed out)
+  leaves no record: a resume sends it again, without asking.
   A Codex turn the run died in, on a thread the run knows, continues there: Kedi reads the
   thread's latest turns. An unfinished attempt gets a turn asking Codex to continue without
   repeating finished steps (that message stays in the conversation); a finished one that was

@@ -628,10 +628,6 @@ SOURCES["claude"] = (
     "[w: Weather] << Weather in Ankara?\n"
     "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
 )
-# A judge guards Claude's tool call: it asks Claude too, from inside the turn.
-SOURCES["claude_guarded"] = SOURCES["guarded"].replace(
-    "> use: lookup", "> agent: claude\n> history: enabled\n> approval: allow\n> use: lookup"
-)
 # Claude calls a Kedi procedure twice inside its turn: each appends to an outer list.
 SOURCES["claude_notes"] = SOURCES["bridge_notes"].replace(
     "> history: enabled\n> use: note", "> agent: claude\n> history: enabled\n> use: note"

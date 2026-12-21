@@ -202,6 +202,24 @@ def test_a_claude_continue_that_is_cut_too_goes_on_from_what_the_first_attempt_k
     assert third["continued"] and third["resumed"] == cut["session"] and third["held"] == 3
 
 
+def test_a_run_started_over_in_a_new_journal_does_not_continue_the_first_runs_sessions(
+    harness: Harness,
+) -> None:
+    """The journal is deleted, and the run is started again with the same id at the same path.
+    Claude's sessions of the first run are still there. Named from the path and the id alone,
+    the new run's turns found them, were asked to continue, and the run ended without its
+    procedure's writes (``[]``) and with no error."""
+    first = harness.run("claude", "claude_notes")
+    assert first.outcome.get("result") == '["a","b"] / fig-Oslo-run', first.outcome
+    for path in harness.state.glob("journal.sqlite*"):
+        if path.is_file():
+            path.unlink()
+    second = harness.run("claude", "claude_notes", PHASE="second")
+    assert second.outcome.get("result") == '["a","b"] / fig-Oslo-second', second.outcome
+    assert not any(e["continued"] for e in harness.events("second", "claude"))
+    assert [e["phase"] for e in harness.effects() if e["tool"] == "a"] == ["run", "second"]
+
+
 def test_a_claude_turn_cut_inside_a_mutating_tool_meets_the_policy(harness: Harness) -> None:
     """The run dies inside a mutating tool Claude called. What the turn did is unknown: ``ask``
     stops. ``rerun`` asks Claude to continue, and the call it makes again runs again."""

@@ -107,8 +107,14 @@ class _TurnState:
 def _turn_name(run: DurableRun, unit: Any) -> str:
     """A name for a turn that is the same on every attempt of the run and no other turn's, in
     this run or another: a harness names what it keeps for the turn outside Kedi by it (a
-    Claude session), and finds that again after a crash."""
-    whole = f"{run.journal.path.resolve()}\0{run.run_id}\0{unit.key}"
+    Claude session), and finds that again after a crash.
+
+    It holds the moment this journal first took the run, which the journal records: a run
+    started over in a new journal, with the same id at the same path, is another run, and must
+    not find the first one's sessions (it would be asked to continue them). It holds the unit's
+    digest too: a request edited in a lenient run is not a continuation of the old one."""
+    started = [info.created_at for info in run.journal.runs() if info.run_id == run.run_id]
+    whole = f"{run.run_id}\0{started}\0{unit.key}\0{unit.digest}"
     return hashlib.sha256(whole.encode()).hexdigest()
 
 

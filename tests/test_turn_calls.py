@@ -191,18 +191,32 @@ def test_a_turn_has_one_name_on_every_attempt_and_no_other_runs(
     journal: Journal, tmp_path: Any
 ) -> None:
     """A harness names what it keeps for a turn outside Kedi by the turn's name (a Claude
-    session), and finds that again after a crash: the same name on the next attempt, and
-    another for the same turn of a run in another journal."""
-    first = World(journal, kill_in="b")
+    session), and finds that again after a crash: the same name on the next attempt. A run
+    started over in a new journal at the same path, with the same id, has other names: it found
+    the first run's sessions, was asked to continue them, and ended without its tools' writes
+    and with no error."""
+
+    def world(opened: Journal, **settings: Any) -> World:
+        opened.claim_run(
+            "r1", program="p.kedi", program_digest="digest", identity="{}", policy="rerun"
+        )
+        return World(opened, **settings)
+
+    first = world(journal, kill_in="b")
     with pytest.raises(Killed):
         first.turn("a", "b")
-    resumed = World(journal)
+    resumed = world(journal)
     resumed.turn("a", "b")
     assert first.names == resumed.names and len(first.names[0] or "") == 64
-    with Journal(tmp_path / "other.sqlite", fullfsync=False) as elsewhere:
-        other = World(elsewhere)
-        other.turn("a", "b")
-    assert other.names != first.names
+    for attempt in range(2):  # the same path, twice: the second journal is a new one
+        with Journal(tmp_path / "again.sqlite", fullfsync=False) as again:
+            other = world(again)
+            other.turn("a", "b")
+            assert other.names != first.names
+            if attempt == 0:
+                earlier = other.names
+        (tmp_path / "again.sqlite").unlink()
+    assert other.names != earlier
 
 
 def test_a_kept_turn_makes_a_finished_calls_writes_before_the_next_call(journal: Journal) -> None:

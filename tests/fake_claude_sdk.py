@@ -229,12 +229,7 @@ async def query(*, prompt: Any, options: ClaudeAgentOptions) -> Any:
             _save(session, entries)
         kind = "final"
     harness.on_request(kind, text)
-    if kind == "judge":
-        verdict = {"verdict": True, "reason": "fine"}
-        yield ResultMessage(
-            result=json.dumps(verdict), structured_output=verdict, session_id=session
-        )
-    elif options.output_format is not None:
+    if options.output_format is not None:
         answer = harness.weather(text) if kind == "final" else {"response": harness.fruit_for(text)}
         yield ResultMessage(result=None, structured_output=answer, session_id=session)
     else:
