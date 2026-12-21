@@ -293,8 +293,8 @@ Known gaps:
   not `ProgramChanged`.
 - **What a tool changes in the prelude is lost on a resume, with no error.** A Python tool that
   appends to a list the prelude defines has that call replayed from its result, and the prelude
-  makes the list again, empty. The same holds for state inside an imported Python module,
-  whoever changes it. Return the value from the tool, or make the tool a Kedi procedure that
+  makes the list again, empty. The same holds for a hook's handler, and for state inside an
+  imported Python module, whoever changes it. Return the value from the tool, or make the tool a Kedi procedure that
   writes to a program binding: both are recorded. (What a Python *line* of the program does to
   the prelude's values is recorded, itself or through the prelude functions, classes and methods
   it calls. A value pickle cannot write, such as a connection or a client made on first use, is
