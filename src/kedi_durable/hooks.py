@@ -26,8 +26,8 @@ from pydantic_ai.exceptions import ToolRetryError
 from pydantic_ai.messages import ModelResponse
 from pydantic_core import to_jsonable_python
 
-from . import codec
-from .engine import Divergence, DurableError, DurableRun
+from . import codec, prelude
+from .engine import Divergence, DurableError, DurableRun, ReplayedFailure, current_unit
 from .naming import call_path, canonical_langchain_messages, canonical_pydantic_messages, digest_of
 
 _RESPONSE = TypeAdapter(ModelResponse)
@@ -79,6 +79,16 @@ def _restorable(run: DurableRun, unit: Any) -> Iterator[list[str]]:
                 "so the result stays in the conversation"
             )
         )
+
+
+@contextmanager
+def _stopping(run: DurableRun) -> Iterator[None]:
+    """A durable error inside a harness's call stops the run: the harness may hand the error to
+    its model as the tool's, and go on."""
+    try:
+        yield
+    except DurableError as error:
+        raise run.stop(error) from error.__cause__
 
 
 @dataclass
@@ -320,6 +330,9 @@ class DurableHook:
         self._active = active
         self._runtime: Any = None
         self._turns: dict[int, _TurnState] = {}  # the running turns, by their notes' id
+        # The turn calls named in this process: a turn that failed and is tried again here has
+        # them behind it, so the calls of the new try are new.
+        self._named_calls: set[str] = set()
 
     def run_started(self, runtime: Any) -> None:
         self._runtime = runtime
@@ -422,6 +435,11 @@ class DurableHook:
                     outcome = _Outcome(value=await send())
                 except ToolRetryError as error:
                     outcome = _Outcome(retry=error)
+                except Exception:
+                    recorded = self._recorded_retry(run, unit)
+                    if recorded is None:
+                        raise
+                    outcome = recorded
             live.append(outcome)
             return self._tool_record(outcome, attempts[0], unit.label)
 
@@ -441,11 +459,25 @@ class DurableHook:
                     outcome = _Outcome(value=send())
                 except ToolRetryError as error:
                     outcome = _Outcome(retry=error)
+                except Exception:
+                    recorded = self._recorded_retry(run, unit)
+                    if recorded is None:
+                        raise
+                    outcome = recorded
             live.append(outcome)
             return self._tool_record(outcome, attempts[0], unit.label)
 
         payload = run.run(unit, execute)
         return self._tool_outcome(live, payload)
+
+    def _recorded_retry(self, run: DurableRun, unit: Any) -> _Outcome | None:
+        """The error a finished call gave its model, when that call is replaying: its replay ends
+        where it failed, whatever that raises now."""
+        record = run.recorded.get(unit.key)
+        if run.stopped is not None or record is None or record.status != "done":
+            return None
+        data = codec.loads(cast(bytes, record.payload), self._runtime)
+        return _Outcome(retry=ToolRetryError(data["retry"])) if "retry" in data else None
 
     def _tool_record(self, outcome: _Outcome, attempts: int, label: str) -> bytes:
         """A tool call's record: its value, or the error the model reads instead (a failed
@@ -583,8 +615,7 @@ class DurableHook:
             return await run_turn()
         unit = self._turn_unit(run, turn)
         live: list[Any] = []
-        # An earlier attempt started this turn: the harness may hold part of it.
-        interrupted = run.started_before(unit)
+        interrupted = self._attempted(run, unit)
 
         async def execute() -> bytes:
             state = self._open_turn(run, unit, turn)
@@ -604,7 +635,7 @@ class DurableHook:
         if live:
             return live[0]
         for key, record in _calls_of(run, unit):  # a finished turn: its calls' writes, in order
-            if record.status == "done":
+            if record.status != "started":
                 await self._replay_call(run, key, record, turn)
         return codec.loads(payload, self._runtime)
 
@@ -614,7 +645,7 @@ class DurableHook:
             return run_turn()
         unit = self._turn_unit(run, turn)
         live: list[Any] = []
-        interrupted = run.started_before(unit)
+        interrupted = self._attempted(run, unit)
 
         def execute() -> bytes:
             state = self._open_turn(run, unit, turn)
@@ -634,26 +665,36 @@ class DurableHook:
         if live:
             return live[0]
         for key, record in _calls_of(run, unit):
-            if record.status == "done":
+            if record.status != "started":
                 self._replay_call_sync(run, key, record, turn)
         return codec.loads(payload, self._runtime)
 
+    def _attempted(self, run: DurableRun, unit: Any) -> bool:
+        """Whether an earlier attempt began this turn, so the harness may hold part of it: the
+        turn never finished, or it failed (its start is forgotten then) after it made calls."""
+        return run.started_before(unit) or any(
+            key not in self._named_calls for key, _ in _calls_of(run, unit)
+        )
+
     def _open_turn(self, run: DurableRun, unit: Any, turn: Any) -> _TurnState:
-        state = _TurnState(unit, turn, _calls_of(run, unit))
+        calls = _calls_of(run, unit)
+        earlier = [(key, record) for key, record in calls if key not in self._named_calls]
+        state = _TurnState(unit, turn, earlier, {key for key, _ in calls} & self._named_calls)
         self._turns[id(turn.notes)] = state
         return state
 
     def _kept_calls(self, state: _TurnState, key: str | None) -> list[tuple[str, Any]]:
-        """The finished calls of an earlier attempt that the harness kept (it goes on with that
-        attempt) and this one has not reached, recorded before ``key`` (all of them for None):
-        their writes are made before the call that comes after them."""
+        """The calls of an earlier attempt that ended (finished, or failed with an error the
+        model read) and that the harness kept (it goes on with that attempt), recorded before
+        ``key`` (all of them for None) and not reached by this one: their writes are made before
+        the call that comes after them."""
         with state.lock:
             keys = [k for k, _ in state.calls]
             until = keys.index(key) if key in keys else len(keys)
             due = [
                 (k, record)
                 for k, record in state.calls[:until]
-                if record.status == "done" and k not in state.reached
+                if record.status != "started" and k not in state.reached
             ]
             state.reached.update(k for k, _ in due)
         return due
@@ -661,11 +702,15 @@ class DurableHook:
     def _unreached(self, run: DurableRun, state: _TurnState) -> None:
         """A call an earlier attempt of the turn recorded and this one did not reach: a finished
         one the harness did not make again (a resent turn the model answered otherwise) stops a
-        strict run; one that never finished meets the interrupted-tool policy."""
+        strict run; one that never finished meets the interrupted-tool policy. A Python tool that
+        only reads, and a call that failed, left nothing to miss."""
         for key, record in state.calls:
-            if key in state.reached:
+            if key in state.reached or record.status == "failed":
                 continue
             if record.status == "done":
+                data = codec.loads(cast(bytes, record.payload), self._runtime)
+                if data["risk"] == "read_only" and not data["procedure"]:
+                    continue
                 message = (
                     f"{record.label} ran in an earlier attempt of the {state.turn.adapter} turn, "
                     "and the harness did not call it again: what it did is not in this run"
@@ -678,12 +723,21 @@ class DurableHook:
 
     def _replay_unit(self, run: DurableRun, key: str, record: Any) -> tuple[Any, dict[str, Any]]:
         data = codec.loads(cast(bytes, record.payload), self._runtime)
-        return run.unit_at(key, record.digest, record.label, reentrant=data["procedure"]), data
+        self._named_calls.add(key)
+        unit = run.unit_at(
+            key,
+            record.digest,
+            record.label,
+            reentrant=data["procedure"],
+            failed=record.status == "failed",
+        )
+        return unit, data
 
     async def _replay_call(self, run: DurableRun, key: str, record: Any, turn: Any) -> None:
         """A call the turn finished in an earlier attempt, replayed: a Kedi procedure runs again
-        with its units replaying, so its writes to the program are made again; a Python tool's
-        record stands. It runs outside the turn's notes: it is not a call the harness makes."""
+        with its units replaying, so its writes to the program are made again, up to where it
+        failed if it did; a Python tool's record stands. It runs outside the turn's notes: it is
+        not a call the harness makes."""
         call_unit, data = self._replay_unit(run, key, record)
         ran: list[bool] = []
 
@@ -694,6 +748,10 @@ class DurableHook:
                 value = turn.call(data["tool"], data["arguments"], data["call_id"])
                 if inspect.isawaitable(value):
                     value = await value
+            except Exception:
+                if not call_unit.failed or run.stopped is not None:
+                    raise
+                value = None  # it fails again, as recorded: its model read that
             finally:
                 _durability()._turn_notes.reset(token)
             return codec.dumps({**data, "value": value}, self._runtime, what=call_unit.label)
@@ -711,6 +769,10 @@ class DurableHook:
             token = _durability()._turn_notes.set(None)
             try:
                 value = turn.call(data["tool"], data["arguments"], data["call_id"])
+            except Exception:
+                if not call_unit.failed or run.stopped is not None:
+                    raise
+                value = None  # it fails again, as recorded: its model read that
             finally:
                 _durability()._turn_notes.reset(token)
             return codec.dumps({**data, "value": value}, self._runtime, what=call_unit.label)
@@ -739,24 +801,31 @@ class DurableHook:
             unreached = [
                 (k, r) for k, r in state.calls if k.startswith(prefix) and k not in state.reached
             ]
-            started = [k for k, r in unreached if r.status != "done"]
+            started = [k for k, r in unreached if r.status == "started"]
+            done = [k for k, r in unreached if r.status == "done"]
+            # After a call that failed, the harness that kept it makes a new one.
+            taken = state.reached | (
+                {k for k, r in unreached if r.status == "failed"} if call.notes.kept else set()
+            )
             if call.notes.kept and started:
                 # Codex makes the call it was cut in again (seen live): this is that call.
                 key = started[0]
             else:
-                if call.notes.kept and unreached:
+                if call.notes.kept and done:
                     self._ambiguous(run, label)
                 n = 0
-                while f"{prefix}{n}" in state.reached:
+                while f"{prefix}{n}" in taken:
                     n += 1
                 key = f"{prefix}{n}"
             state.reached.add(key)
+            self._named_calls.add(key)
         unit = run.unit_at(key, digest, label, risk=call.risk, reentrant=call.procedure)
         record = {
             "tool": call.tool,
             "arguments": call.arguments,
             "call_id": call.call_id,
             "procedure": call.procedure,
+            "risk": call.risk,
         }
         return unit, record, state
 
@@ -777,43 +846,66 @@ class DurableHook:
 
     async def harness_tool(self, call: Any, run_call: Any) -> Any:
         """A Kedi tool a harness calls inside its turn: a unit inside the turn's. It is recorded
-        when it finishes, with its arguments, so the turn's replay can make its writes again."""
+        when it ends, with its arguments, so the turn's replay can make its writes again: also
+        when it fails, since the harness hands most errors to its model and goes on."""
         run = self._active()
         if run is None:
             return await run_call()
-        unit, record, state = self._turn_call_unit(run, call)
-        if call.notes.kept:
-            for key, earlier in self._kept_calls(state, unit.key):
-                await self._replay_call(run, key, earlier, state.turn)
         live: list[Any] = []
+        counted: list[Any] = []
+        with _stopping(run):
+            unit, record, state = self._turn_call_unit(run, call)
+            if call.notes.kept:
+                for key, earlier in self._kept_calls(state, unit.key):
+                    await self._replay_call(run, key, earlier, state.turn)
 
-        async def execute() -> bytes:
-            with _restorable(run, unit), _durability()._counting_tool_attempts() as attempts:
-                live.append(await run_call())
-            data = {**record, "value": live[0], "attempts": attempts[0]}
-            return codec.dumps(data, self._runtime, what=unit.label)
+            async def execute() -> bytes:
+                with (
+                    _stopping(run),
+                    _restorable(run, unit),
+                    _durability()._counting_tool_attempts() as attempts,
+                ):
+                    counted.append(attempts)
+                    live.append(await run_call())
+                    data = {**record, "value": live[0], "attempts": attempts[0]}
+                    return codec.dumps(data, self._runtime, what=unit.label)
 
-        payload = await run.arun(unit, execute)
-        return live[0] if live else self._replayed_call(payload)
+            def failure(_: Exception) -> bytes:
+                data = {**record, "value": None, "attempts": counted[0][0]}
+                return codec.dumps(data, self._runtime, what=unit.label)
+
+            payload = await run.arun(unit, execute, failure=failure)
+            return live[0] if live else self._replayed_call(payload)
 
     def harness_tool_sync(self, call: Any, run_call: Any) -> Any:
         run = self._active()
         if run is None:
             return run_call()
-        unit, record, state = self._turn_call_unit(run, call)
-        if call.notes.kept:
-            for key, earlier in self._kept_calls(state, unit.key):
-                self._replay_call_sync(run, key, earlier, state.turn)
         live: list[Any] = []
+        counted: list[Any] = []
+        with _stopping(run):
+            unit, record, state = self._turn_call_unit(run, call)
+            if call.notes.kept:
+                for key, earlier in self._kept_calls(state, unit.key):
+                    self._replay_call_sync(run, key, earlier, state.turn)
 
-        def execute() -> bytes:
-            with _restorable(run, unit), _durability()._counting_tool_attempts() as attempts:
-                live.append(run_call())
-            data = {**record, "value": live[0], "attempts": attempts[0]}
-            return codec.dumps(data, self._runtime, what=unit.label)
+            def execute() -> bytes:
+                with (
+                    _stopping(run),
+                    _restorable(run, unit),
+                    _durability()._counting_tool_attempts() as attempts,
+                ):
+                    counted.append(attempts)
+                    live.append(run_call())
+                    data = {**record, "value": live[0], "attempts": attempts[0]}
+                    return codec.dumps(data, self._runtime, what=unit.label)
 
-        payload = run.run(unit, execute)
-        return live[0] if live else self._replayed_call(payload)
+            def failure(_: Exception) -> bytes:
+                data = {**record, "value": None, "attempts": counted[0][0]}
+                return codec.dumps(data, self._runtime, what=unit.label)
+
+            payload = run.run(unit, execute, failure=failure)
+            return live[0] if live else self._replayed_call(payload)
 
     def _replayed_call(self, payload: bytes) -> Any:
         data = codec.loads(payload, self._runtime)
@@ -843,21 +935,53 @@ class DurableHook:
             names = python.names() & before.keys()
             snapshots = {name: codec.snapshot(before[name], runtime) for name in names}
             inner: dict[int, tuple[Any, str]] = {}
+            watch = prelude.Watch(runtime, python.names())
             token = _inner_changes.set(inner)
             try:
-                with _restorable(run, unit):
+                with _restorable(run, unit), watch:
                     result = execute()
             finally:
                 _inner_changes.reset(token)
             live.append(result)
             record = _python_record(before, snapshots, result, python.bindings(), runtime, inner)
+            record["prelude"] = watch.record()
             _report_changes(record["changed"], record["changed_from"])
             return codec.dumps(record, runtime, what=unit.label)
 
-        payload = run.run(unit, call)
+        def failure(error: Exception) -> bytes:
+            # The error itself, so a replay of the call around this raises it again. An error
+            # pickle cannot carry is told by its absence.
+            try:
+                data = codec.dumps({"error": error}, runtime, what=unit.label)
+                codec.loads(data, runtime)
+            except Exception:  # noqa: BLE001 - an error class can take arguments it does not keep
+                data = codec.dumps({"error": None}, runtime, what=unit.label)
+            return data
+
+        try:
+            # Only inside another unit can a failure be read by a model, and the program go on.
+            payload = run.run(unit, call, failure=failure if current_unit() is not None else None)
+        except ReplayedFailure as ended:
+            error = codec.loads(cast(bytes, ended.payload), runtime) if ended.payload else {}
+            raise error.get("error") or ended from None
         if live:
             return live[0]
         record = codec.loads(payload, runtime)
+        namespace = runtime._prelude_env
+        for name, (value, start) in record["prelude"].items():
+            now = dict.get(namespace, name)
+            if codec.state(now, runtime) != start:
+                raise run.stop(
+                    Divergence(
+                        f"{unit.label} changed {name!r}, a value of the prelude, and on resume it "
+                        "is not in the state it was changed from: a tool changed it, which no "
+                        "record holds, or the prelude makes it differently now. The run stops "
+                        "rather than go on with another value."
+                    )
+                )
+            if not _change_in_place(now, value):
+                dict.__setitem__(namespace, name, value)
+        prelude.report(namespace, {name: start for name, (_, start) in record["prelude"].items()})
         current = python.bindings()
         for did, found in (("changed", "changed_from"), ("assigned", "rebound_from")):
             for name, expected in record[found].items():

@@ -14,6 +14,7 @@ import pytest
 from kedi.errors import KediTraceFrame
 
 from kedi_durable import seam
+from kedi_durable.codec import Unrecordable
 from kedi_durable.engine import Divergence, DurableRun, UnknownOutcome
 from kedi_durable.hooks import DurableHook
 from kedi_durable.naming import digest_of
@@ -81,6 +82,9 @@ class World:
         self.kill_on = kill_on
         self.notes = Notes()
         self.errors: list[str] = []
+        self.bad: tuple[str, ...] = ()
+        self.risk = "mutating"
+        self.procedure = True
 
     def note(self, x: str) -> str:
         """The procedure: a unit inside it, then its write to the program."""
@@ -97,13 +101,21 @@ class World:
         return f"noted {x}"
 
     def call(self, tool: str, arguments: dict[str, Any], call_id: str | None) -> str:
-        return self.note(**arguments)
+        return self.fail_after(**arguments)
+
+    def fail_after(self, x: str) -> str:
+        """``note``, which then fails for the words in ``bad`` with an error a model can read."""
+        said = self.note(x)
+        if x in self.bad:
+            raise LookupError(f"no {x}")
+        return said
 
     def harness_calls(self, *words: str, kept: bool, swallow: bool) -> Any:
         """The harness's turn: it calls ``note`` for each word, through the hook. ``kept``: on
         resume, the harness goes on with the earlier attempt (Codex continuing on its thread).
         ``swallow``: a call's error goes back to the model as text (a Codex tool callback).
-        ``"die"`` as a word: the process dies there, after the calls before it."""
+        ``"die"`` as a word: the process dies there, after the calls before it; ``"503"``: the
+        turn fails there with an ordinary error."""
 
         def run_turn(interrupted: bool = False) -> Any:
             self.notes.kept = kept and interrupted
@@ -112,9 +124,13 @@ class World:
                 for word in words:
                     if word == "die":
                         raise Killed
-                    call = Call(self.notes, "note", {"x": word})
+                    if word == "503":
+                        raise RuntimeError("503 from the harness")
+                    call = Call(
+                        self.notes, "note", {"x": word}, risk=self.risk, procedure=self.procedure
+                    )
                     try:
-                        self.hook.harness_tool_sync(call, lambda w=word: self.note(w))
+                        self.hook.harness_tool_sync(call, lambda w=word: self.fail_after(w))
                     except Exception as error:
                         if not swallow:
                             raise
@@ -272,3 +288,71 @@ def test_a_stop_a_harness_hands_its_model_still_stops_the_run(journal: Journal) 
     assert asked.errors == ["UnknownOutcome", "UnknownOutcome"]
     [turn] = [record for key, record in journal.units("r1").items() if key.startswith("turn:")]
     assert turn.status == "started"
+
+
+def test_a_call_that_failed_in_a_finished_turn_makes_its_writes_again(journal: Journal) -> None:
+    """The harness hands its model the error of ``a``, which had written, and goes on."""
+    first = World(journal)
+    first.bad = ("a",)
+    assert first.turn("a", "b", swallow=True).value == "answer" and first.errors == ["LookupError"]
+    again = World(journal)
+    again.bad = ("a",)
+    assert again.turn().value == "answer"
+    assert again.state == first.state == ["a", "b"]
+    assert EFFECTS == ["a", "b"]
+
+
+def test_a_kept_turn_makes_a_failed_calls_writes_and_its_retry_is_new(journal: Journal) -> None:
+    """Codex read that ``a`` failed, was cut, goes on, and tries ``a`` again: a new call."""
+    first = World(journal)
+    first.bad = ("a",)
+    with pytest.raises(Killed):
+        first.turn("a", "die", swallow=True)
+    resumed = World(journal)
+    assert resumed.turn("a", kept=True).value == "answer"
+    assert resumed.state == ["a", "a"] and EFFECTS == ["a", "a"]
+
+
+def test_a_turn_that_failed_after_a_call_can_be_resumed(journal: Journal) -> None:
+    """An ordinary error (a 503) ends the turn and the run. The harness may hold what the turn
+    did, so the resume is told it was attempted, as after a crash."""
+    first = World(journal)
+    with pytest.raises(RuntimeError, match="503"):
+        first.turn("a", "503")
+    resumed = World(journal)
+    assert resumed.turn(kept=True).value == "answer"  # Codex does not make the call again
+    assert resumed.state == ["a"] and EFFECTS == ["a"]
+
+
+def test_a_failed_turn_tried_again_in_one_process_makes_new_calls(journal: Journal) -> None:
+    """The program catches the error and asks again: both tries wrote, and both writes replay."""
+    first = World(journal)
+    with pytest.raises(RuntimeError, match="503"):
+        first.turn("a", "503")
+    assert first.turn("a").value == "answer"
+    assert first.state == ["a", "a"]
+    resumed = World(journal)
+    assert resumed.turn().value == "answer"
+    assert resumed.state == ["a", "a"] and EFFECTS == ["a", "a"]
+
+
+def test_a_resent_turn_may_skip_a_python_tool_that_only_reads(journal: Journal) -> None:
+    """Its call left nothing in the program or outside: a model that chooses otherwise the second
+    time does not make the run impossible to resume."""
+    first = World(journal)
+    first.risk, first.procedure = "read_only", False
+    first.note = lambda x: f"read {x}"  # type: ignore[method-assign]
+    with pytest.raises(Killed):
+        first.turn("a", "die")
+    assert World(journal).turn("b").value == "answer"
+
+
+def test_a_value_that_cannot_be_recorded_stops_a_run_whose_harness_swallows_errors(
+    journal: Journal,
+) -> None:
+    """The call's record cannot be written. Handed to the model as the tool's error, the turn
+    would go on, and a resume would not find the call."""
+    first = World(journal)
+    first.note = lambda x: (n for n in range(2))  # type: ignore[assignment,method-assign,return-value]
+    with pytest.raises(Unrecordable):
+        first.turn("a", "b", swallow=True)

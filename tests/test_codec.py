@@ -164,7 +164,7 @@ class FakePython:
     def __init__(self, bindings: dict[str, Any], code: str, run: Any) -> None:
         from kedi.errors import KediTraceFrame
 
-        self.kind, self.code, self.runtime = "side_effects", code, None
+        self.kind, self.code, self.runtime = "side_effects", code, Runtime({})
         self.frames = (KediTraceFrame(kind="python_side_effects", label="python statement"),)
         self._bindings, self._run = bindings, run
 

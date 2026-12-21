@@ -61,7 +61,11 @@ artifact lifetime): a journal an older kedi-durable wrote is refused, so use a n
   finishes: a turn that dies keeps the calls it finished. A replayed call is a tool unit
   replayed: a Kedi procedure runs again with its units replaying, so what it wrote to the
   program is written again; a Python tool's record stands.
-  - A finished turn replays its calls in the order they finished, then its answer.
+  - A finished turn replays its calls in the order they ended, then its answer. A call that
+    failed, whose error the model read, is one of them: what it wrote before it failed is
+    written again.
+  - A turn that failed with an ordinary error (a 503) after it made calls is resumed as one the
+    run died in. Tried again in the same process, its new calls are new.
   - A Codex turn the run died in, which Codex goes on with (it is asked to continue, or its
     thread holds the finished turn): before each call Codex makes, the calls the attempt
     finished before it replay, in their place; those it never makes again replay when the turn
@@ -77,7 +81,8 @@ artifact lifetime): a journal an older kedi-durable wrote is refused, so use a n
     that ends after it is not recorded.
   - A bridge's turn is sent again from its start: its calls arrive again and replay.
   - When the turn ends, a finished call the harness did not make again (a model that chose
-    otherwise) stops a strict run with `Divergence`; a started one it did not make again meets
+    otherwise) stops a strict run with `Divergence`, unless it is a `read_only` Python tool,
+    which left nothing to miss; a started one it did not make again meets
     the interrupted-tool policy (`ask` stops with `UnknownOutcome`).
   - The bridge's own steps inside a turn (its native tools' approvals and hooks, a judge's
     requests) are part of the turn.
@@ -106,7 +111,7 @@ artifact lifetime): a journal an older kedi-durable wrote is refused, so use a n
   requests) changes the requests it shapes, so a strict resume stops with `Divergence`.
 - **Artifacts:** a tool result over the `> artifacts:` threshold (100 KB by default) is kept
   out of the conversation as an artifact, which the model reads with `read_artifact`. In a
-  durable run its file is written beside the journal (`.kedi/durable-artifacts/<run id>/`), whatever
+  durable run its file is written beside the journal (`.kedi/durable.sqlite-artifacts/<run id>-<hash>/`), whatever
   the `store:` setting, and the inventory (each artifact's id, status, digest and policy, and its
   history: made, read, released, expired, each tool result admitted) is recorded with the unit
   that changed it, in the same commit. A resume opens the inventory as the run left it: the same
@@ -140,7 +145,8 @@ artifact lifetime): a journal an older kedi-durable wrote is refused, so use a n
     the calling line, since the procedure does not run when the line replays.
   - A tool that is a Kedi procedure: a finished one runs again on resume with every unit inside
     it replaying, so what they did to the program's values is done again. Nothing in it runs for
-    real.
+    real: where it failed the first time, it fails again from the record. If it ends without
+    reaching Python it had run, the strict run stops with `Divergence`.
   - A Python tool inside which Kedi runs a unit (it calls a procedure) stops the first attempt:
     replaying it would run its own code again.
 - **Order:** map continuations run one after another in source order in a durable run, so
@@ -282,8 +288,16 @@ Known gaps:
   `extra_headers` with a key in it). Keep the journal where the secrets may be.
 - **Python modules** the prelude imports are not part of the program's digest: an edit to one is
   not `ProgramChanged`.
-- **State outside the program's bindings** (a prelude-level dict a helper changes) is not
-  recorded, and a replayed unit leaves it as the rerun prelude made it.
+- **What a tool changes in the prelude is lost on a resume, with no error.** A Python tool that
+  appends to a list the prelude defines has that call replayed from its result, and the prelude
+  makes the list again, empty. The same holds for state inside an imported Python module,
+  whoever changes it. Return the value from the tool, or make the tool a Kedi procedure that
+  writes to a program binding: both are recorded. (What a Python *line* of the program does to
+  the prelude's values is recorded, itself or through the prelude functions it calls. A value
+  pickle cannot write, such as a connection, is not.)
+- **What a harness keeps in its own process** is gone after a resume: Codex's `exec` cells can
+  `store` a value for a later cell, and a live check saw Codex miss it. The thread, the Kedi
+  tools' records and the artifacts are there.
 
 ## How it connects to Kedi
 

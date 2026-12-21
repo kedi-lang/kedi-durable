@@ -201,3 +201,33 @@ def test_a_directives_value_is_recorded_and_does_not_run_again(
     resumed = harness.run(adapter, "world_directive", PHASE="resume")
     assert resumed.outcome.get("result") == "fig-Oslo-resume / report saved: true", resumed.outcome
     assert effects(harness, "reset_workdir") == ["run"]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+@pytest.mark.parametrize(
+    ("variant", "values"),
+    [("prelude_values", '[["direct","p1","p2"],2]'), ("prelude_inner", '["p"]')],
+)
+def test_what_python_does_to_the_preludes_values_is_done_again(
+    harness: Harness, adapter: str, variant: str, values: str
+) -> None:
+    """The prelude runs again on a resume and starts its values over, and the lines that changed
+    them replay: a probe saw a resumed run end with an empty list, and no error. What a line did
+    to them, itself or through a prelude function or a procedure, is made again."""
+    crashed = harness.run(adapter, variant, MODE="direct", CRASH="fruit")
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run(adapter, variant, MODE="direct", PHASE="resume")
+    assert resumed.outcome.get("result") == f"{values} / fig-Oslo-resume", resumed.outcome
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_a_tool_that_failed_after_writing_replays_up_to_its_failure(
+    harness: Harness, adapter: str
+) -> None:
+    """The model reads the tool's error and goes on. On resume the finished call runs again to
+    make its write, and stops where it failed: the failing step does not run for real."""
+    crashed = harness.run(adapter, "failing_note", CRASH="fruit")
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run(adapter, "failing_note", PHASE="resume")
+    assert resumed.outcome.get("result") == '["a"] / fig-Oslo-resume', resumed.outcome
+    assert effects(harness, "a") == ["run"] and effects(harness, "step_a") == ["run"]

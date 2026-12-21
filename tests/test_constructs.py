@@ -8,6 +8,8 @@ from typing import Any
 import pytest
 from conftest import Harness
 
+from kedi_durable.inventories import run_directory
+
 
 @pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
 def test_code_mode_switched_on_from_python_is_refused_at_its_first_cell(
@@ -148,7 +150,7 @@ def test_an_artifact_is_kept_on_disk_and_read_after_a_resume(
     ]
     sequences = [event["sequence"] for event in after["history"]["events"]]
     assert sequences == list(range(sequences[0], sequences[0] + len(sequences)))
-    assert (harness.state / "journal-artifacts" / "r1" / "session_1").is_dir()
+    assert (run_directory(harness.state / "journal.sqlite", "r1") / "session_1").is_dir()
 
 
 @pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
@@ -243,7 +245,8 @@ def test_an_artifact_a_running_unit_made_is_found_again_under_its_id(
 def _metadata(harness: Harness) -> dict[str, Any]:
     import json
 
-    [path] = (harness.state / "journal-artifacts" / "r1" / "session_1").glob("*.json")
+    directory = run_directory(harness.state / "journal.sqlite", "r1") / "session_1"
+    [path] = directory.glob("*.json")
     return json.loads(path.read_text())
 
 
@@ -289,3 +292,17 @@ def test_an_artifact_setting_that_cannot_be_read_is_refused(harness: Harness) ->
     assert "not both" in refused.outcome.get("error", ""), refused.outcome
     bad = harness.run("pydantic", "artifact_read", ARTIFACT_EXPIRY="soon")
     assert "artifact_expiry" in bad.outcome.get("error", ""), bad.outcome
+
+
+def test_two_runs_never_share_an_artifact_directory(harness: Harness) -> None:
+    """A disk may take ``Job`` and ``job`` for one name, and two journals differ by suffix alone.
+    A run deletes files no record of its own names, so it must not find another's."""
+    journal = harness.state / "journal.sqlite"
+    paths = [run_directory(journal, run_id) for run_id in ("Job", "job", "a/b", "a-b", "..", "")]
+    paths.append(run_directory(harness.state / "journal.db", "job"))
+    assert len({str(path).casefold() for path in paths}) == len(paths)
+    assert all(path.parent.parent == harness.state for path in paths)
+    assert harness.run("pydantic", "artifact_read", "Job", CRASH="fruit").returncode == 17
+    assert "Izmir" in str(harness.run("pydantic", "artifact_two", "job", PHASE="other").outcome)
+    resumed = harness.run("pydantic", "artifact_read", "Job", PHASE="resume")
+    assert resumed.outcome.get("result") == "21 / fig-Oslo-resume / read Ankara", resumed.outcome

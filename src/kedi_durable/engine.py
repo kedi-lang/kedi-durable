@@ -14,7 +14,10 @@ unit runs, the run looks it up by its key:
 - **Not recorded:** the unit runs live.
 - **A finished tool with units inside it** (a tool that is a Kedi procedure) runs again with its
   inner units replaying, so what they did to the program's values is done again too. Nothing in
-  it runs for real: its requests, tools and Python are units.
+  it runs for real: its requests, tools and Python are units, and one with no finished record
+  ends the call where it ended the first time (:class:`ReplayedFailure`).
+- **A unit that failed inside another** may leave a record of the failure (``failed``). It is
+  replayed only when the unit around it is, and otherwise runs live.
 - **A harness turn** is a unit, and each Kedi tool it calls is a unit inside it, named by its
   tool and arguments and their occurrence in the turn: a turn's calls are recorded as they
   finish, so a turn that dies keeps the calls it finished.
@@ -45,6 +48,8 @@ InterruptedTools = Literal["rerun", "ask"]
 DivergenceMode = Literal["strict", "lenient"]
 
 _current_unit: ContextVar[Unit | None] = ContextVar("kedi_durable_current_unit", default=None)
+_replaying: ContextVar[bool] = ContextVar("kedi_durable_replaying", default=False)
+"""Inside a finished call that runs again to replay: no unit in it runs live."""
 
 
 def current_unit() -> Unit | None:
@@ -68,6 +73,15 @@ class ConcurrentRepeat(DurableError):
     """Two units from the same Kedi site ran at once, so their keys would depend on timing."""
 
 
+class ReplayedFailure(Exception):
+    """A finished call that replays reached a unit that did not finish when the call ran: it
+    failed there, and the call with it. ``payload`` is what was recorded of the failure."""
+
+    def __init__(self, message: str, payload: str | bytes | None = None) -> None:
+        super().__init__(message)
+        self.payload = payload
+
+
 class DuplicateUnit(DurableError):
     """Two units in one attempt got the same key (for example, two tool calls with one id)."""
 
@@ -84,6 +98,7 @@ class Unit:
     risk: str | None = None  # a tool's declared risk, when Kedi passes it
     batched: bool = False  # its records do not wait for the disk (Python)
     reentrant: bool = False  # a tool that is a Kedi procedure: everything it does is units
+    failed: bool = False  # a call recorded as failed, named again to replay that
 
 
 @dataclass
@@ -212,12 +227,13 @@ class DurableRun:
         *,
         risk: str | None = None,
         reentrant: bool = False,
+        failed: bool = False,
     ) -> Unit:
         """A tool unit under a key its caller chose (a harness turn's call, named by its tool,
         arguments and occurrence in the turn; or such a call replayed out of that order)."""
         if key in self._settled_keys:
             raise DuplicateUnit(f"{label} was named twice in this attempt ({key})")
-        return Unit("tool", key, digest, label, True, risk=risk, reentrant=reentrant)
+        return Unit("tool", key, digest, label, True, risk=risk, reentrant=reentrant, failed=failed)
 
     def _settled(self, unit: Unit, *, failed: bool) -> None:
         with self._lock:
@@ -235,7 +251,7 @@ class DurableRun:
     def started_before(self, unit: Unit) -> bool:
         """Whether an earlier attempt started this unit, as it is now, and never finished it."""
         record = self.recorded.get(unit.key)
-        return record is not None and record.status != "done" and record.digest == unit.digest
+        return record is not None and record.status == "started" and record.digest == unit.digest
 
     def _before(self, unit: Unit) -> RecordedUnit | None:
         """The recorded payload to replay, or None to run the unit live (after any warnings)."""
@@ -246,6 +262,7 @@ class DurableRun:
             raise self._stopped
         record = self.recorded.get(unit.key)
         if record is None:
+            self._ends_replay(unit, None)
             return None
         if record.digest != unit.digest:
             if self.divergence == "strict":
@@ -258,14 +275,50 @@ class DurableRun:
                 if self._live_from is None or record.seq < self._live_from:
                     self._live_from = record.seq
             return None
+        if record.status == "failed" and unit.failed:
+            return _REENTER if unit.reentrant and unit.key in self._parents else record
         if record.status != "done":
-            self._interrupted(unit)
+            self._ends_replay(unit, record.payload)
+            if record.status == "started":
+                self._interrupted(unit)
             return None
         if self._live_from is not None and record.seq > self._live_from:
             return None  # it may have been built from a unit that ran live in this attempt
         if unit.reentrant and unit.key in self._parents:
             return _REENTER
         return record
+
+    def _ends_replay(self, unit: Unit, payload: str | bytes | None) -> None:
+        """A finished call that replays ran no further than its finished units (a lenient run
+        may have changed since, and runs what is new live)."""
+        if _replaying.get() and self.divergence == "strict":
+            raise ReplayedFailure(
+                f"{unit.label} did not finish when the call around it ran, and a replay runs "
+                "nothing for real",
+                payload,
+            )
+
+    def _reentered(self, unit: Unit) -> None:
+        """After a finished call replayed: every Python unit it recorded must have replayed, or
+        what one of them wrote is missing from the program."""
+        if self.divergence != "strict" or self._stopped is not None:
+            return
+        prefix = f"{unit.key}>"
+        for key, record in list(self.recorded.items()):
+            kind, site = key.split(":", 1)
+            if kind != "python" or record.status != "done" or key in self._settled_keys:
+                continue
+            if site.startswith(prefix) and not any(
+                char == ">" and site[:index] in self.recorded
+                for index, char in enumerate(site)
+                if index >= len(prefix)
+            ):
+                raise self.stop(
+                    Divergence(
+                        f"{unit.label} replayed without reaching {record.label}, which ran in it "
+                        "the first time: what that wrote to the program would be lost"
+                    )
+                )
 
     def unfinished(self, label: str) -> None:
         """A unit an earlier attempt started and never finished, which this attempt did not
@@ -315,7 +368,7 @@ class DurableRun:
             self._seq += 1
             self.recorded[unit.key] = record
             # What the unit did to the artifact inventories goes to disk with its record.
-            changed = self.artifacts.changes() if status == "done" and self.artifacts else ()
+            changed = self.artifacts.changes() if status != "started" and self.artifacts else ()
             # Submitted under the lock: the journal commits records in the order of their seq.
             future = self.journal.put_unit(self.run_id, unit.key, record, changed)
             if unit.batched:
@@ -333,6 +386,13 @@ class DurableRun:
         if unit.batched:
             future.add_done_callback(self._noted)
         return future
+
+    def _failed(
+        self, unit: Unit, error: Exception, failure: Callable[[Exception], bytes | None] | None
+    ) -> Future[None]:
+        """A unit raised: record the failure when the caller gives one, or forget the start."""
+        payload = failure(error) if failure is not None else None
+        return self._forget(unit) if payload is None else self._record(unit, "failed", payload)
 
     def _flushed(self) -> Future[None] | None:
         """The last queued record, if it is not on disk yet: the journal commits in order, so
@@ -360,6 +420,10 @@ class DurableRun:
         if unit.kind == "turn" and self._stopped is not None:
             raise self._stopped
 
+    @property
+    def stopped(self) -> DurableError | None:
+        return self._stopped
+
     def raise_write_failure(self) -> None:
         """Stop the run if a record that nothing waited for did not reach the journal: later
         records would replay without it."""
@@ -371,16 +435,27 @@ class DurableRun:
     def _start_waits(self, unit: Unit) -> bool:
         return not unit.batched or self.interrupted_tools == "ask"
 
-    async def arun(self, unit: Unit, call: Callable[[], Awaitable[Any]]) -> Any:
+    async def arun(
+        self,
+        unit: Unit,
+        call: Callable[[], Awaitable[Any]],
+        *,
+        failure: Callable[[Exception], bytes | None] | None = None,
+    ) -> Any:
         failed = True
         try:
             replay = self._before(unit)
             if replay is _REENTER:
-                token = _current_unit.set(unit)
+                token, replays = _current_unit.set(unit), _replaying.set(True)
                 try:
                     payload = await call()
                     self._raise_swallowed_stop(unit)
+                    self._reentered(unit)
+                except Exception:
+                    self._reentered(unit)
+                    raise
                 finally:
+                    _replaying.reset(replays)
                     _current_unit.reset(token)
                 self.counts.replayed += 1
                 failed = False
@@ -408,9 +483,9 @@ class DurableRun:
                 # started marker, and a resume warns before running it again. So does a unit
                 # the run itself stopped in: it may have done its work first.
                 if unit.effectful and error is not self._stopped:
-                    forgotten = self._forget(unit)
+                    settled = self._failed(unit, error, failure)
                     if not unit.batched:
-                        await asyncio.wrap_future(forgotten)
+                        await asyncio.wrap_future(settled)
                 raise
             finally:
                 _current_unit.reset(token)
@@ -423,16 +498,27 @@ class DurableRun:
         finally:
             self._settled(unit, failed=failed)
 
-    def run(self, unit: Unit, call: Callable[[], Any]) -> Any:
+    def run(
+        self,
+        unit: Unit,
+        call: Callable[[], Any],
+        *,
+        failure: Callable[[Exception], bytes | None] | None = None,
+    ) -> Any:
         failed = True
         try:
             replay = self._before(unit)
             if replay is _REENTER:
-                token = _current_unit.set(unit)
+                token, replays = _current_unit.set(unit), _replaying.set(True)
                 try:
                     payload = call()
                     self._raise_swallowed_stop(unit)
+                    self._reentered(unit)
+                except Exception:
+                    self._reentered(unit)
+                    raise
                 finally:
+                    _replaying.reset(replays)
                     _current_unit.reset(token)
                 self.counts.replayed += 1
                 failed = False
@@ -456,9 +542,9 @@ class DurableRun:
                 self._raise_swallowed_stop(unit)
             except Exception as error:
                 if unit.effectful and error is not self._stopped:
-                    forgotten = self._forget(unit)
+                    settled = self._failed(unit, error, failure)
                     if not unit.batched:
-                        forgotten.result()
+                        settled.result()
                 raise
             finally:
                 _current_unit.reset(token)

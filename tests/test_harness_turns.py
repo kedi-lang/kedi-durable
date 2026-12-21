@@ -63,6 +63,16 @@ def test_a_turn_killed_inside_a_call_is_sent_again_and_its_finished_call_replays
     assert [e["tool"] for e in harness.effects() if e["tool"] == "a"] == ["a"]
 
 
+def test_a_call_that_failed_in_a_finished_turn_makes_its_writes_again(harness: Harness) -> None:
+    """A procedure appends to an outer list, then fails; the bridge's model reads the error and
+    the turn goes on to its answer. A probe saw the append lost on resume, and no error."""
+    crashed = harness.run("jsonrpc", "bridge_failing_note", MODE="agent", CRASH="fruit")
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run("jsonrpc", "bridge_failing_note", MODE="agent", PHASE="resume")
+    assert resumed.outcome.get("result") == '["a"] / fig-Oslo-resume', resumed.outcome
+    assert [e["phase"] for e in harness.effects() if e["tool"] in ("a", "step_a")] == ["run"] * 2
+
+
 def test_an_approval_and_a_hook_inside_a_turn_replay_with_it(harness: Harness) -> None:
     """Inside the first turn Kedi asks an approval handler and runs a pre_tool_use hook before the
     tool files its report. They are part of the turn: on resume none of them runs again."""

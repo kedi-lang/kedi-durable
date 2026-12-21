@@ -128,8 +128,9 @@ def _fold(rows: list[tuple[str, str]]) -> dict[str, dict[str, Any]]:
 
 
 def run_directory(journal: Path, run_id: str) -> Path:
-    """Where a run keeps its artifacts: beside the journal, in a directory named for the run."""
-    name = run_id if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", run_id) else None
-    if name is None:
-        name = "run-" + hashlib.sha256(run_id.encode()).hexdigest()[:16]
-    return journal.parent / f"{journal.stem}-artifacts" / name
+    """Where a run keeps its artifacts: beside the journal, in a directory of the run's own. A
+    run id is told by its hash as well as its text: a disk may take ``Job`` and ``job`` for one
+    name, and an id need not be a file name at all. So is a journal, by its whole file name."""
+    text = re.sub(r"[^A-Za-z0-9._-]+", "-", run_id).strip(".-")[:48]
+    name = f"{text or 'run'}-{hashlib.sha256(run_id.encode()).hexdigest()[:12]}"
+    return journal.parent / f"{journal.name}-artifacts" / name

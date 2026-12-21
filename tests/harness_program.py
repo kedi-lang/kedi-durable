@@ -163,6 +163,14 @@ def report_saved(after: str = "") -> str:
     return str((STATE / "work" / "report.txt").exists()).lower()
 
 
+def refuse_a(x: str) -> str:
+    """Fails for ``a`` with an error the model reads, after an effect the tests count."""
+    log("effect", tool=f"step_{x}")
+    if x == "a":
+        raise LookupError("no a here; try another word")
+    return x
+
+
 def counted(name: str) -> str:
     """A Python effect the tests count."""
     log("effect", tool=name)
@@ -487,6 +495,32 @@ SOURCES = {
 
 
 SOURCES["artifact_file"] = SOURCES["artifact"].replace("store: memory", "store: file")
+
+# A procedure tool writes to an outer list for ``a``, then fails; the model reads the error and
+# goes on. The list is read only after the crash.
+SOURCES["failing_note"] = (
+    "```\nfrom harness_tools import counted, refuse_a\n```\n~Weather(summary: str, temp: int)\n"
+    "[log: list[str]] = `[]`\n@note(x: str) -> str:\n  > tool:\n      risk: read_only\n"
+    "  `log.append(counted(x)) if x == 'a' else None`\n  `refuse_a(x)`\n  = noted\n"
+    "> use: note\n[w: Weather] << Note the words a and b\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, log)[1]`> / <b>\n"
+)
+SOURCES["bridge_failing_note"] = SOURCES["failing_note"].replace(
+    "> use: note", "> history: enabled\n> use: note"
+)
+# Python changes values the prelude defines: directly, and through a function that calls another.
+SOURCES["prelude_values"] = (
+    "```\nNOTES = []\nCOUNT = 0\ndef bump(x):\n    global COUNT\n    COUNT += 1\n"
+    "    NOTES.append(x + str(COUNT))\n    return x\ndef twice(x):\n    return bump(bump(x))\n```\n"
+    "`NOTES.append('direct')`\n[p: str] = `twice('p')`\n[a] << Say hi, <p>\n"
+    "[b] << Name a fruit for Oslo, after <a>\n= <`(b, NOTES, COUNT)[1:]`> / <b>\n"
+)
+# The same, by Python in a procedure that Python calls: only the outer line replays.
+SOURCES["prelude_inner"] = (
+    "```\nNOTES = []\n```\n@keep(x: str) -> str:\n  `NOTES.append(x)`\n  = <x>\n"
+    "[p: str] = `keep('p')`\n[a] << Say hi, <p>\n"
+    "[b] << Name a fruit for Oslo, after <a>\n= <`(b, NOTES)[1]`> / <b>\n"
+)
 
 _ARTIFACTS = (
     "```\nfrom harness_tools import big_lookup, big_stream\n```\n~Weather(summary: str, temp: int)\n"

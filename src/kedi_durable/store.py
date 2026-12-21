@@ -78,7 +78,7 @@ class RunInUse(JournalError):
 @dataclass(frozen=True)
 class RecordedUnit:
     kind: str  # "model", "tool" or "python"
-    status: str  # "started" (began, and has no outcome yet) or "done"
+    status: str  # "started" (began, and has no outcome yet), "done", or "failed" (it raised)
     digest: str
     payload: str | bytes | None  # a model response's JSON text; pickled Python values
     label: str
