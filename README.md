@@ -38,7 +38,11 @@ pass `journal=` (or `--journal`).
   body. Each one is recorded once it finishes. A tool's start is recorded before its body runs.
 - **Hook events** whose chain has handlers (`> hooks:`, handlers registered from Python, and
   `> guards:` judges) are units: a resume replays what they decided (a denial, an edited prompt
-  or arguments) without running them again.
+  or arguments) without running them again. A chain the run died in runs again on resume,
+  whatever `interrupted_tools` says: it is Kedi's step, not a tool. A handler with effects of its
+  own outside Kedi makes them again then. Not yet for `pre_tool_use`: it runs inside its tool's
+  call, so a run killed there meets the tool's `interrupted_tools` policy, as if the tool had
+  started.
 - **JSON-RPC bridges and Codex:** each turn (a bridge's `run` request, a Codex turn) is a unit, as a whole: its answer, the Kedi
   tools it called, and what it did in Kedi (budget admissions, usage reports, in order). A
   resume replays it without the harness and does those again, and the conversation's next turn
@@ -53,7 +57,8 @@ pass `journal=` (or `--journal`).
   is Kedi's transcript; a bridge that keeps its own session state is not tested yet.
 - **Approvals** a handler decides (a Python handler, a judge, the CLI's question) are units: a
   resume replays the decision without asking again. An answer that allowed a tool for the rest
-  of the run still holds after a resume.
+  of the run still holds after a resume. A decision the run died in is asked again, as a hook
+  chain is.
 - **Tool calls** record their value, or the error the model read in its place (a `LookupError`
   the model can correct), and how many attempts they made. A replayed call charges those attempts
   against `tool_attempt_limit`, as a replayed request counts against `request_limit`.

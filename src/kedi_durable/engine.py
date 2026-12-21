@@ -75,7 +75,7 @@ class Unit:
     key: str
     digest: str
     label: str  # what a person reads in a warning, e.g. "tool lookup({"city": "Ankara"})"
-    effectful: bool  # its start is recorded before it runs (a tool, Python)
+    effectful: bool  # its start is recorded before it runs (a tool, Python, a harness turn)
     slot: tuple[str, str] | None = None  # (kind, site) while counted by occurrence
     occurrence: int | None = None
     risk: str | None = None  # a tool's declared risk, when Kedi passes it

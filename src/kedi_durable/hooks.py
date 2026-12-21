@@ -386,9 +386,7 @@ class DurableHook:
             "arguments": to_jsonable_python(call.arguments, fallback=str),
             "risk": call.risk,
         }
-        return run.name(
-            "approval", digest_of(subject), f"approval of {call.tool}", site=site, effectful=True
-        )
+        return run.name("approval", digest_of(subject), f"approval of {call.tool}", site=site)
 
     def approval(self, call: Any, decide: Any) -> Any:
         """A decision of a dynamic approval handler: asked once, replayed after."""
@@ -431,7 +429,6 @@ class DurableHook:
             digest_of({"event": event.event, **subject}),
             f"{event.event} hooks",
             site=site,
-            effectful=True,
         )
 
     def hook_event(self, event: Any, run_chain: Any) -> Any:

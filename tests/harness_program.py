@@ -82,6 +82,7 @@ def approve(request: Any) -> Any:
     from kedi.agent_adapter.approvals.policy import ApprovalDecision
 
     log("effect", tool="approve")
+    crash_at("in_approval")
     return ApprovalDecision.allow(reason="checked")
 
 
@@ -112,6 +113,7 @@ def after_tool(event: Any) -> None:
 def note_prompt(request: Any) -> None:
     """A user_prompt_submit hook with an effect the tests count."""
     log("effect", tool="prompt_hook")
+    crash_at("in_hook")
 
 
 def city_upper(request: Any) -> Any:

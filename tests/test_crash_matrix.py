@@ -291,6 +291,29 @@ def test_an_approval_handlers_decision_replays_and_is_not_asked_again(
 
 
 @pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
+@pytest.mark.parametrize(
+    ("variant", "crash", "handler", "tool", "result"),
+    [
+        ("approval_allowed", "in_approval", "approve", "file_report", "fig-Oslo-resume / "
+         "report saved: true"),
+        ("hooked", "in_hook", "prompt_hook", "lookup", "21 / fig-Oslo-resume"),
+    ],
+)
+def test_a_run_killed_inside_a_handler_asks_it_again_even_under_ask(
+    harness: Harness, adapter: str, variant: str, crash: str, handler: str, tool: str, result: str
+) -> None:
+    """An approval handler or a user_prompt_submit hook is Kedi's step, not a tool. A run killed
+    inside one resumes under `ask` with no terminal: the handler runs again, and the tool once."""
+    crashed = harness.run(adapter, variant, CRASH=crash)
+    assert crashed.returncode == 17
+    resumed = harness.run(adapter, variant, PHASE="resume", POLICY="ask")
+    assert resumed.outcome.get("result") == result, resumed.outcome
+    effects = [(e["phase"], e["tool"]) for e in harness.effects()]
+    assert ("run", handler) in effects and ("resume", handler) in effects, effects
+    assert [e for e in effects if e[1] == tool] == [("resume", tool)], effects
+
+
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
 def test_hook_results_replay_and_their_handlers_do_not_run_again(
     harness: Harness, adapter: str
 ) -> None:
