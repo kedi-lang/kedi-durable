@@ -72,6 +72,10 @@ pass `journal=` (or `--journal`).
 - **Why:** Python that ran again while the units around it replayed could leave the world in a
   state no uninterrupted run reaches. A statement that empties a work folder, followed by an
   agent's tool that files a report there, ended a resumed run with no report and no error.
+- **Also crash-tested:** MCP server tools, a skill the agent reads (`read_skill`), answers that
+  `> retries:` sent back and their corrections, requests with attached media (`<<image>>`), and
+  history processors. A history processor, a Kedi procedure or a Python function, runs before
+  every request, replayed or not, and returns the live messages: its Python is not recorded.
 - **Values** of Python and tool results are pickled, so they replay as the same objects. The
   program's own classes and functions (a `~Type`, a class from the prelude) are written by name
   and looked up in the program again. A value pickle cannot write (a generator, an open
@@ -142,8 +146,12 @@ Python start is on disk before it runs).
 
 Refused with an error before the first request:
 - **Programs** that use a `> session`, a `Stream[...]` output, an `Audio` output,
-  `early_fields: enabled`, `realtime: enabled`, a `> subagent:`, a `> task`, or a tool capture
-  (`[x @tool]`), whose result would replay without its type.
+  `early_fields: enabled`, `realtime: enabled`, a `> subagent:`, a `> task`, a tool capture
+  (`[x @tool]`), whose result would replay without its type, or native compaction
+  (`compaction_mode: native`), whose provider requests no record holds.
+- **A `> auto:` procedure not generated yet:** Kedi generates it, and runs its generated tests,
+  outside the run's records. Run the program once without durability; once generated and
+  validated, the procedure is ordinary Kedi code read from `.cache.kedi`.
 - The check reads the program and every `.kedi` module it imports. A module it cannot find stops
   the run.
 - **Default adapters** other than `pydantic` and `langchain`.
@@ -154,6 +162,13 @@ Refused when they start inside a durable run:
 
 Refused when it happens:
 - **A Codex turn with code mode**, whose submissions are kept outside its answer.
+- **A code mode cell on Pydantic AI** that calls a tool: Pydantic AI calls a cell's tools through
+  the agent, each with a new id, so they cannot be recorded inside the cell. On LangChain a cell
+  is one tool call: recorded and replayed whole, and a run killed inside it meets
+  `interrupted_tools`.
+- **A subagent a Python capability contributes** (no source line names it): its first request
+  runs inside the `delegate_task` call, which is not a Kedi procedure, and stops the run before
+  it is sent. The `> workflow:` modes need such children too.
 - **A Kedi procedure a harness calls inside its turn.** The turn replays whole, so what
   the procedure writes to the program would be lost on resume.
 - **Two units from the same statement at the same time** (`ConcurrentRepeat`), because their

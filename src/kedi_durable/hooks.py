@@ -23,7 +23,7 @@ from pydantic_ai.messages import ModelResponse
 from pydantic_core import to_jsonable_python
 
 from . import codec
-from .engine import Divergence, DurableError, DurableRun
+from .engine import Divergence, DurableError, DurableRun, current_unit
 from .naming import call_path, canonical_langchain_messages, canonical_pydantic_messages, digest_of
 
 _RESPONSE = TypeAdapter(ModelResponse)
@@ -300,6 +300,16 @@ class DurableHook:
             raise DurableError(
                 f"the direct-mode @ call to {call.name} is not durable yet: its result would "
                 "replay without its type; run the program without durability"
+            )
+        outer = current_unit()
+        if outer is not None and outer.label.startswith("tool execute_code("):
+            # Pydantic AI's code mode calls a cell's tools through the agent, and gives each a
+            # new id: they cannot be recorded inside the cell yet. LangChain's cell is one tool.
+            raise run.stop(
+                DurableError(
+                    f"code mode on Pydantic AI is not durable yet: a cell called {call.name}; run "
+                    "the program without durability, or on LangChain"
+                )
             )
         args = to_jsonable_python(call.args)
         return run.name(

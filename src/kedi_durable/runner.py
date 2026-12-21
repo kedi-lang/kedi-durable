@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ._version import __version__
 from .engine import DivergenceMode, DurableError, DurableRun, InterruptedTools, UnitCounts
@@ -60,6 +60,10 @@ _NOT_DURABLE_SOURCE = (
     (re.compile(r"^[ \t]*> task\b", re.MULTILINE), "a `> task`"),
     (re.compile(r"\[[A-Za-z_]\w*[ \t]+@[A-Za-z_]"), "a tool capture (`[x @tool]`)"),
     (re.compile(r":[ \t]*Audio[ \t]*\]"), "an `Audio` output"),
+    (
+        re.compile(r"^[ \t]*compaction_mode:[ \t]*native\b", re.MULTILINE),
+        "native compaction (`compaction_mode: native`), whose provider requests no record holds",
+    ),
 )
 
 
@@ -81,6 +85,26 @@ def _release(store: Journal, before: RunInfo) -> None:
     store.release_run(
         before.run_id, status=before.status, result=before.result, error=before.error
     ).result()
+
+
+def refuse_generation(path: Path) -> None:
+    """Stop before the first request when a `> auto:` procedure is not generated yet: Kedi
+    generates it, and runs its generated tests, outside the run's records. A generated and
+    validated procedure is ordinary Kedi code, read from the program's ``.cache.kedi``."""
+    from kedi.codegen.manager import CodegenManager
+    from kedi.lang.parser import parse_program
+
+    program = parse_program(path.read_text(encoding="utf-8"), source_path=str(path))
+    cache = CodegenManager(cast(Any, None))  # reads the cache only; no agent asked
+    for procedure in program.procedures:
+        if (procedure.auto_spec or procedure.ai_prompt) and not cache.is_cached(
+            path, procedure.name
+        ):
+            raise DurableError(
+                f"{path.name}: the `> auto:` procedure {procedure.name} is not generated yet, "
+                "and a durable run cannot record its generation; run the program once without "
+                "durability to generate it, then run it durably"
+            )
 
 
 def versions(adapter: str) -> dict[str, str]:
@@ -187,6 +211,7 @@ def _run(
     files = program_files(path)
     for file in files:
         refuse_unsupported(file, [file.read_text(encoding="utf-8")])
+    refuse_generation(path)
     texts = [p.read_text(encoding="utf-8") for p in files]
     digest = program_digest(*texts)
     settings = {

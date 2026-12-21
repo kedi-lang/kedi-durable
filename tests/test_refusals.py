@@ -21,6 +21,7 @@ from kedi_durable.store import Journal
         ("> task [t]: helper:\n  Look it up.\n", "> task"),
         ("> use: get_weather\n>> The forecast is [weather @get_weather].\n", "tool capture"),
         ("[speech: Audio] << Say hello\n= <speech>\n", "Audio"),
+        ("> history:\n    enabled: true\n    compaction_mode: native\n", "native compaction"),
     ],
 )
 def test_programs_using_what_is_not_durable_are_refused_before_any_request(
@@ -139,3 +140,22 @@ def test_a_resume_with_other_package_versions_stops_unless_lenient(
     monkeypatch.setattr(runner, "versions", lambda adapter: real)
     with pytest.raises(runner.RunChanged, match=r"kedi unknown \(now "):
         run(program, run_id="old", journal=journal)
+
+
+def test_an_auto_procedure_runs_durably_only_once_generated(tmp_path: Path) -> None:
+    """Kedi generates a `> auto:` procedure outside the run's records, so a run that would
+    generate one stops first; once it is generated and validated, it is ordinary code."""
+    from kedi.codegen.manager import CodegenManager
+    from kedi.codegen.mock_agents import MockPassingAgent
+
+    program = tmp_path / "p.kedi"
+    program.write_text(
+        "@echo(x: str) -> str:\n  > auto:\n    Return x unchanged.\n= <`echo('a')`>\n"
+    )
+    journal = tmp_path / "j.sqlite"
+    with pytest.raises(DurableError, match="the `> auto:` procedure echo is not generated yet"):
+        run(program, run_id="r", journal=journal)
+    CodegenManager(MockPassingAgent()).write_cache(
+        program, "echo", "", "@echo(x: str) -> str:\n  = <x>\n", validated=True
+    )
+    assert run(program, run_id="r", journal=journal).result == "a"

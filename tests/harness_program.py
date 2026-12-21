@@ -15,6 +15,7 @@ what ran twice. Output: one line, ``OUTCOME {json}``.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -176,6 +177,58 @@ SOURCES = {
     "base": (
         TOOLS + "~Weather(summary: str, temp: int)\n> history: enabled\n> use: lookup\n"
         "[a] << Say hi\n[w: Weather] << Weather in Ankara?\n= <a> / <`w.summary`> / <`w.temp`>\n"
+    ),
+    # An answer that does not validate goes back to the model once.
+    "retries": (
+        TOOLS + "~Weather(summary: str, temp: int)\n> retries: 1\n> use: lookup\n"
+        "[w: Weather] << Weather badly for Ankara?\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
+    ),
+    # An image attached to a request by reference.
+    "media": (
+        '> import: media\n[cat: Image] = `image("cat.png")`\n[d] << Say hi to <<cat>>\n'
+        "[b] << Name a fruit for Oslo, after <d>\n= <d> / <b>\n"
+    ),
+    # A one-file skill the agent reads.
+    "skills": (
+        "~Weather(summary: str, temp: int)\n> skills:\n    enabled: true\n"
+        "    include_registry: false\n[w: Weather] << Weather via skill for Ankara?\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
+    ),
+    # A subagent a Python capability contributes, which no source line names.
+    "capability_subagent": (
+        "```\nfrom harness_tools import reader\n```\n~Weather(summary: str, temp: int)\n"
+        "> use: reader\n[w: Weather] << Delegate the weather for Ankara\n= <`w.temp`>\n"
+    ),
+    # A history processor, a Kedi procedure, before every request.
+    "history_processor": (
+        TOOLS + "@keep_recent(ctx: Any) -> list[Any]:\n    = `ctx.keep_recent_groups(1)`\n"
+        "~Weather(summary: str, temp: int)\n> history:\n    enabled: true\n"
+        "    processor: `keep_recent`\n> use: lookup\n[a] << Say hi\n"
+        "[w: Weather] << Weather in Ankara?\n[b] << Name a fruit for Oslo, after <`w.temp`>\n"
+        "= <a> / <`w.temp`> / <b>\n"
+    ),
+    # The same processor as a Python function.
+    "history_processor_python": (
+        "```\nfrom harness_tools import lookup\n\n\ndef keep_recent(ctx):\n"
+        "    return ctx.keep_recent_groups(1)\n```\n"
+        "~Weather(summary: str, temp: int)\n> history:\n    enabled: true\n"
+        "    processor: `keep_recent`\n> use: lookup\n[a] << Say hi\n"
+        "[w: Weather] << Weather in Ankara?\n[b] << Name a fruit for Oslo, after <`w.temp`>\n"
+        "= <a> / <`w.temp`> / <b>\n"
+    ),
+    # An MCP server's tool.
+    "mcp": (
+        "```\nfrom harness_tools import MCP_COMMAND, MCP_ARGS\n```\n"
+        "~Weather(summary: str, temp: int)\n> approval: allow\n> mcp:\n    command: `MCP_COMMAND`\n"
+        "    args: `MCP_ARGS`\n[w: Weather] << Weather via forecast for Ankara?\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
+    ),
+    # Code mode: the model calls lookup from an execute_code cell.
+    "codemode": (
+        TOOLS + "~Weather(summary: str, temp: int)\n> codemode:\n    preload_tools: lookup\n"
+        "> approval: allow\n> use: lookup\n[w: Weather] << Weather via code for Ankara?\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
     ),
     "base_allow": (
         TOOLS
@@ -403,6 +456,8 @@ MODULES = {
 
 
 def reply_kind(user_text: str, has_tool_return: bool) -> str:
+    if "structured output does not match" in user_text:
+        return "final"  # LangChain sends an answer that did not validate back as a user message
     if "Subject:" in user_text:
         return "judge"
     if "fruit" in user_text:
@@ -414,7 +469,25 @@ def reply_kind(user_text: str, has_tool_return: bool) -> str:
     return "final" if has_tool_return else "tool_call"
 
 
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+
+def _reader() -> Any:
+    from kedi import Capability
+    from kedi.agent_profile.definitions import ProfileDefinition, ProfileSystemMember
+
+    child = ProfileDefinition(name="child", members=(ProfileSystemMember(plain_value="Read."),))
+    return Capability(name="reader", subagents={"child": child})
+
+
+reader = _reader()
+MCP_COMMAND = sys.executable
+MCP_ARGS = [str(Path(__file__).with_name("mcp_server.py")), str(STATE / "events.jsonl")]
+
+
 def tool_for(user_text: str) -> str:
+    if "forecast" in user_text:
+        return "forecast"
     if "retry_once" in user_text:
         return "retry_once"
     if "flaky" in user_text:
@@ -431,6 +504,12 @@ def tool_args(user_text: str) -> dict[str, str]:
 
 
 def tool_calls(user_text: str) -> list[tuple[str, dict[str, str]]]:
+    if "Delegate" in user_text:
+        return [("delegate_task", {"subagent": "child", "task": "Say hi"})]
+    if "via skill" in user_text:
+        return [("read_skill", {"skill_name": "weather"})]
+    if "via code" in user_text:
+        return [("execute_code", {"code": 'await lookup(city="Ankara")'})]
     if "words a and b" in user_text:
         return [("note", {"x": "a"}), ("note", {"x": "b"})]
     return [(tool_for(user_text), tool_args(user_text))]
@@ -484,6 +563,17 @@ def on_request(kind: str, user_text: str) -> None:
         if VARIANT == "map_loop":
             time.sleep(0.4)  # the Oslo request, in flight too, finishes and is recorded first
         crash_at("loop_second")
+
+
+def weather(user_text: str) -> dict[str, Any]:
+    """The typed weather answer; for a prompt that asks "badly", the run's first one misses a
+    field, so Kedi sends it back (`> retries:`)."""
+    marker = STATE / "invalid-once"
+    if "badly" in user_text and not marker.exists():
+        marker.write_text("1")
+        log("invalid")
+        return {"summary": "sunny"}
+    return {"summary": "sunny", "temp": 21}
 
 
 def fruit_for(user_text: str) -> str:
@@ -573,14 +663,12 @@ def pydantic_adapter() -> Any:
         if MODE == "direct" and kind == "tool_call":
             # Direct mode has no tools: the typed answer comes back as JSON text.
             log("request", reply="final", text=user_text[:40])
-            return ModelResponse(parts=[TextPart('{"summary": "sunny", "temp": 21}')])
+            return ModelResponse(parts=[TextPart(json.dumps(weather(user_text)))])
         if kind == "tool_call":
             return ModelResponse(
                 parts=[ToolCallPart(name, args) for name, args in tool_calls(user_text)]
             )
-        return ModelResponse(
-            parts=[ToolCallPart(info.output_tools[0].name, {"summary": "sunny", "temp": 21})]
-        )
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, weather(user_text))])
 
     return PydanticAdapter(FunctionModel(model), name="kedi-durable-harness")
 
@@ -615,7 +703,18 @@ def langchain_adapter() -> Any:
             user_text = str(messages[last_human].content)
             tool_return = any(
                 isinstance(m, ToolMessage)
-                and m.name in ("lookup", "record", "file_report", "note", "flaky", "retry_once")
+                and m.name
+                in (
+                    "lookup",
+                    "record",
+                    "file_report",
+                    "note",
+                    "flaky",
+                    "retry_once",
+                    "execute_code",
+                    "forecast",
+                    "read_skill",
+                )
                 for m in messages[last_human + 1 :]
             )
             kind = reply_kind(user_text, tool_return)
@@ -631,6 +730,12 @@ def langchain_adapter() -> Any:
                 "search_artifacts",
                 "release_artifact",
                 "run_artifact_code",
+                "search_tools",
+                "get_tool_schema",
+                "execute_code",
+                "forecast",
+                "list_skills",
+                "read_skill",
             )
             outputs = [n for n in self.names if n not in internal]
             if kind == "record_two":
@@ -653,7 +758,7 @@ def langchain_adapter() -> Any:
             elif kind == "tool_call" and MODE == "direct":
                 # Direct mode has no tools: the typed answer comes back as JSON text.
                 log("request", reply="final", text=user_text[:40])
-                reply = AIMessage('{"summary": "sunny", "temp": 21}')
+                reply = AIMessage(json.dumps(weather(user_text)))
             elif kind == "tool_call":
                 reply = AIMessage(
                     "",
@@ -666,9 +771,7 @@ def langchain_adapter() -> Any:
             else:
                 reply = AIMessage(
                     "",
-                    tool_calls=[
-                        {"name": outputs[0], "args": {"summary": "sunny", "temp": 21}, "id": "c2"}
-                    ],
+                    tool_calls=[{"name": outputs[0], "args": weather(user_text), "id": "c2"}],
                 )
             return ChatResult(generations=[ChatGeneration(message=reply)])
 
@@ -685,6 +788,15 @@ def main() -> None:
     sys.modules["harness_tools"] = sys.modules[
         "__main__"
     ]  # the program's Python block imports the tools
+    if VARIANT == "media":
+        os.chdir(STATE)  # media paths stay inside the working directory
+        (STATE / "cat.png").write_bytes(base64.b64decode(PNG))
+    if VARIANT == "skills":
+        skill = STATE / ".agents" / "skills" / "weather" / "SKILL.md"
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        skill.write_text(
+            "---\nname: weather\ndescription: How to report weather.\n---\nSay sunny.\n"
+        )
     program = STATE / f"{RUN_ID}.kedi"
     program.write_text(SOURCES[VARIANT])
     for name, text in MODULES.get(VARIANT, {}).items():
