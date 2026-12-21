@@ -19,13 +19,13 @@ import socket
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SCHEMA = """
 CREATE TABLE runs (
@@ -54,7 +54,16 @@ CREATE TABLE units (
     updated_at REAL NOT NULL,
     PRIMARY KEY (run_id, key)
 );
+CREATE TABLE inventories (
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    seq INTEGER NOT NULL,
+    session TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq, session)
+);
 """
+"""``inventories`` holds what an artifact inventory became by a finished unit, written with that
+unit's record (its ``seq``): its records, and the history events since its previous row."""
 
 
 class JournalError(RuntimeError):
@@ -303,7 +312,15 @@ class Journal:
 
     # Units ----------------------------------------------------------------------------------
 
-    def put_unit(self, run_id: str, key: str, unit: RecordedUnit) -> Future[None]:
+    def put_unit(
+        self,
+        run_id: str,
+        key: str,
+        unit: RecordedUnit,
+        inventories: Sequence[tuple[str, str]] = (),
+    ) -> Future[None]:
+        """Record ``unit``, and in the same transaction the artifact inventories it leaves
+        (``(session, state)``): on disk both are there, or neither."""
         now = time.time()
 
         def op(db: sqlite3.Connection) -> None:
@@ -321,8 +338,25 @@ class Journal:
                     now,
                 ),
             )
+            db.executemany(
+                "INSERT OR REPLACE INTO inventories VALUES (?, ?, ?, ?)",
+                [(run_id, unit.seq, session, state) for session, state in inventories],
+            )
 
         return self.submit(op)
+
+    def inventories(self, run_id: str) -> list[tuple[str, str]]:
+        """A run's artifact inventory rows, ``(session, state)``, in the order they were made."""
+
+        def op(db: sqlite3.Connection) -> list[tuple[str, str]]:
+            return list(
+                db.execute(
+                    "SELECT session, state FROM inventories WHERE run_id = ? ORDER BY seq, session",
+                    (run_id,),
+                )
+            )
+
+        return self.submit(op).result()
 
     def delete_unit(self, run_id: str, key: str) -> Future[None]:
         def op(db: sqlite3.Connection) -> None:

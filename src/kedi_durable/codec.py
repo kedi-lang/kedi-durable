@@ -25,6 +25,7 @@ from itertools import compress
 from types import BuiltinFunctionType, FunctionType, MappingProxyType, MethodType, ModuleType
 from typing import Any
 
+from kedi.artifacts.models import ArtifactHandle
 from kedi.promise import KediPromise, force
 
 from .engine import DurableError
@@ -87,6 +88,42 @@ def _same(value: Any) -> Any:
     return value
 
 
+def _inventory_session(handle: Any) -> str:
+    """The session of the run's inventory that holds ``handle``'s artifact."""
+    from .seam import active_run
+
+    run = active_run()
+    session = run.artifacts.session_of(handle.manager) if run and run.artifacts else None
+    if session is None:
+        raise Unrecordable(
+            f"the artifact {handle.ref.ref_id} is in an inventory this durable run does not keep"
+        )
+    return session
+
+
+def _artifact(session: str, ref_id: str) -> Any:
+    """What a pickle holds in place of an artifact handle: the same artifact, in the inventory
+    the run reopened."""
+    from .seam import active_run
+
+    run = active_run()
+    manager = run.artifacts.manager(session) if run and run.artifacts else None
+    if manager is None:
+        raise Unrecordable(
+            f"a recorded value holds the artifact {ref_id} of the inventory {session}, which "
+            "this attempt has not opened"
+        )
+    from kedi.artifacts.errors import ArtifactNotFoundError
+
+    try:
+        return manager.handle(ref_id)
+    except ArtifactNotFoundError as error:
+        raise Unrecordable(
+            f"a recorded value holds the artifact {ref_id}, which the run's inventory {session} "
+            "does not hold"
+        ) from error
+
+
 def _read_only(mapping: dict[Any, Any]) -> Any:
     """A read-only view of ``mapping``, which pickle cannot write as it is (Kedi hands hooks and
     approval handlers their arguments so)."""
@@ -135,6 +172,8 @@ class _Naming:
         # calls this only for what is neither, so copying a list of 100,000 numbers stays in C.
         if isinstance(obj, (type, FunctionType)):
             return self._by_name(obj)
+        if isinstance(obj, ArtifactHandle):
+            return _artifact, (_inventory_session(obj), obj.ref.ref_id)
         if type(obj) is MappingProxyType:
             return _read_only, (dict(obj),)
         if isinstance(obj, KediPromise):

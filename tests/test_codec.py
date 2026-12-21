@@ -295,3 +295,43 @@ def test_a_copy_is_the_same_in_processes_with_another_hash_seed() -> None:
     assert len(seen) == 1, seen
     assert not codec._holds_set([1, "a", (2.0, None)]) and codec._holds_set([{"a", "b"}])
     assert not codec._holds_set([set(), {"only"}, frozenset()])  # no order to differ
+
+
+def test_an_artifact_handle_is_recorded_as_its_inventory_and_id(tmp_path: Any) -> None:
+    """A handle in a recorded value is written as the run's inventory session and the
+    artifact's id, and loads bound to the inventory the run opened. A handle to an inventory the
+    run does not keep cannot be recorded."""
+    from kedi import _durability
+    from kedi.artifacts.manager import ArtifactManager
+    from kedi.artifacts.policy import ArtifactPolicy
+
+    from kedi_durable import seam
+    from kedi_durable.engine import DurableRun
+    from kedi_durable.inventories import Inventories
+    from kedi_durable.store import Journal
+
+    policy = ArtifactPolicy(threshold_bytes=1)
+    runtime = Runtime({})
+    with Journal(tmp_path / "journal.sqlite", fullfsync=False) as journal:
+        run = DurableRun(journal, "r1", {}, lambda: "", artifacts=Inventories(tmp_path / "a", []))
+        seam.activate(run)
+        _durability._install(DurableHook(seam.active_run))
+        try:
+            manager = ArtifactManager()
+            handle = manager.artifactize("a long value", policy=policy)
+            loaded = codec.loads(codec.dumps({"h": handle}, runtime, what="a test"), runtime)["h"]
+            assert loaded.manager is manager and loaded.ref == handle.ref
+            assert loaded.get_value() == "a long value"
+            missing = codec.dumps(handle, runtime, what="a test").replace(
+                b"artifact_1", b"artifact_9"
+            )
+            with pytest.raises(codec.Unrecordable, match="does not hold"):
+                codec.loads(missing, runtime)
+            outside = ArtifactManager(session_id="its own")
+            with pytest.raises(codec.Unrecordable, match="does not keep"):
+                codec.dumps(outside.artifactize("a long value", policy=policy), runtime, what="x")
+            outside.close()
+            manager.close()
+        finally:
+            _durability._uninstall()
+            seam.deactivate(run)

@@ -112,6 +112,7 @@ class DurableRun:
     _queued: Future[None] | None = None  # the last record nothing waits for
     _stopped: DurableError | None = None  # why a strict run stopped; no unit runs after it
     _parents: set[str] = field(default_factory=set)  # keys of units that have units inside
+    artifacts: Any = None  # the run's artifact inventories (inventories.Inventories), if any
 
     def __post_init__(self) -> None:
         self._seq = max((unit.seq for unit in self.recorded.values()), default=0) + 1
@@ -280,8 +281,10 @@ class DurableRun:
             record = RecordedUnit(unit.kind, status, unit.digest, payload, unit.label, self._seq)
             self._seq += 1
             self.recorded[unit.key] = record
+            # What the unit did to the artifact inventories goes to disk with its record.
+            changed = self.artifacts.changes() if status == "done" and self.artifacts else ()
             # Submitted under the lock: the journal commits records in the order of their seq.
-            future = self.journal.put_unit(self.run_id, unit.key, record)
+            future = self.journal.put_unit(self.run_id, unit.key, record, changed)
             if unit.batched:
                 self._queued = future
         if unit.batched:

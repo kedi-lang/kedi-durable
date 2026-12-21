@@ -24,6 +24,7 @@ from typing import Any, cast
 
 from ._version import __version__
 from .engine import DivergenceMode, DurableError, DurableRun, InterruptedTools, UnitCounts
+from .inventories import Inventories, run_directory
 from .naming import digest_of, program_digest
 from .seam import activate, attach, deactivate, detach, install
 from .store import Journal, RunInfo
@@ -303,6 +304,7 @@ def _run(
         interrupted_tools=policy,
         divergence=divergence,
         confirm=confirm,
+        artifacts=Inventories(run_directory(store.path, run_id), store.inventories(run_id)),
     )
     activate(durable)
     attach()

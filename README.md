@@ -78,6 +78,19 @@ pass `journal=` (or `--journal`).
   every request, replayed or not, and returns the live messages: its Python is not recorded. One
   whose output differs between attempts (a summary a model writes outside the program's
   requests) changes the requests it shapes, so a strict resume stops with `Divergence`.
+- **Artifacts:** a tool result over the `> artifacts:` threshold (100 KB by default) is kept
+  out of the conversation as an artifact, which the model reads with `read_artifact`. In a
+  durable run its file is written beside the journal (`.kedi/durable-artifacts/<run id>/`), whatever
+  the `store:` setting, and the inventory (each artifact's id, status, digest and policy, and its
+  history: made, read, released, expired, each tool result admitted) is recorded with the unit
+  that changed it, in the same commit. A resume opens the inventory as the run left it: the same
+  ids, creation times, provenance and history, so a live `read_artifact` after a resume finds
+  what the first attempt made, and an artifact released before the crash stays released. The
+  file of an artifact no record names (its unit never finished) is deleted, and the unit that
+  runs again makes it again under the same id. An artifact's time to live (an hour by default)
+  runs on the clock: resumed after it, the run finds the artifact expired. A tool result that is
+  no text or JSON data cannot be kept on disk, and stops the run. The files stay after the run
+  ends: delete the run's directory with its journal records.
 - **Values** of Python and tool results are pickled, so they replay as the same objects. The
   program's own classes and functions (a `~Type`, a class from the prelude) are written by name
   and looked up in the program again. A value pickle cannot write (a generator, an open
@@ -167,11 +180,8 @@ Refused when they start inside a durable run:
 
 Refused when it happens:
 - **A Codex turn with code mode**, whose submissions are kept outside its answer.
-- **A call that makes an artifact:** a tool result over the `> artifacts:` threshold (100 KB by
-  default), or a bridge turn whose Kedi tool made one. Kedi keeps the artifact in its session; a
-  replayed call would not make it again, so a live `read_artifact` after a resume would fail.
-  The run stops at that call: raise the threshold so the result stays in the conversation, or
-  run without durability.
+- **A harness turn whose Kedi tool made an artifact.** The turn is one unit: a turn the run
+  died in would lose the artifacts its finished calls made, so the turn stops the run.
 - **Code mode turned on from Python** (an adapter's `codemode=`): its first cell, before it runs.
   A cell's variables live in its sandbox, so a resume that replays one cell would leave them
   unset for the next.

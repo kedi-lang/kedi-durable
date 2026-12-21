@@ -132,6 +132,15 @@ def big_lookup(city: str) -> str:
     return f"{city}: sunny 21. " + "Long report line. " * 300
 
 
+@kedi.tool(risk=os.environ.get("TOOL_RISK", "read_only"))  # type: ignore[arg-type]
+def big_stream(city: str) -> Any:
+    """Look up the weather, with a long report streamed into an artifact."""
+    from kedi.artifacts import ArtifactStream
+
+    log("effect", tool="big_stream", city=city)
+    return ArtifactStream.text(iter([f"{city}: sunny 21. ", *["Long report line. "] * 300]))
+
+
 def reset_workdir() -> str:
     """Empty the work folder (a Python effect outside the program)."""
     log("effect", tool="reset_workdir")
@@ -466,6 +475,36 @@ SOURCES = {
 
 SOURCES["artifact_file"] = SOURCES["artifact"].replace("store: memory", "store: file")
 
+_ARTIFACTS = (
+    "```\nfrom harness_tools import big_lookup, big_stream\n```\n~Weather(summary: str, temp: int)\n"
+    "> artifacts:\n    store: memory\n    threshold: 1kb\n> approval: allow\n"
+    "> use:\n    big_lookup\n    big_stream\n"
+)
+# A long tool result becomes an artifact; after the crash the model reads it, live.
+SOURCES["artifact_read"] = _ARTIFACTS + (
+    "[w: Weather] << Weather via big_lookup for Ankara?\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n"
+    "[r] << Read the report tool_call_result_1\n= <`w.temp`> / <b> / <r>\n"
+)
+SOURCES["artifact_read_file"] = SOURCES["artifact_read"].replace("store: memory", "store: file")
+# Two long results from one model response: two artifacts, both read after the crash.
+SOURCES["artifact_two"] = _ARTIFACTS + (
+    "[w: Weather] << Weather via big_lookup for Ankara and Izmir?\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n"
+    "[r] << Read the report tool_call_result_1 and tool_call_result_2\n"
+    "= <`w.temp`> / <b> / <r>\n"
+)
+# The model releases the artifact before the crash (the statements wait for each other): after
+# it, the artifact stays released.
+SOURCES["artifact_release"] = _ARTIFACTS + (
+    "[w: Weather] << Weather via big_lookup for Ankara?\n"
+    "[x] << Release the report tool_call_result_1 after <`w.temp`>\n"
+    "[b] << Name a fruit for Oslo, after <x>\n"
+    "[r] << Read the report tool_call_result_1 after <b>\n= <`w.temp`> / <x> / <b> / <r>\n"
+)
+# The tool streams its long result into an artifact.
+SOURCES["artifact_stream"] = SOURCES["artifact_read"].replace("via big_lookup", "via big_stream")
+
 MODULES = {
     "imported": {
         "helpers.kedi": (
@@ -489,6 +528,10 @@ def reply_kind(user_text: str, has_tool_return: bool) -> str:
         return "hi"
     if "Record entries" in user_text:
         return "done" if has_tool_return else "record_two"
+    if "Read the report" in user_text:
+        return "quote" if has_tool_return else "read"
+    if "Release the report" in user_text:
+        return "released" if has_tool_return else "release"
     return "final" if has_tool_return else "tool_call"
 
 
@@ -508,7 +551,17 @@ MCP_COMMAND = sys.executable
 MCP_ARGS = [str(Path(__file__).with_name("mcp_server.py")), str(STATE / "events.jsonl")]
 
 
+def quote(returned: str) -> str:
+    """What the model says it read in its tool results."""
+    found = [city for city in ("Ankara", "Izmir") if f"{city}: sunny 21" in returned]
+    if found:
+        return "read " + "+".join(found)
+    return "unread: " + " ".join(returned.split())[:120]
+
+
 def tool_for(user_text: str) -> str:
+    if "big_stream" in user_text:
+        return "big_stream"
     if "big_lookup" in user_text:
         return "big_lookup"
     if "forecast" in user_text:
@@ -537,6 +590,12 @@ def tool_calls(user_text: str) -> list[tuple[str, dict[str, str]]]:
         return [("execute_code", {"code": 'await lookup(city="Ankara")'})]
     if "words a and b" in user_text:
         return [("note", {"x": "a"}), ("note", {"x": "b"})]
+    if "Ankara and Izmir" in user_text:
+        return [("big_lookup", {"city": "Ankara"}), ("big_lookup", {"city": "Izmir"})]
+    if "Read the report" in user_text or "Release the report" in user_text:
+        tool = "read_artifact" if "Read" in user_text else "release_artifact"
+        refs = [word for word in user_text.split() if word.startswith("tool_call_result_")]
+        return [(tool, {"ref_id": ref}) for ref in refs]
     return [(tool_for(user_text), tool_args(user_text))]
 
 
@@ -573,6 +632,8 @@ def on_request(kind: str, user_text: str) -> None:
         time.sleep(float(os.environ["SLOW"]))
     if kind == "fruit":
         crash_at("fruit")
+    if kind == "quote":
+        crash_at("quote")
     if kind == "fruit" and "parallel" in VARIANT and "raw invoke y" in site():
         time.sleep(0.4)  # site x finishes and is recorded; site y is in flight when the run dies
         crash_at("parallel_same_y")
@@ -664,6 +725,12 @@ def pydantic_adapter() -> Any:
         )
         kind = reply_kind(user_text, tool_return)
         on_request(kind, user_text)
+        returned = " ".join(
+            str(p.content)
+            for m in messages[last_user:]
+            for p in m.parts
+            if p.part_kind == "tool-return"
+        )
         if kind == "record_two":
             return ModelResponse(
                 parts=[
@@ -677,8 +744,14 @@ def pydantic_adapter() -> Any:
             if info.output_tools:
                 return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, verdict)])
             return ModelResponse(parts=[TextPart(json.dumps(verdict))])
-        if kind in ("hi", "fruit", "done"):
-            text = {"hi": "hi", "fruit": fruit_for(user_text), "done": "both recorded"}[kind]
+        if kind in ("hi", "fruit", "done", "quote", "released"):
+            text = {
+                "hi": "hi",
+                "fruit": fruit_for(user_text),
+                "done": "both recorded",
+                "quote": quote(returned),
+                "released": "released",
+            }[kind]
             if info.output_tools:
                 tool = info.output_tools[0]
                 schema = json.dumps(tool.parameters_json_schema)
@@ -689,7 +762,7 @@ def pydantic_adapter() -> Any:
             # Direct mode has no tools: the typed answer comes back as JSON text.
             log("request", reply="final", text=user_text[:40])
             return ModelResponse(parts=[TextPart(json.dumps(weather(user_text)))])
-        if kind == "tool_call":
+        if kind in ("tool_call", "read", "release"):
             return ModelResponse(
                 parts=[ToolCallPart(name, args) for name, args in tool_calls(user_text)]
             )
@@ -742,8 +815,14 @@ def langchain_adapter() -> Any:
                     "forecast",
                     "read_skill",
                     "big_lookup",
+                    "big_stream",
+                    "read_artifact",
+                    "release_artifact",
                 )
                 for m in messages[last_human + 1 :]
+            )
+            returned = " ".join(
+                str(m.content) for m in messages[last_human + 1 :] if isinstance(m, ToolMessage)
             )
             kind = reply_kind(user_text, tool_return)
             on_request(kind, user_text)
@@ -765,6 +844,7 @@ def langchain_adapter() -> Any:
                 "list_skills",
                 "read_skill",
                 "big_lookup",
+                "big_stream",
             )
             outputs = [n for n in self.names if n not in internal]
             if kind == "record_two":
@@ -780,15 +860,21 @@ def langchain_adapter() -> Any:
                 verdict = {"verdict": True, "reason": "fine"}
                 calls = [{"name": outputs[0], "args": verdict, "id": "j1"}] if outputs else []
                 reply = AIMessage(json.dumps(verdict), tool_calls=calls)
-            elif kind in ("hi", "fruit", "done"):
+            elif kind in ("hi", "fruit", "done", "quote", "released"):
                 reply = AIMessage(
-                    {"hi": "hi", "fruit": fruit_for(user_text), "done": "both recorded"}[kind]
+                    {
+                        "hi": "hi",
+                        "fruit": fruit_for(user_text),
+                        "done": "both recorded",
+                        "quote": quote(returned),
+                        "released": "released",
+                    }[kind]
                 )
             elif kind == "tool_call" and MODE == "direct":
                 # Direct mode has no tools: the typed answer comes back as JSON text.
                 log("request", reply="final", text=user_text[:40])
                 reply = AIMessage(json.dumps(weather(user_text)))
-            elif kind == "tool_call":
+            elif kind in ("tool_call", "read", "release"):
                 reply = AIMessage(
                     "",
                     tool_calls=[
@@ -826,6 +912,19 @@ def main() -> None:
         skill.write_text(
             "---\nname: weather\ndescription: How to report weather.\n---\nSay sunny.\n"
         )
+    if CRASH == "after_artifact":
+        # The process dies after Kedi wrote the artifact, before the unit that made it is recorded.
+        from kedi.artifacts.manager import ArtifactManager
+
+        for name in ("_store_serialized", "_register_streamed"):
+            original = getattr(ArtifactManager, name)
+
+            def made(self: Any, *a: Any, _original: Any = original, **kw: Any) -> Any:
+                handle = _original(self, *a, **kw)
+                crash_at("after_artifact")
+                return handle
+
+            setattr(ArtifactManager, name, made)
     program = STATE / f"{RUN_ID}.kedi"
     program.write_text(SOURCES[VARIANT])
     for name, text in MODULES.get(VARIANT, {}).items():

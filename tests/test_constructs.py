@@ -3,6 +3,8 @@ loudly."""
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from conftest import Harness
 
@@ -103,22 +105,91 @@ def test_a_history_processor_runs_again_and_its_requests_replay(
     assert harness.requests("resume") == ["fruit"]
 
 
+def _inventory(harness: Harness, run_id: str = "r1") -> dict[str, Any]:
+    """The run's first artifact inventory as its journal rows give it on resume."""
+    from kedi_durable.inventories import _fold
+    from kedi_durable.store import Journal
+
+    with Journal(harness.state / "journal.sqlite", fullfsync=False) as journal:
+        return _fold(journal.inventories(run_id))["session_1"]
+
+
+def _created(inventory: dict[str, Any]) -> list[tuple[str, str]]:
+    return [
+        (event["ref_id"], event["created_at"])
+        for event in inventory["history"]["events"]
+        if event["kind"] == "artifact_created"
+    ]
+
+
 @pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
-@pytest.mark.parametrize("variant", ["artifact", "artifact_file"])
-def test_a_tool_result_kept_as_an_artifact_stops_the_run(
+@pytest.mark.parametrize(
+    "variant", ["artifact_read", "artifact_read_file", "artifact_stream", "artifact_two"]
+)
+def test_an_artifact_is_kept_on_disk_and_read_after_a_resume(
     harness: Harness, adapter: str, variant: str
 ) -> None:
-    """Kedi keeps a long tool result as an artifact in its session. A replayed call would not
-    make it again, and a probe saw the model's live read_artifact fail after a resume ("not
-    found") in a run that seemed to succeed, in a memory and in a file store. Until a record
-    can restore artifacts, the call that makes one stops the run. It keeps its start record: the
-    tool did its work, so a resume meets the interrupted-tool policy."""
-    stopped = harness.run(adapter, variant, TOOL_RISK="mutating")
-    error = stopped.outcome.get("error", "")
-    assert "big_lookup" in error and "made the artifact tool_call_result_1" in error, error
-    assert harness.requests("run") == ["tool_call"]
-    asked = harness.run(adapter, variant, PHASE="ask", POLICY="ask", TOOL_RISK="mutating")
-    assert "UnknownOutcome" in asked.outcome.get("error", ""), asked.outcome
+    """A long tool result is kept as an artifact, in the run's directory whatever the store, and
+    the inventory is recorded with the tool's unit. After the crash the tool replays, and the
+    model's live read_artifact finds the artifact: the same id, made once, in the history once,
+    at the time the first attempt made it. Two artifacts from one response keep their ids."""
+    crashed = harness.run(adapter, variant, CRASH="fruit")
+    assert crashed.returncode == 17, crashed.outcome
+    before = _created(_inventory(harness))
+    resumed = harness.run(adapter, variant, PHASE="resume")
+    cities = "Ankara+Izmir" if variant == "artifact_two" else "Ankara"
+    assert resumed.outcome.get("result") == f"21 / fig-Oslo-resume / read {cities}", resumed.outcome
+    tool = "big_stream" if variant == "artifact_stream" else "big_lookup"
+    assert [e["tool"] for e in harness.effects()] == [tool] * len(cities.split("+"))
+    after = _inventory(harness)
+    assert _created(after) == before
+    assert sorted(ref for ref, _ in before) == [
+        f"tool_call_result_{n}" for n in range(1, len(cities.split("+")) + 1)
+    ]
+    sequences = [event["sequence"] for event in after["history"]["events"]]
+    assert sequences == list(range(sequences[0], sequences[0] + len(sequences)))
+    assert (harness.state / "journal-artifacts" / "r1" / "session_1").is_dir()
+
+
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
+def test_an_artifact_released_before_the_crash_stays_released(
+    harness: Harness, adapter: str
+) -> None:
+    crashed = harness.run(adapter, "artifact_release", CRASH="fruit")
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run(adapter, "artifact_release", PHASE="resume")
+    result = resumed.outcome.get("result", "")
+    assert result.startswith("21 / released / fig-Oslo-resume / unread:"), resumed.outcome
+    assert "released" in result.split("unread:")[1], resumed.outcome
+    records = _inventory(harness)["records"]
+    assert [(r["ref_id"], r["status"]) for r in records] == [("tool_call_result_1", "released")]
+
+
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
+def test_an_artifact_no_record_names_is_made_again_under_its_id(
+    harness: Harness, adapter: str
+) -> None:
+    """The process dies after Kedi wrote the artifact, before the tool's unit is recorded: no
+    record names the file, so a resume deletes it, the read-only tool runs again, and makes the
+    artifact again under the same id."""
+    crashed = harness.run(adapter, "artifact_read", CRASH="after_artifact")
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run(adapter, "artifact_read", PHASE="resume")
+    assert resumed.outcome.get("result") == "21 / fig-Oslo-resume / read Ankara", resumed.outcome
+    assert [e["tool"] for e in harness.effects()] == ["big_lookup", "big_lookup"]
+    assert [ref for ref, _ in _created(_inventory(harness))] == ["tool_call_result_1"]
+
+
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain"])
+def test_an_artifact_outlives_a_run_that_failed_and_closed_its_inventory(
+    harness: Harness, adapter: str
+) -> None:
+    """A run that fails closes its inventories as it ends (no kill): that keeps their files, so
+    the resume reads the artifact."""
+    failed = harness.run(adapter, "artifact_read", FAIL_PRIMARY="quote")
+    assert "503" in failed.outcome.get("error", ""), failed.outcome
+    resumed = harness.run(adapter, "artifact_read", PHASE="resume")
+    assert resumed.outcome.get("result", "").endswith("/ read Ankara"), resumed.outcome
     assert [e["tool"] for e in harness.effects()] == ["big_lookup"]
 
 

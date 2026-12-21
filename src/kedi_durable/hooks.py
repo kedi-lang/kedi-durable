@@ -51,12 +51,23 @@ def _turn_artifacts(record: Any) -> list[str]:
 
 @contextmanager
 def _restorable(run: DurableRun, unit: Any) -> Iterator[list[str]]:
-    """A unit's record must restore what the unit made. An artifact Kedi keeps in its session (a
-    tool result over the artifacts threshold) would be missing after a replay, and a live read of
-    it would fail, so a unit that makes one stops the run. A harness turn's tools run in contexts
-    of their own: the turn adds the artifacts its notes name."""
-    with _durability()._collecting_artifacts() as made:
-        yield made
+    """A unit's record must restore what the unit made. The run keeps the artifact inventories
+    Kedi opens (:mod:`kedi_durable.inventories`); an artifact made in one it does not keep would
+    be missing after a replay, so a unit that makes one stops the run. A harness turn's tools run
+    in contexts of their own: the turn adds the artifacts its notes name, in any inventory, since
+    a turn that dies loses what its tools made (P1, finding 6)."""
+    from kedi.artifacts.errors import ArtifactSerializationError
+
+    try:
+        with _durability()._collecting_artifacts() as made:
+            yield made
+    except ArtifactSerializationError as error:
+        raise run.stop(
+            DurableError(
+                f"{unit.label} returned a value a durable run cannot keep as an artifact on disk "
+                f"({error}); return text or JSON data, or run the program without durability"
+            )
+        ) from error
     if made:
         raise run.stop(
             DurableError(
@@ -286,6 +297,13 @@ class DurableHook:
 
     def run_finished(self, runtime: Any, error: BaseException | None) -> None:
         pass
+
+    def artifact_inventory(self, artifacts: Any) -> Any:
+        """Keep an inventory Kedi opens on disk, recorded with the units that change it."""
+        run = self._active()
+        if run is None or run.artifacts is None:
+            return None
+        return run.artifacts.place(artifacts)
 
     def _model_unit(self, run: DurableRun, request: Any) -> tuple[Any, Any]:
         if request.streamed:
