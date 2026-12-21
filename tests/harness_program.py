@@ -598,6 +598,19 @@ SOURCES["prelude_hook"] = (
     "[w: Weather] << Weather in Ankara?\n"
     "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, LOG)[1]`> / <b>\n"
 )
+# An approval handler changes a prelude value.
+SOURCES["prelude_approval"] = (
+    "```\nfrom kedi.agent_adapter.approvals.policy import ApprovalDecision\n"
+    "from harness_tools import file_report\nASKED = []\ndef approve(request):\n"
+    "    ASKED.append('q')\n    return ApprovalDecision.allow(reason='checked')\n```\n"
+    "~Weather(summary: str, temp: int)\n> approval: `approve`\n> use: file_report\n"
+    "[w: Weather] << File the Ankara report under work\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, ASKED)[1]`> / <b>\n"
+)
+# A tool a harness calls changes a prelude value and then fails.
+SOURCES["prelude_tool_fails_bridge"] = SOURCES["prelude_tool_bridge"].replace(
+    "    return x\n", "    raise ValueError('no')\n"
+)
 # The program opens an artifact inventory while it runs.
 SOURCES["late_inventory"] = (
     "```\nfrom kedi.artifacts.manager import ArtifactManager\n```\n"

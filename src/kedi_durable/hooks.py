@@ -399,24 +399,35 @@ class DurableHook:
     @contextmanager
     def _unrecorded(self, run: DurableRun, label: str, *, records: bool = False) -> Iterator[None]:
         """Python the run replays from a record that does not hold what it did to the prelude: a
-        tool, a hook's handlers. A resume would lose such a change without an error, so the run
-        stops when one is made. ``records``: a Kedi procedure, whose own units record it."""
+        tool, a hook's handlers, an approval handler. A resume would lose such a change without
+        an error, so the run stops when one is made, also by Python that then fails (a failed
+        call in a harness turn is recorded too). ``records``: a Kedi procedure, whose own units
+        record it."""
         if records:
             yield
             return
         guard = prelude.Guard(self._runtime)
-        yield
-        changed = guard.changed()
-        if changed:
-            names = ", ".join(repr(name) for name in changed)
-            raise run.stop(
-                DurableError(
-                    f"the prelude's {names} changed while {label} ran, and a durable run does "
-                    "not record that yet: a resume would lose the change. Make the change in a "
-                    "Python line of the program or in a Kedi procedure (both are recorded), or "
-                    "run the program without durability"
+
+        def check() -> None:
+            changed = guard.changed()
+            if changed:
+                names = ", ".join(repr(name) for name in changed)
+                raise run.stop(
+                    DurableError(
+                        f"the prelude's {names} changed while {label} ran, and a durable run "
+                        "does not record that yet: a resume would lose the change. Make the "
+                        "change in a Python line of the program or in a Kedi procedure (both are "
+                        "recorded), or run the program without durability"
+                    )
                 )
-            )
+
+        try:
+            yield
+        except Exception:
+            if run.stopped is None:
+                check()
+            raise
+        check()
 
     def _tool_unit(self, run: DurableRun, call: Any) -> Any:
         if call.mode == "direct":
@@ -556,7 +567,8 @@ class DurableHook:
         live: list[Any] = []
 
         def ask() -> bytes:
-            live.append(decide())
+            with self._unrecorded(run, unit.label):
+                live.append(decide())
             return codec.dumps(_decision_record(live[0]), self._runtime, what=unit.label)
 
         payload = run.run(unit, ask)
@@ -570,7 +582,8 @@ class DurableHook:
         live: list[Any] = []
 
         async def ask() -> bytes:
-            live.append(await decide())
+            with self._unrecorded(run, unit.label):
+                live.append(await decide())
             return codec.dumps(_decision_record(live[0]), self._runtime, what=unit.label)
 
         payload = await run.arun(unit, ask)

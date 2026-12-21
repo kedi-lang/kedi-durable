@@ -291,18 +291,18 @@ Known gaps:
   `extra_headers` with a key in it). Keep the journal where the secrets may be.
 - **Python modules** the prelude imports are not part of the program's digest: an edit to one is
   not `ProgramChanged`.
-- **A tool or a hook's handler that changes a prelude value stops the run.** Its unit records
+- **A tool, a hook's handler or an approval handler that changes a prelude value stops the run.** Its unit records
   its result only, so a resume would replay it and go on with the value the prelude makes again
   (an empty list for the one the tool filled), with no error. Until such a change is recorded,
-  the run compares the prelude's values before and after each tool call and hook event, and
-  stops with an error when one changed. Make the change in a Python line of the program or in a
+  the run compares the prelude's values before and after each tool call, hook event and
+  approval, and stops with an error when one changed, also when the tool then fails. Make the change in a Python line of the program or in a
   Kedi procedure: both are recorded.
   - A value pickle cannot write (a connection, a client made on first use) is not compared.
   - State inside an imported Python module is not seen: whoever changes it, a resume starts
     from what the module makes again.
   - What a Python *line* of the program does to the prelude's values is recorded, itself or
     through the prelude functions, classes and methods it calls.
-  - Cost: two reads of every prelude value per tool call and hook event (about 60 ms each for a
+  - Cost: two reads of every prelude value per tool call, hook event and approval (about 60 ms each for a
     table of 200,000 entries, nothing for a small prelude).
 - **What a harness keeps in its own process** is gone after a resume: Codex's `exec` cells can
   `store` a value for a later cell, and a live check saw Codex miss it. The thread, the Kedi

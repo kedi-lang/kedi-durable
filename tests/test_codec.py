@@ -345,7 +345,14 @@ def test_the_guard_names_what_changed_and_leaves_what_a_python_unit_records() ->
 
     from kedi_durable import prelude
 
-    namespace: dict[str, Any] = {"notes": [], "count": 0, "client": None, "table": {"a": 1}}
+    namespace: dict[str, Any] = {
+        "notes": [],
+        "count": 0,
+        "client": None,
+        "table": {"a": 1},
+        "held": ["x"],
+        "lock": threading.Lock(),
+    }
     runtime = Runtime(namespace)
     guard = prelude.Guard(runtime)
     assert guard.changed() == []
@@ -354,7 +361,9 @@ def test_the_guard_names_what_changed_and_leaves_what_a_python_unit_records() ->
     namespace["client"] = threading.Lock()
     namespace["new"] = 1
     del namespace["table"]
-    assert guard.changed() == ["count", "new", "notes", "table"]
+    namespace["held"].append(threading.Lock())  # written before, and now it cannot be
+    namespace["lock"] = threading.Lock()  # never writable: not compared
+    assert guard.changed() == ["count", "held", "new", "notes", "table"]
 
     guard = prelude.Guard(runtime)
     with prelude.Watch(runtime, ["notes"]).running():

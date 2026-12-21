@@ -231,7 +231,8 @@ class Guard:
 
     def changed(self) -> list[str]:
         """The values that differ now, by name. Left out: one a Python unit wrote meanwhile (its
-        record holds that), and one pickle cannot write (a client made on first use)."""
+        record holds that), and one pickle could not write before (a connection), or that was a
+        plain value and is such an object now (a client made on first use)."""
         names: list[str] = []
         with _lock:
             python_ran = bool(_units["running"]) or _units["ended"] != self._ended
@@ -248,9 +249,11 @@ class Guard:
                     continue
                 value, snap = values[name]
                 after = codec.snapshot(now[name], owner)
-                if snap is codec.OPAQUE or after is codec.OPAQUE:
-                    continue
-                if snap is codec.SKIP or after is codec.SKIP:
+                if snap is codec.OPAQUE or (after is codec.OPAQUE and snap is codec.SKIP):
+                    continue  # a client made on first use: every attempt makes its own
+                if after is codec.OPAQUE:
+                    names.append(name)  # a value that could be written, and now cannot
+                elif snap is codec.SKIP or after is codec.SKIP:
                     same = now[name] is value or (
                         type(now[name]) is type(value) and now[name] == value
                     )
