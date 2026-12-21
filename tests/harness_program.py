@@ -574,6 +574,30 @@ SOURCES["artifact_set"] = (
     .replace("    big_stream\n", "    big_stream\n    big_set\n")
     .replace("via big_lookup", "via big_set")
 )
+# A Python tool the prelude defines changes a prelude value, which no record holds yet.
+SOURCES["prelude_tool"] = (
+    "```\nNOTES = []\ndef note(x: str) -> str:\n    '''Note a word.'''\n"
+    "    NOTES.append(x)\n    return x\n```\n~Weather(summary: str, temp: int)\n"
+    "> approval: allow\n> use: note\n[w: Weather] << Note the word a\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, NOTES)[1]`> / <b>\n"
+)
+# The same from a harness's turn.
+SOURCES["prelude_tool_bridge"] = SOURCES["prelude_tool"].replace(
+    "> use: note", "> history: enabled\n> use: note"
+)
+# The tool only reads the prelude's values.
+SOURCES["prelude_reader"] = (
+    SOURCES["prelude_tool"]
+    .replace("    NOTES.append(x)\n", "")
+    .replace("return x", "return x + str(len(NOTES))")
+)
+# A hook's handler changes a prelude value.
+SOURCES["prelude_hook"] = (
+    "```\nfrom harness_tools import lookup\nLOG = []\ndef seen(event):\n    LOG.append('h')\n```\n"
+    "~Weather(summary: str, temp: int)\n> hooks:\n    post_tool_use: `seen`\n> use: lookup\n"
+    "[w: Weather] << Weather in Ankara?\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, LOG)[1]`> / <b>\n"
+)
 # The program opens an artifact inventory while it runs.
 SOURCES["late_inventory"] = (
     "```\nfrom kedi.artifacts.manager import ArtifactManager\n```\n"

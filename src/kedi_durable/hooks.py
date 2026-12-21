@@ -396,6 +396,28 @@ class DurableHook:
 
         return decode(run.run(unit, call), request.payload)
 
+    @contextmanager
+    def _unrecorded(self, run: DurableRun, label: str, *, records: bool = False) -> Iterator[None]:
+        """Python the run replays from a record that does not hold what it did to the prelude: a
+        tool, a hook's handlers. A resume would lose such a change without an error, so the run
+        stops when one is made. ``records``: a Kedi procedure, whose own units record it."""
+        if records:
+            yield
+            return
+        guard = prelude.Guard(self._runtime)
+        yield
+        changed = guard.changed()
+        if changed:
+            names = ", ".join(repr(name) for name in changed)
+            raise run.stop(
+                DurableError(
+                    f"the prelude's {names} changed while {label} ran, and a durable run does "
+                    "not record that yet: a resume would lose the change. Make the change in a "
+                    "Python line of the program or in a Kedi procedure (both are recorded), or "
+                    "run the program without durability"
+                )
+            )
+
     def _tool_unit(self, run: DurableRun, call: Any) -> Any:
         if call.mode == "direct":
             raise DurableError(
@@ -430,7 +452,11 @@ class DurableHook:
         live: list[_Outcome] = []
 
         async def execute() -> bytes:
-            with _restorable(run, unit), _durability()._counting_tool_attempts() as attempts:
+            with (
+                _restorable(run, unit),
+                self._unrecorded(run, unit.label, records=unit.reentrant),
+                _durability()._counting_tool_attempts() as attempts,
+            ):
                 try:
                     outcome = _Outcome(value=await send())
                 except ToolRetryError as error:
@@ -454,7 +480,11 @@ class DurableHook:
         live: list[_Outcome] = []
 
         def execute() -> bytes:
-            with _restorable(run, unit), _durability()._counting_tool_attempts() as attempts:
+            with (
+                _restorable(run, unit),
+                self._unrecorded(run, unit.label, records=unit.reentrant),
+                _durability()._counting_tool_attempts() as attempts,
+            ):
                 try:
                     outcome = _Outcome(value=send())
                 except ToolRetryError as error:
@@ -569,7 +599,8 @@ class DurableHook:
         live: list[Any] = []
 
         def execute() -> bytes:
-            live.append(run_chain())
+            with self._unrecorded(run, unit.label):
+                live.append(run_chain())
             return codec.dumps(live[0], self._runtime, what=unit.label)
 
         payload = run.run(unit, execute)
@@ -583,7 +614,8 @@ class DurableHook:
         live: list[Any] = []
 
         async def execute() -> bytes:
-            live.append(await run_chain())
+            with self._unrecorded(run, unit.label):
+                live.append(await run_chain())
             return codec.dumps(live[0], self._runtime, what=unit.label)
 
         payload = await run.arun(unit, execute)
@@ -863,6 +895,7 @@ class DurableHook:
                 with (
                     _stopping(run),
                     _restorable(run, unit),
+                    self._unrecorded(run, unit.label, records=call.procedure),
                     _durability()._counting_tool_attempts() as attempts,
                 ):
                     counted.append(attempts)
@@ -893,6 +926,7 @@ class DurableHook:
                 with (
                     _stopping(run),
                     _restorable(run, unit),
+                    self._unrecorded(run, unit.label, records=call.procedure),
                     _durability()._counting_tool_attempts() as attempts,
                 ):
                     counted.append(attempts)
@@ -968,6 +1002,7 @@ class DurableHook:
             return live[0]
         record = codec.loads(payload, runtime)
         namespace = runtime._prelude_env
+        prelude.wrote(namespace, record["prelude"])
         for name, (value, start) in record["prelude"].items():
             now = dict.get(namespace, name)
             if codec.state(now, runtime) != start:

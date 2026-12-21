@@ -335,3 +335,33 @@ def test_an_artifact_handle_is_recorded_as_its_inventory_and_id(tmp_path: Any) -
         finally:
             _durability._uninstall()
             seam.deactivate(run)
+
+
+def test_the_guard_names_what_changed_and_leaves_what_a_python_unit_records() -> None:
+    """A tool's or a handler's change to a prelude value stops the run; a value a Python unit
+    wrote meanwhile is in that unit's record, and one pickle cannot write is made on every
+    attempt."""
+    import threading
+
+    from kedi_durable import prelude
+
+    namespace: dict[str, Any] = {"notes": [], "count": 0, "client": None, "table": {"a": 1}}
+    runtime = Runtime(namespace)
+    guard = prelude.Guard(runtime)
+    assert guard.changed() == []
+    namespace["notes"].append("a")
+    namespace["count"] = 1
+    namespace["client"] = threading.Lock()
+    namespace["new"] = 1
+    del namespace["table"]
+    assert guard.changed() == ["count", "new", "notes", "table"]
+
+    guard = prelude.Guard(runtime)
+    with prelude.Watch(runtime, ["notes"]).running():
+        namespace["notes"].append("b")
+        namespace["made"] = 1
+        assert guard.changed() == []
+    assert guard.changed() == []
+    guard = prelude.Guard(runtime)
+    namespace["notes"].append("c")
+    assert guard.changed() == ["notes"]

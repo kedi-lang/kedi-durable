@@ -236,3 +236,37 @@ def test_a_tool_that_failed_after_writing_replays_up_to_its_failure(
     resumed = harness.run(adapter, "failing_note", PHASE="resume")
     assert resumed.outcome.get("result") == '["a"] / fig-Oslo-resume', resumed.outcome
     assert effects(harness, "a") == ["run"] and effects(harness, "step_a") == ["run"]
+
+
+@pytest.mark.parametrize(
+    ("adapter", "variant"),
+    [
+        ("pydantic", "prelude_tool"),
+        ("langchain", "prelude_tool"),
+        ("jsonrpc", "prelude_tool_bridge"),
+        ("pydantic", "prelude_hook"),
+        ("langchain", "prelude_hook"),
+    ],
+)
+def test_a_tool_or_a_handler_that_changes_the_prelude_stops_the_run(
+    harness: Harness, adapter: str, variant: str
+) -> None:
+    """What a tool or a hook's handler does to a prelude value is in no record: its unit replays
+    from its result, and the prelude makes the value again. A resume went on with that value and
+    no error (``[]`` for ``["a"]``). Until the change is recorded, the run stops when it is made,
+    and so does every attempt after."""
+    for phase in ("run", "resume"):
+        stopped = harness.run(adapter, variant, MODE="agent", PHASE=phase)
+        error = stopped.outcome.get("error", "")
+        assert "a durable run does not record that yet" in error, stopped.outcome
+        assert ("'LOG'" if variant == "prelude_hook" else "'NOTES'") in error, stopped.outcome
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_a_tool_that_only_reads_the_prelude_runs_and_resumes(
+    harness: Harness, adapter: str
+) -> None:
+    crashed = harness.run(adapter, "prelude_reader", CRASH="fruit")
+    assert crashed.returncode == 17
+    resumed = harness.run(adapter, "prelude_reader", PHASE="resume")
+    assert resumed.outcome.get("result") == "[] / fig-Oslo-resume", resumed.outcome
