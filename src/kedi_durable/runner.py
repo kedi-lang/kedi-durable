@@ -220,7 +220,12 @@ def run(
     if interrupted_tools not in (None, "rerun", "ask"):
         raise ValueError("interrupted_tools must be 'rerun' or 'ask'")
     if adapter not in ("pydantic", "langchain"):
-        raise DurableError(f"the {adapter} adapter is not durable yet; use pydantic or langchain")
+        # A harness the program selects is durable turn by turn; as the run's default it is not.
+        selected = adapter in ("codex", "acp", "a2a", "rpc")
+        raise DurableError(
+            f"the {adapter} adapter is not durable yet as a run's default adapter; use pydantic "
+            "or langchain" + (f", and select {adapter} in the program with `> agent:`" * selected)
+        )
     if divergence not in ("strict", "lenient"):
         raise ValueError("divergence must be 'strict' or 'lenient'")
     lifetime = artifact_lifetime(keep_artifacts, artifact_expiry)

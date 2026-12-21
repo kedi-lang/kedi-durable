@@ -83,3 +83,53 @@ def test_an_approval_and_a_hook_inside_a_turn_replay_with_it(harness: Harness) -
     resumed = harness.run("jsonrpc", "bridge_steps", MODE="agent", PHASE="resume")
     assert resumed.outcome.get("result") == "fig-Oslo-resume / report saved: true", resumed.outcome
     assert [e for e in harness.effects() if e["phase"] == "resume"] == []
+
+
+def test_an_acp_prompt_that_finished_replays_and_one_that_was_cut_meets_the_policy(
+    harness: Harness,
+) -> None:
+    """Each prompt to an ACP agent is a turn. The agent cuts the run's power when the second
+    prompt reaches it. On resume the first prompt is not sent again; the second never finished,
+    and what the agent did with it is unknown: ``ask`` stops, ``rerun`` sends it again."""
+    result = "echo:first / echo:Name a fruit for Oslo, after echo:first"
+    crashed = harness.run("acp", "acp", CRASH="acp_fruit")
+    assert crashed.returncode == -9
+    asked = harness.run("acp", "acp", PHASE="ask", POLICY="ask")
+    assert "UnknownOutcome" in asked.outcome.get("error", ""), asked.outcome
+    resumed = harness.run("acp", "acp", PHASE="resume", POLICY="rerun")
+    assert resumed.outcome.get("result") == result, resumed.outcome
+    assert (resumed.outcome["replayed"], resumed.outcome["rerun_interrupted"]) == (1, 1)
+    sent = [(e["phase"], e["prompt"]) for e in harness.effects() if e.get("tool") == "acp"]
+    fruit = "Name a fruit for Osl"
+    assert sent == [("run", "first"), ("run", fruit), ("resume", fruit)]
+    again = harness.run("acp", "acp", PHASE="again")
+    assert again.outcome.get("result") == result and again.outcome["live"] == 0, again.outcome
+    assert len(harness.effects()) == 3
+
+
+def test_an_a2a_message_that_finished_replays_and_one_that_was_cut_meets_the_policy(
+    harness: Harness,
+) -> None:
+    """Each message to an A2A agent is a turn. The run dies while the agent has the second
+    message. On resume the first is not sent again, and the second goes on the context the
+    replayed first one came back with. What the agent did with the second is unknown: ``ask``
+    stops, ``rerun`` sends it again (the agent starts a second task for it)."""
+    result = "echo:first / echo:Name a fruit for Oslo, after echo:first"
+    crashed = harness.run("a2a", "a2a", CRASH="a2a_fruit")
+    assert crashed.returncode == 17
+    asked = harness.run("a2a", "a2a", PHASE="ask", POLICY="ask")
+    assert "UnknownOutcome" in asked.outcome.get("error", ""), asked.outcome
+    resumed = harness.run("a2a", "a2a", PHASE="resume", POLICY="rerun")
+    assert resumed.outcome.get("result") == result, resumed.outcome
+    assert (resumed.outcome["replayed"], resumed.outcome["rerun_interrupted"]) == (1, 1)
+    sent = [
+        (e["phase"], e["prompt"], e["context"]) for e in harness.effects() if e.get("tool") == "a2a"
+    ]
+    fruit = "Name a fruit for Osl"
+    assert sent == [
+        ("run", "first", None),
+        ("run", fruit, "context-1"),
+        ("resume", fruit, "context-1"),
+    ]
+    again = harness.run("a2a", "a2a", PHASE="again")
+    assert again.outcome.get("result") == result and again.outcome["live"] == 0, again.outcome

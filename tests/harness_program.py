@@ -611,6 +611,16 @@ SOURCES["prelude_approval"] = (
 SOURCES["prelude_tool_fails_bridge"] = SOURCES["prelude_tool_bridge"].replace(
     "    return x\n", "    raise ValueError('no')\n"
 )
+# Two prompts to an ACP agent, the second built from the first's answer.
+SOURCES["acp"] = (
+    "```\nfrom harness_tools import ACP_COMMAND\n```\n> agent: acp:\n    command: `ACP_COMMAND`\n"
+    "[a] << first\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n"
+)
+# Two messages to an A2A agent in one conversation: the second goes on the first's context.
+SOURCES["a2a"] = (
+    "> agent: a2a:\n    endpoint: http://127.0.0.1:9\n> history: enabled\n"
+    "[a] << first\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n"
+)
 # The program opens an artifact inventory while it runs.
 SOURCES["late_inventory"] = (
     "```\nfrom kedi.artifacts.manager import ArtifactManager\n```\n"
@@ -663,6 +673,11 @@ def _reader() -> Any:
 reader = _reader()
 MCP_COMMAND = sys.executable
 MCP_ARGS = [str(Path(__file__).with_name("mcp_server.py")), str(STATE / "events.jsonl")]
+ACP_COMMAND = [
+    sys.executable,
+    str(Path(__file__).with_name("acp_agent.py")),
+    str(STATE / "events.jsonl"),
+]
 
 
 def quote(returned: str) -> str:
@@ -1021,6 +1036,28 @@ def langchain_adapter() -> Any:
     return LangChainAdapter(Scripted(), codemode=VARIANT == "codemode_python")
 
 
+def fake_a2a_agent() -> None:
+    """An A2A agent that echoes, in place of the adapter's send over HTTP: each message is an
+    effect the tests count, with the context it came on. It can cut the run's power before it
+    answers."""
+    from kedi.a2a.protocol import A2ARemoteResult
+    from kedi.agent_adapter.adapters.a2a import A2AAdapter
+
+    async def send(self: Any, connection: Any, prompt: str, **sent: Any) -> Any:
+        log("effect", tool="a2a", prompt=prompt[:20], context=sent["context_id"])
+        if "fruit" in prompt:
+            crash_at("a2a_fruit")
+        return A2ARemoteResult(
+            text=f"echo:{prompt}",
+            data=None,
+            task_id=f"task-{len(prompt)}",
+            context_id="context-1",
+            state="completed",
+        )
+
+    A2AAdapter._send_official = send  # type: ignore[method-assign]
+
+
 def main() -> None:
     from kedi import app
 
@@ -1076,8 +1113,16 @@ def main() -> None:
         "pydantic": pydantic_adapter,
         "langchain": langchain_adapter,
         "jsonrpc": jsonrpc_adapter,
-    }[ADAPTER]
-    app._build_runtime_adapter = lambda adapter, model, **kw: build()  # test model, not a provider
+    }.get(ADAPTER, pydantic_adapter)
+    real = app._build_runtime_adapter
+
+    def test_adapter(adapter: str, model: Any, **kw: Any) -> Any:
+        # A test model, not a provider; an ACP or A2A agent the program names is the tests' own.
+        return real(adapter, model, **kw) if adapter in ("acp", "a2a") else build()
+
+    app._build_runtime_adapter = test_adapter
+    if ADAPTER == "a2a":
+        fake_a2a_agent()
     if "parallel" in VARIANT:
         from kedi.engine import ThreadEngine
 
@@ -1097,7 +1142,7 @@ def main() -> None:
             interrupted_tools=os.environ.get("POLICY") or None,  # type: ignore[arg-type]
             divergence=os.environ.get("DIVERGENCE", "strict"),  # type: ignore[arg-type]
             # A bridge is selected in the program, by its package; the run's default adapter stays.
-            adapter="pydantic" if ADAPTER == "jsonrpc" else ADAPTER,
+            adapter=ADAPTER if ADAPTER in ("pydantic", "langchain") else "pydantic",
             mode=MODE,
             keep_artifacts=bool(os.environ.get("KEEP_ARTIFACTS")),
             artifact_expiry=os.environ.get("ARTIFACT_EXPIRY"),

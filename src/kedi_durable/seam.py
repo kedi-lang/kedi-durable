@@ -10,10 +10,10 @@ Kedi internals still used here, for the contract options:
 
 1. ``kedi.app.run_program_cli``: how a program file runs with Kedi's CLI behaviour (optimized
    prompts, lazy adapters, telemetry, profiles).
-2. The harness adapters (``ClaudeAdapter``, ``ACPAdapter``, ``A2AAdapter``) and
-   package adapters with a Python class (``PackageAdapter`` without a command) do not pass the
-   seam, so their constructors are wrapped to refuse under an active durable run instead of
-   running undurably. A JSON-RPC bridge and Codex pass it: each of their turns is a unit.
+2. The Claude harness (``ClaudeAdapter``) and package adapters with a Python class
+   (``PackageAdapter`` without a command) do not pass the seam, so their constructors are
+   wrapped to refuse under an active durable run instead of running undurably. A JSON-RPC
+   bridge, Codex, an ACP agent and an A2A agent pass it: each of their turns is a unit.
 """
 
 from __future__ import annotations
@@ -85,8 +85,6 @@ def detach() -> None:
 
 _NOT_DURABLE = (
     ("kedi.agent_adapter.adapters.claude", "ClaudeAdapter", "the Claude harness"),
-    ("kedi.agent_adapter.adapters.acp", "ACPAdapter", "an ACP agent"),
-    ("kedi.agent_adapter.adapters.a2a", "A2AAdapter", "an A2A agent"),
     ("kedi.packages.adapters", "PackageAdapter", "a package adapter"),
 )
 
@@ -113,7 +111,7 @@ def _install_refusals() -> None:
             if run is not None and not _package:
                 raise DurableError(
                     f"{_what} is not durable yet: durable run {run.run_id!r} supports Pydantic AI "
-                    "and LangChain models, Codex, and JSON-RPC bridges"
+                    "and LangChain models, Codex, ACP and A2A agents, and JSON-RPC bridges"
                 )
             _original(self, *args, **kwargs)
             # A package's JSON-RPC bridge (a command) is durable; its Python adapter class is not.

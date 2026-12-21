@@ -48,6 +48,11 @@ the run's artifact lifetime): a journal an older kedi-durable wrote is refused, 
   tools it called, and what it did in Kedi (budget admissions, usage reports, in order). A
   resume replays it without the harness and does those again, and the conversation's next turn
   goes from the replayed one (on Codex, the thread the replayed turn ran on).
+- **ACP and A2A agents:** each prompt to an ACP agent and each message to an A2A agent is a
+  unit, as a whole. A finished one replays without the agent; on A2A the conversation's next
+  message goes on the context the replayed one came back with. One the run died in meets the
+  `interrupted_tools` policy: what the agent did with it is unknown. Sent again, an A2A agent
+  starts a second task for it (the first task's id is not recorded yet, so it is not picked up).
   A Codex turn the run died in, on a thread the run knows, continues there: Kedi reads the
   thread's latest turns. An unfinished attempt gets a turn asking Codex to continue without
   repeating finished steps (that message stays in the conversation); a finished one that was
@@ -257,10 +262,11 @@ Refused with an error before the first request:
   from `.cache.kedi`.
 - The check reads the program and every `.kedi` module it imports. A module it cannot find stops
   the run.
-- **Default adapters** other than `pydantic` and `langchain`.
+- **Default adapters** other than `pydantic` and `langchain`. Codex, an ACP or A2A agent and
+  a JSON-RPC bridge are durable where the program selects them with `> agent:`.
 
 Refused when they start inside a durable run:
-- **Harness adapters:** Claude, ACP and A2A.
+- **The Claude harness.**
 - **Package adapters with a Python class.** A package's JSON-RPC bridge is durable.
 
 Refused when it happens:
