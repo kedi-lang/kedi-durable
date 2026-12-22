@@ -136,6 +136,14 @@ def big_lookup(city: str) -> str:
 
 
 @kedi.tool(risk=os.environ.get("TOOL_RISK", "read_only"))  # type: ignore[arg-type]
+def huge_lookup(city: str) -> str:
+    """Look up the weather, with a report over Kedi's default artifact threshold (100 KB)."""
+    log("effect", tool="huge_lookup", city=city)
+    crash_at(f"huge_{city}")
+    return f"{city}: sunny 21. " + "Long report line. " * 7000
+
+
+@kedi.tool(risk=os.environ.get("TOOL_RISK", "read_only"))  # type: ignore[arg-type]
 def big_stream(city: str) -> Any:
     """Look up the weather, with a long report streamed into an artifact."""
     from kedi.artifacts import ArtifactStream
@@ -360,8 +368,10 @@ SOURCES = {
         "> import: helpers\n[r] = <collect(a)>\n[f] << Name a fruit for Oslo, after <r>\n= <r> / <f>\n"
     ),
     # The model a request is written for is computed, and differs between the attempts.
+    # (Pydantic AI's `test` model calls every tool it is offered: with Kedi's default artifact
+    # policy it would call the artifact tools, so the two programs that use it turn artifacts off.)
     "model_changes": (
-        "```\nimport os\nfrom harness_tools import crash_at\n```\n"
+        "```\nimport os\nfrom harness_tools import crash_at\n```\n> artifacts:\n    enabled: false\n"
         "> model: `'test' if os.environ.get('PHASE', 'run') == 'run' else 'openai/gpt-none'`\n"
         "[a] << Say hi\n`crash_at('after_a' if a else '')`\n= <a>\n"
     ),
@@ -373,7 +383,7 @@ SOURCES = {
     ),
     # The first model fails the first request (FAIL_PRIMARY=hi); the fallback model answers it.
     "fallback": (
-        "> fallback: test\n> settings:\n    request_retries: 0\n"
+        "> artifacts:\n    enabled: false\n> fallback: test\n> settings:\n    request_retries: 0\n"
         "[a] << Say hi\n[b] << Name a fruit for Oslo, after <a>\n= <a> / <b>\n"
     ),
     # Python assigns one variable again and again, and assigns over a model's answer.
@@ -640,6 +650,13 @@ SOURCES["claude_artifact"] = (
     "[w] << Weather via big_lookup for Ankara and Izmir?\n"
     "[r] << Read the report tool_call_result_1 after <w>\n= <w> / <r>\n"
 )
+# The same with no `> artifacts:` block: Kedi's default keeps a result over 100 KB as an artifact.
+SOURCES["claude_artifact_default"] = (
+    "```\nfrom harness_tools import huge_lookup\n```\n"
+    "> agent: claude\n> history: enabled\n> use: huge_lookup\n"
+    "[w] << Weather via huge_lookup for Ankara and Izmir?\n"
+    "[r] << Read the report tool_call_result_1 after <w>\n= <w> / <r>\n"
+)
 # The program opens an artifact inventory while it runs.
 SOURCES["late_inventory"] = (
     "```\nfrom kedi.artifacts.manager import ArtifactManager\n```\n"
@@ -741,7 +758,8 @@ def tool_calls(user_text: str) -> list[tuple[str, dict[str, str]]]:
     if "words a and b" in user_text:
         return [("note", {"x": "a"}), ("note", {"x": "b"})]
     if "Ankara and Izmir" in user_text:
-        return [("big_lookup", {"city": "Ankara"}), ("big_lookup", {"city": "Izmir"})]
+        tool = "huge_lookup" if "huge_lookup" in user_text else "big_lookup"
+        return [(tool, {"city": "Ankara"}), (tool, {"city": "Izmir"})]
     if "Read the report" in user_text or "Release the report" in user_text:
         tool = "read_artifact" if "Read" in user_text else "release_artifact"
         refs = [word for word in user_text.split() if word.startswith("tool_call_result_")]

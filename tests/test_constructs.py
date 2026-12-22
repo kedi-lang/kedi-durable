@@ -257,6 +257,29 @@ def test_an_artifact_lives_the_whole_run_by_default(harness: Harness) -> None:
     assert _metadata(harness)["ref"]["expires_at"] is None
 
 
+def test_a_long_result_is_an_artifact_in_a_durable_run_with_no_artifacts_block(
+    harness: Harness,
+) -> None:
+    """A program with no `> artifacts:` block has Kedi's default (Kedi #457 gave it to programs
+    run from the command line, which is how a durable run runs one): a tool result over 100 KB
+    is an artifact. In a durable run it is kept beside the journal and has no end, and a turn of
+    the resumed run reads the one a kept call made."""
+    crashed = harness.run("claude", "claude_artifact_default", CRASH="huge_Izmir")
+    assert crashed.returncode == 17, crashed.outcome
+    assert _metadata(harness)["ref"]["expires_at"] is None
+    resumed = harness.run("claude", "claude_artifact_default", PHASE="resume")
+    assert resumed.outcome.get("result") == "sunny / read Ankara", resumed.outcome
+    assert [(e["phase"], e["city"]) for e in harness.effects()] == [
+        ("run", "Ankara"),
+        ("run", "Izmir"),
+        ("resume", "Izmir"),
+    ]
+    assert sorted(ref for ref, _ in _created(_inventory(harness))) == [
+        "tool_call_result_1",
+        "tool_call_result_2",
+    ]
+
+
 @pytest.mark.parametrize(
     ("variant", "env", "resume_env", "read"),
     [
