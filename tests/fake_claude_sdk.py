@@ -212,7 +212,8 @@ async def query(*, prompt: Any, options: ClaudeAgentOptions) -> Any:
     finished = [block for block in results if not block["is_error"]]
     tools = {t.name: t for t in ((options.mcp_servers or {}).get("kedi") or {"tools": []})["tools"]}
     kind = harness.reply_kind(text, False)
-    if kind == "tool_call":
+    returned = [block["content"] for block in finished]
+    if kind in ("tool_call", "read"):
         # A model that read a refusal obeys it: it makes no more calls.
         for name, args in [] if refused else harness.tool_calls(text)[len(finished) :]:
             harness.on_request("tool_call", text)
@@ -226,14 +227,16 @@ async def query(*, prompt: Any, options: ClaudeAgentOptions) -> Any:
             else:
                 said = (await tools[name](approved))["content"][0]["text"]
                 entries.append(_result(call, said))
+                returned.append(said)
             _save(session, entries)
-        kind = "final"
+        kind = "final" if kind == "tool_call" else "quote"
     harness.on_request(kind, text)
     if options.output_format is not None:
         answer = harness.weather(text) if kind == "final" else {"response": harness.fruit_for(text)}
         yield ResultMessage(result=None, structured_output=answer, session_id=session)
     else:
-        said = {"final": "sunny", "hi": "hi"}.get(kind) or harness.fruit_for(text)
+        said = {"final": "sunny", "hi": "hi", "quote": harness.quote(" ".join(returned))}.get(kind)
+        said = said or harness.fruit_for(text)
         yield ResultMessage(result=said, structured_output=None, session_id=session)
     entries.append(_entry("assistant", [{"type": "text", "text": kind}]))
     _save(session, entries)

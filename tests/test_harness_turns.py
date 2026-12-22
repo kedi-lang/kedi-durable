@@ -220,6 +220,27 @@ def test_a_run_started_over_in_a_new_journal_does_not_continue_the_first_runs_se
     assert [e["phase"] for e in harness.effects() if e["tool"] == "a"] == ["run", "second"]
 
 
+@pytest.mark.parametrize("survivor", ["", "1"])
+def test_an_artifact_a_kept_call_of_a_claude_turn_made_is_read_after_the_resume(
+    harness: Harness, survivor: str
+) -> None:
+    """Claude's turn makes two long reports, each kept as an artifact, and the run dies in the
+    second. The turn continues: its first call is kept, not made again, so nothing makes that
+    call's artifact anew. The next turn reads it from the resumed run's store."""
+    crashed = harness.run(
+        "claude", "claude_artifact", CRASH="big_Izmir", FAKE_CLAUDE_ORPHAN=survivor
+    )
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run("claude", "claude_artifact", PHASE="resume")
+    assert resumed.outcome.get("result") == "sunny / read Ankara", resumed.outcome
+    assert [(e["phase"], e["city"]) for e in harness.effects()] == [
+        ("run", "Ankara"),
+        ("run", "Izmir"),
+        ("resume", "Izmir"),
+    ]
+    assert harness.events("resume", "claude")[0]["continued"]
+
+
 def test_a_claude_turn_cut_inside_a_mutating_tool_meets_the_policy(harness: Harness) -> None:
     """The run dies inside a mutating tool Claude called. What the turn did is unknown: ``ask``
     stops. ``rerun`` asks Claude to continue, and the call it makes again runs again."""

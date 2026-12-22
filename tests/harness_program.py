@@ -129,6 +129,7 @@ def city_upper(request: Any) -> Any:
 def big_lookup(city: str) -> str:
     """Look up the weather, with a long report (an effect the tests count)."""
     log("effect", tool="big_lookup", city=city)
+    crash_at(f"big_{city}")
     if city == "Ankara" and CRASH == "izmir_in_flight":
         time.sleep(0.5)  # Izmir's artifact is made first; Ankara's unit finishes after it
     return f"{city}: sunny 21. " + "Long report line. " * 300
@@ -631,6 +632,13 @@ SOURCES["claude"] = (
 # Claude calls a Kedi procedure twice inside its turn: each appends to an outer list.
 SOURCES["claude_notes"] = SOURCES["bridge_notes"].replace(
     "> history: enabled\n> use: note", "> agent: claude\n> history: enabled\n> use: note"
+)
+# Claude's turn makes two long reports, each kept as an artifact; a later turn reads the first.
+SOURCES["claude_artifact"] = (
+    "```\nfrom harness_tools import big_lookup\n```\n"
+    "> agent: claude\n> history: enabled\n> artifacts:\n    threshold: 1kb\n> use: big_lookup\n"
+    "[w] << Weather via big_lookup for Ankara and Izmir?\n"
+    "[r] << Read the report tool_call_result_1 after <w>\n= <w> / <r>\n"
 )
 # The program opens an artifact inventory while it runs.
 SOURCES["late_inventory"] = (
