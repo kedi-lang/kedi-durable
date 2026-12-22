@@ -141,9 +141,9 @@ the run's artifact lifetime): a journal an older kedi-durable wrote is refused, 
   requests) changes the requests it shapes, so a strict resume stops with `Divergence`.
 - **Artifacts:** a tool result over the `> artifacts:` threshold (100 KB unless the program
   sets another) is kept out of the conversation as an artifact, which the model reads with
-  `read_artifact`. (A known Kedi issue, not a durability matter: a program run from the
-  command line with no `> artifacts:` block gets no artifact handling, though Kedi's docs say
-  agent mode enables it by default. Until that is fixed, add the block.) In a
+  `read_artifact`. (Not a durability matter: Kedi's command line gave a program with no
+  `> artifacts:` block no artifact handling until Kedi #457. The `durable-execution` branch
+  gets that fix when it next takes stable; until then, add the block.) In a
   durable run its file is written beside the journal (`.kedi/durable.sqlite-artifacts/<run id>-<hash>/`), whatever
   the `store:` setting, and the inventory (each artifact's id, status, digest and policy, and its
   history: made, read, released, expired, each tool result admitted) is recorded with the unit
