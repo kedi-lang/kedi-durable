@@ -216,6 +216,28 @@ def test_what_the_hooks_of_a_turns_calls_wrote_is_there_once(
     assert (again.outcome.get("result"), again.outcome.get("live")) == (result, 0), again.outcome
 
 
+@pytest.mark.parametrize("cut", ["note_a2", "note_b2", "fruit"])
+@pytest.mark.parametrize("order", ["a1 b1 b2 a2", "b1 a1 b2 a2"])
+@pytest.mark.parametrize("adapter", ["codex", "native"])
+def test_calls_that_ran_at_the_same_time_replay_at_the_same_time(
+    harness: Harness, adapter: str, order: str, cut: str
+) -> None:
+    """A harness makes two calls at once, and their steps take turns: each puts a row into a list
+    of the prelude, and then changes it there. Live, Codex made two such calls, and a finished turn
+    replayed one after the other: the second one's row was in the list already, from a record of
+    the first, and no start of the run went on from there."""
+    variant, env = f"{adapter}_beside", {"MODE": "agent", "ORDER": order}
+    assert harness.run(adapter, variant, CRASH=cut, **env).returncode in (17, -9)
+    rows = [["a", 2], ["b", 2]] if order.startswith("a") else [["b", 2], ["a", 2]]
+    fruit = "fig-Oslo-resume" if adapter == "codex" else "fig-resume"
+    result = f"{json.dumps(rows, separators=(',', ':'))} / {fruit}"
+    resumed = harness.run(adapter, variant, PHASE="resume", **env)
+    assert resumed.outcome.get("result") == result, resumed.outcome
+    again = harness.run(adapter, variant, PHASE="again", **env)
+    assert (again.outcome.get("result"), again.outcome.get("live")) == (result, 0), again.outcome
+    assert sorted(e["tool"] for e in harness.effects()) == ["a1", "a2", "b1", "b2"]
+
+
 @pytest.mark.parametrize("cut", ["note_b", "codex_between"])
 @pytest.mark.parametrize("variant", ["codex_seen", "codex_seen_procedure"])
 def test_codex_is_told_what_the_calls_of_a_cut_script_returned(

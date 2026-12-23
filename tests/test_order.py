@@ -88,6 +88,39 @@ def test_a_request_and_a_harness_turn_wait_for_nothing() -> None:
     assert not order.comes(unit("model:m")) and not order.comes(unit("turn:t"))
 
 
+def test_the_lines_of_a_turns_calls_take_turns() -> None:
+    """A finished turn makes its calls again, those that ran at the same time so."""
+    x, y = (f"tool:turn:t>>{call}" for call in "xy")
+    order = order_of(recorded(f"python:{x}>>a", f"python:{y}>>b", f"python:{x}>>c", y, x, "turn:t"))
+    assert order.began(x) == order.began("turn:t") == 1 and order.began(y) == 2
+    third, second = Flow(order, f"python:{x}>>c"), Flow(order, f"python:{y}>>b")
+    assert not third.came() and not second.came()
+    assert not order.comes(unit(f"python:{x}>>a"))
+    order.ended(f"python:{x}>>a")
+    assert second.came() and not third.came()
+    order.ended(f"python:{y}>>b")
+    assert third.came()
+
+
+def test_a_turn_that_was_cut_makes_its_calls_in_an_order_of_its_own() -> None:
+    """The model answers again: a call waits only for the lines of one that ran beside it."""
+    x, y, z = (f"tool:turn:t>>{call}" for call in "xyz")
+    units = recorded(
+        f"python:{x}>>a", x, f"python:{y}>>b", f"python:{z}>>c", y, z, "turn:t", t="started"
+    )
+    order = order_of(units)
+    assert not order.comes(unit(f"python:{y}>>b"))  # and not for the first call's
+    beside = Flow(order, f"python:{z}>>c")
+    assert not beside.came()
+    order.ended(f"python:{y}>>b")
+    assert beside.came()
+    after = Flow(order, "python:last")
+    assert not after.came()
+    order.ended(f"python:{z}>>c")
+    order.ended(f"python:{x}>>a")
+    assert after.came()
+
+
 def test_nothing_waits_for_a_line_that_replays_with_another_unit() -> None:
     units = recorded(
         "python:python:line>>b",  # a line of a procedure that the finished line called
@@ -96,7 +129,8 @@ def test_nothing_waits_for_a_line_that_replays_with_another_unit() -> None:
         "hook:tool:call>>c",
         "python:tool:call>>d",
         "tool:call",
-        "python:tool:turn:t>>e>>f",
+        "python:hook:tool:turn:t>>e>>f>>g",
+        "hook:tool:turn:t>>e>>f",
         "tool:turn:t>>e",
         "turn:t",
         "python:last",

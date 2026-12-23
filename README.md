@@ -132,16 +132,16 @@ refused, so use a new journal file.
   finishes: a turn that dies keeps the calls it finished. A replayed call is a tool unit
   replayed: a Kedi procedure runs again with its units replaying, so what it wrote to the
   program is written again; a Python tool's record stands.
-  - A finished turn replays its calls in the order they ended, then its answer. A call that
-    failed, whose error the model read, is one of them: what it wrote before it failed is
-    written again.
+  - A finished turn replays its calls in the order they ended, those that ran at the same time
+    at the same time again, then its answer. A call that failed, whose error the model read, is
+    one of them: what it wrote before it failed is written again.
   - A turn that failed with an ordinary error (a 503) after it made calls is resumed as one the
     run died in, though `ask` does not ask about it. Tried again in the same process, its new
     calls are new.
   - A Codex turn the run died in, which Codex goes on with (it is asked to continue, or its
     thread holds the finished turn): before each call Codex makes, the calls the attempt
-    finished before it replay, in their place; those it never makes again replay when the turn
-    ends. A call Codex makes again with a cut call's tool and arguments is that call. One that
+    finished before it began replay, in their place; those it never makes again replay when the
+    turn ends. A call Codex makes again with a cut call's tool and arguments is that call. One that
     matches only a finished call is ambiguous (its answer may never have reached Codex, or it
     is a new call of the same procedure): a strict run stops with `Divergence`, a lenient one
     takes it as the finished call and warns. A call that was in flight at the kill, made again,
@@ -151,7 +151,9 @@ refused, so use a new journal file.
     ends the turn there: the harness gets no answer to that call, and neither the call nor the
     turn is recorded. For the next start that call was cut.
   - A bridge's turn is sent again from its start: its calls arrive again and replay. One that
-    failed is tried again (what a procedure finished in it replays).
+    failed is tried again (what a procedure finished in it replays). Where calls ran at the same
+    time and the agent now makes them one after another, a call waits five seconds for the lines
+    of the other, and goes on without them, with a warning.
   - When the turn ends, a finished call the harness did not make again (a model that chose
     otherwise) stops a strict run with `Divergence`, unless it is a `read_only` Python tool,
     which left nothing to miss; a started one it did not make again meets
@@ -419,8 +421,6 @@ Known gaps:
     on to change is, and so is a list in a binding that both append to.)
   - A line that failed after it had changed a value, which another line changed later. It runs
     again, and unless it does the same again, the later line's work does not fit any more.
-  - A harness (Codex, Claude, a bridge) made such calls at the same time and they wrote one value
-    in turns: a finished turn replays its calls one after another.
   - Work that was cut while another call of the same answer went on to its end. What the cut one
     had done to the value by then is in the other's record, and it runs again. If the value is a
     prelude's, the run stops. If it is a binding, it goes on with the warning that a line runs

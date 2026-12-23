@@ -13,6 +13,8 @@ the interrupted Codex turns):
   and the model knows of its calls only what the continue message says (``CODEX_SCRIPT=again``:
   it makes them all again);
 - a call that fails is read by the model, which goes on, and answers without what it lacks;
+- calls that one answer asks for ("Use note a, note b") are made at the same time, and those of
+  them that had no answer when the turn was cut are made again;
 - an interrupt ends a turn at once, also one that waits for a call's answer.
 """
 
@@ -24,14 +26,15 @@ import re
 import subprocess
 import uuid
 from collections.abc import Iterator
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from queue import SimpleQueue
-from threading import Thread
+from threading import Lock, Thread
 from types import SimpleNamespace
 from typing import Any
 
 DECLINED = {"decision": "decline"}
+_saving = Lock()
 
 
 class _Interrupted(Exception):
@@ -122,7 +125,8 @@ class AppServer:
         # The turn's own request: the one before the continue messages.
         asked = [i for i, turn in enumerate(turns) if not turn["prompt"].startswith(_CONTINUE)][-1]
         text = turns[asked]["prompt"]
-        finished = [i["said"] for t in turns[asked:] for i in t["items"] if i.get("said")]
+        answered = [i for t in turns[asked:] for i in t["items"] if i.get("said")]
+        finished = [i["said"] for i in answered]
         if os.environ.get("CODEX_SCRIPT"):
             told = re.findall(r"finished\. What it returned:\n(.*)", turn["prompt"])
             finished = [] if os.environ["CODEX_SCRIPT"] == "again" else told
@@ -133,21 +137,34 @@ class AppServer:
             if answer != DECLINED:
                 harness.log("ran", command=command)
         kind = "hi" if text.startswith("Run ") else harness.reply_kind(text, False)
+
+        def make(name: str, args: dict[str, Any]) -> bool:
+            call = f"call_{uuid.uuid4()}"
+            item = {"type": "dynamicToolCall", "id": call, "tool": name, "arguments": args}
+            items.append(item)
+            _save(thread, turns)
+            made = {"callId": call, "tool": name, "arguments": args}
+            answer = self._ask("item/tool/call", **about, **made)
+            item["said"] = answer["contentItems"][0]["text"]
+            finished.append(item["said"])
+            _save(thread, turns)
+            return answer["success"]
+
         if kind in ("tool_call", "read"):
-            for name, args in harness.tool_calls(text)[len(finished) :]:
+            calls = harness.tool_calls(text)
+            if text.startswith("Use "):
+                harness.on_request("tool_call", text)
+                left = [
+                    c for c in calls if c not in [(i["tool"], i["arguments"]) for i in answered]
+                ]
+                with ThreadPoolExecutor(len(calls)) as pool:
+                    lacks = not all(pool.map(lambda call: make(*call), left))
+                calls = []
+            for name, args in calls[len(finished) :]:
                 harness.on_request("tool_call", text)
                 if finished:
                     harness.crash_at("codex_between")
-                call = f"call_{uuid.uuid4()}"
-                item = {"type": "dynamicToolCall", "id": call, "tool": name, "arguments": args}
-                items.append(item)
-                _save(thread, turns)
-                made = {"callId": call, "tool": name, "arguments": args}
-                answer = self._ask("item/tool/call", **about, **made)
-                lacks = lacks or not answer["success"]
-                item["said"] = answer["contentItems"][0]["text"]
-                finished.append(item["said"])
-                _save(thread, turns)
+                lacks = not make(name, args) or lacks
             kind = "final" if kind == "tool_call" else "quote"
         harness.on_request(kind, text)
         if "outputSchema" in params:
@@ -177,7 +194,8 @@ def _turns(thread: str) -> list[dict[str, Any]]:
 
 def _save(thread: str, turns: list[dict[str, Any]]) -> None:
     _file(thread).parent.mkdir(parents=True, exist_ok=True)
-    _file(thread).write_text(json.dumps(turns))
+    with _saving:
+        _file(thread).write_text(json.dumps(turns))
 
 
 def install(threads: Path) -> None:

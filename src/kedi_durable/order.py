@@ -14,7 +14,9 @@ unit waits for the lines before it:
 
 It waits only for lines that this attempt comes to by itself. Those inside another line, a hook or
 an approval come with that one, or never, if it ended: it replays as a whole. Those inside a
-harness turn come after it, one call after another, and nothing waits for them.
+harness's turn come with the turn's calls: a finished turn makes them again. In one that was cut,
+the harness makes them, in an order of its own (its model answers again), so a call waits only for
+those of the turn that ran beside it.
 
 To wait is safe, as every line had all it needed when it ended: the units before it. If a program
 goes another way than it did, lines it recorded can stay away. So when nothing but such waits has
@@ -74,8 +76,12 @@ class Order:
         self._inside: dict[str, list[str]] = {}  # and by all that they ran inside of
         self._here: set[str] = set()  # the units that run, or replay, now
         self._waiting: list[_Waiter] = []
+        self._began: dict[str, int] = {}
         for key, unit in recorded.items():
             at, scope = place(key), self._comes_with(key)
+            for outer in (key, *around(key)):
+                first = unit.seq if at is None else at
+                self._began[outer] = min(first, self._began.get(outer, first))
             if at is None:
                 continue
             self._places[key] = at if unit.seq > edited else 0
@@ -93,14 +99,37 @@ class Order:
         for outer in around(key):
             record = self._recorded.get(outer)
             ended = record is not None and record.status == "done"
-            kind = outer.partition(":")[0]
-            if kind == "tool":  # a Kedi procedure: it runs again also when it replays
+            if outer.startswith(("tool:", "turn:")):  # it runs again also when it replays
+                if replays and record is not None and record.status == "started":
+                    return None  # a call the harness did not make again, in a turn that ended
                 replays = replays or ended
-            elif kind == "turn" or ended or replays:
+            elif ended or replays:
                 return None
             else:
                 scope = outer
         return scope
+
+    def began(self, key: str) -> float:
+        """Where in the order the first thing that the unit did ended. One that no earlier attempt
+        came to begins after all of them."""
+        return self._began.get(key, inf)
+
+    def _apart(self, key: str, other: str) -> bool:
+        """Whether the two are in calls of a turn that was cut, and those did not run at the same
+        time."""
+        outer = ""
+        for one, two in zip((*around(key), key), (*around(other), other), strict=False):
+            if one != two:
+                break
+            outer = one
+        turn = self._recorded.get(outer)
+        if not outer.startswith("turn:") or (turn is not None and turn.status == "done"):
+            return False
+        return self._over(one) <= self.began(two) or self._over(two) <= self.began(one)
+
+    def _over(self, key: str) -> float:
+        record = self._recorded.get(key)
+        return inf if record is None or record.status == "started" else record.seq
 
     # A unit's turn ------------------------------------------------------------------------------
 
@@ -188,7 +217,7 @@ class Order:
                     continue
                 if self._places[key] >= waiter.until:
                     break
-                if key not in waiter.around:
+                if key not in waiter.around and not self._apart(waiter.key, key):
                     yield key
 
     def _is_next(self, waiter: _Waiter) -> bool:

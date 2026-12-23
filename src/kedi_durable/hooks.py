@@ -17,10 +17,13 @@ import inspect
 import json
 import sys
 import threading
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
+from concurrent.futures import Future, wait
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from contextvars import copy_context
+from dataclasses import dataclass, field, replace
 from functools import partial
+from math import inf
 from typing import Any, cast
 
 from pydantic import TypeAdapter
@@ -128,13 +131,43 @@ async def _until_stopped(run: DurableRun, notes: Any, turn: Awaitable[Any]) -> A
 @dataclass
 class _TurnState:
     """A turn while it runs: its unit, the calls an earlier attempt recorded in it (in their
-    order), and the keys of those this attempt has reached."""
+    order), the keys of those this attempt has reached, and what it replays of them itself."""
 
     unit: Any
     turn: Any
     calls: list[tuple[str, Any]]
     reached: set[str] = field(default_factory=set)
+    replays: dict[str, Future[Any]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _from_a_thread(call: Any) -> Any:
+    """``call``, for the threads that replay a turn's calls. What it gives to be awaited is, on
+    the loop that the turn runs on."""
+    loop = asyncio.get_running_loop()
+
+    def called(*args: Any) -> Any:
+        value = call(*args)
+        if not inspect.isawaitable(value):
+            return value
+
+        async def awaited() -> Any:
+            return await value
+
+        return asyncio.run_coroutine_threadsafe(awaited(), loop).result()
+
+    return called
+
+
+def _beside(code: Callable[[], None]) -> None:
+    """Run the code beside this one, in its context."""
+    threading.Thread(target=copy_context().run, args=(code,), daemon=True).start()
+
+
+def _over(replays: Iterable[Future[Any]]) -> None:
+    """Wait for the replays of a turn's calls. An error of one is raised here."""
+    for replay in wait(replays).done:
+        replay.result()
 
 
 def _turn_name(run: DurableRun, unit: Any) -> str:
@@ -846,19 +879,26 @@ class DurableHook:
             f"{turn.adapter} turn",
             site=_site(run, turn.frames),
             effectful=True,
+            reentrant=True,
             code=(),
         )
 
     async def harness_turn(self, turn: Any, run_turn: Any) -> Any:
+        from kedi.agent_adapter.execution import run_in_worker
+
         run = self._active()
         if run is None:
             return await run_turn()
         unit = self._turn_unit(run, turn)
+        turn = replace(turn, call=_from_a_thread(turn.call))
         live: list[Any] = []
         interrupted = self._attempted(run, unit)
         name = _turn_name(run, unit)
 
-        async def execute() -> Answer:
+        async def execute() -> Any:
+            if run.finished_before(unit):
+                await run_in_worker(self._replay_turn, run, unit, turn)
+                return run.recorded[unit.key].payload
             state = self._open_turn(run, unit, turn)
             with _restorable(run, unit) as made:
                 try:
@@ -874,21 +914,14 @@ class DurableHook:
                         live.append(await run.awhole(unit, ended))
                     made.extend(_turn_artifacts(live[0]))
                     if turn.notes.kept:
-                        for key, record in self._kept_calls(state, None):
-                            await self._replay_call(run, key, record, turn)
+                        await run_in_worker(_over, self._replay_kept(run, state))
                 finally:
                     del self._turns[id(turn.notes)]
                 self._unreached(run, state)
             return self._dumps(run, unit, live[0])
 
         payload = await run.arun(unit, execute, goes_on=lambda: turn.notes.work is not None)
-        if live:
-            return live[0]
-        for key, record in _calls_of(run, unit):  # a finished turn: its calls' writes, in order
-            if record.status != "started":
-                await self._replay_call(run, key, record, turn)
-        run.preludes.restore(unit.key)
-        return self._loads(run, payload)
+        return live[0] if live else self._loads(run, payload)
 
     async def turn_work(self, notes: Any) -> None:
         """The turn's agent named what it does for it: recorded before the turn goes on, so a run
@@ -905,7 +938,10 @@ class DurableHook:
         live: list[Any] = []
         interrupted = self._attempted(run, unit)
 
-        def execute() -> Answer:
+        def execute() -> Any:
+            if run.finished_before(unit):
+                self._replay_turn(run, unit, turn)
+                return run.recorded[unit.key].payload
             state = self._open_turn(run, unit, turn)
             with _restorable(run, unit) as made:
                 try:
@@ -914,21 +950,14 @@ class DurableHook:
                         live.append(run.whole(unit, sent))
                     made.extend(_turn_artifacts(live[0]))
                     if turn.notes.kept:
-                        for key, record in self._kept_calls(state, None):
-                            self._replay_call_sync(run, key, record, turn)
+                        _over(self._replay_kept(run, state))
                 finally:
                     del self._turns[id(turn.notes)]
                 self._unreached(run, state)
             return self._dumps(run, unit, live[0])
 
         payload = run.run(unit, execute)
-        if live:
-            return live[0]
-        for key, record in _calls_of(run, unit):
-            if record.status != "started":
-                self._replay_call_sync(run, key, record, turn)
-        run.preludes.restore(unit.key)
-        return self._loads(run, payload)
+        return live[0] if live else self._loads(run, payload)
 
     def _attempted(self, run: DurableRun, unit: Any) -> bool:
         """Whether an earlier attempt began this turn, so the harness may hold part of it: the
@@ -955,21 +984,53 @@ class DurableHook:
             return _durability()._EarlierCall(call, "failed", data["said"])
         return _durability()._EarlierCall(call, "returned", data["said"])
 
-    def _kept_calls(self, state: _TurnState, key: str | None) -> list[tuple[str, Any]]:
-        """The calls of an earlier attempt that ended (finished, or failed with an error the
-        model read) and that the harness kept (it goes on with that attempt), recorded before
-        ``key`` (all of them for None) and not reached by this one: their writes are made before
-        the call that comes after them."""
+    def _replay_turn(self, run: DurableRun, unit: Any, turn: Any) -> None:
+        """A turn an earlier attempt finished: what its calls wrote is written again."""
+        ended = [key for key, record in _calls_of(run, unit) if record.status != "started"]
+        replays: dict[str, Future[Any]] = {key: Future() for key in ended}
+        self._replay_calls(run, turn, replays)
+        _over(replays.values())
+
+    def _replay_kept(
+        self, run: DurableRun, state: _TurnState, key: str | None = None
+    ) -> list[Future[Any]]:
+        """The harness goes on with an earlier attempt of the turn, and need not make the calls
+        again that ended there (finished, or failed with an error the model read): they replay by
+        themselves, from the first call on that it makes. Returns the replays that the call
+        ``key`` has to wait for: its own, if it has one, and of those that had ended before it
+        began. The others ran beside it, and do again. Without a key the turn is over, and waits
+        for all."""
         with state.lock:
-            keys = [k for k, _ in state.calls]
-            until = keys.index(key) if key in keys else len(keys)
-            due = [
-                (k, record)
-                for k, record in state.calls[:until]
-                if record.status != "started" and k not in state.reached
+            new: dict[str, Future[Any]] = {
+                k: Future()
+                for k, record in state.calls
+                if record.status != "started" and k not in state.reached | state.replays.keys()
+            }
+            state.replays.update(new)
+            began = inf if key is None else run.order.began(key)
+            before = [
+                k
+                for k, record in state.calls
+                if k in state.replays and (k == key or record.seq < began)
             ]
-            state.reached.update(k for k, _ in due)
-        return due
+            state.reached.update(before)
+        if new:
+            _beside(partial(self._replay_calls, run, state.turn, new))
+        return [state.replays[k] for k in before]
+
+    def _replay_calls(self, run: DurableRun, turn: Any, replays: dict[str, Future[Any]]) -> None:
+        """Replay calls that earlier attempts of a turn ended, each once those that had ended
+        before it began have: so beside those that ran beside it. What they did finds its order
+        by itself (:mod:`~kedi_durable.order`)."""
+        calls = sorted(replays, key=run.order.began)
+        for call, following in zip(calls, [*calls[1:], None], strict=False):
+            began = run.order.began(call)
+            wait([replays[k] for k in calls if run.recorded[k].seq < began])
+            replay = partial(self._replay_call, run, turn, call, replays[call])
+            if following is not None and run.order.began(following) < run.recorded[call].seq:
+                _beside(replay)
+            else:
+                replay()
 
     def _unreached(self, run: DurableRun, state: _TurnState) -> None:
         """A call an earlier attempt of the turn recorded and this one did not reach: a finished
@@ -1011,61 +1072,43 @@ class DurableHook:
         )
         return unit, data
 
-    async def _replay_call(self, run: DurableRun, key: str, record: Any, turn: Any) -> None:
-        """A call the turn finished in an earlier attempt, replayed: a Kedi procedure runs again
-        with its units replaying, so its writes to the program are made again, up to where it
-        failed if it did; a Python tool's record stands. It runs outside the turn's notes: it is
-        not a call the harness makes."""
-        call_unit, data = self._replay_unit(run, key, record, turn)
-        ran: list[bool] = []
+    def _replay_call(self, run: DurableRun, turn: Any, key: str, over: Future[Any]) -> None:
+        """A call that ended in an earlier attempt, replayed: a Kedi procedure runs again with its
+        units replaying, so its writes to the program are made again, up to where it failed if
+        it did; a Python tool's record stands. It runs outside the turn's notes: it is not a call
+        the harness makes."""
+        try:
+            over.set_result(self._replayed_value(run, turn, key))
+        except BaseException as error:  # noqa: BLE001 - it is for what waits for the replay
+            over.set_exception(error)
 
-        async def call() -> Any:
-            value = turn.call(data["tool"], data["arguments"], data["call_id"])
-            return await value if inspect.isawaitable(value) else value
-
-        async def again() -> Answer:
-            ran.append(True)
-            token = _durability()._turn_notes.set(None)
-            try:
-                value = await run.awhole(call_unit, call)
-            except Exception:
-                if not call_unit.failed or run.stopped is not None:
-                    raise
-                value = None  # it fails again, as recorded: its model read that
-            finally:
-                _durability()._turn_notes.reset(token)
-            return self._dumps(run, call_unit, {**data, "value": value})
-
-        await run.arun(call_unit, again)
-        if not ran:
-            _durability()._admit_tool_attempts(data["attempts"])
-
-    def _replay_call_sync(self, run: DurableRun, key: str, record: Any, turn: Any) -> None:
-        call_unit, data = self._replay_unit(run, key, record, turn)
+    def _replayed_value(self, run: DurableRun, turn: Any, key: str) -> Any:
+        unit, data = self._replay_unit(run, key, run.recorded[key], turn)
         call = partial(turn.call, data["tool"], data["arguments"], data["call_id"])
-        ran: list[bool] = []
+        ran: list[Any] = []
 
-        def again() -> Answer:
-            ran.append(True)
+        def again() -> None:
             token = _durability()._turn_notes.set(None)
             try:
-                value = run.whole(call_unit, call)
+                ran.append(run.whole(unit, call))
             except Exception:
-                if not call_unit.failed or run.stopped is not None:
+                if not unit.failed or run.stopped is not None:
                     raise
-                value = None  # it fails again, as recorded: its model read that
+                ran.append(None)  # it fails again, as recorded: its model read that
             finally:
                 _durability()._turn_notes.reset(token)
-            return self._dumps(run, call_unit, {**data, "value": value})
 
-        run.run(call_unit, again)
-        if not ran:
-            _durability()._admit_tool_attempts(data["attempts"])
+        run.run(unit, again)
+        if ran:
+            return ran[0]
+        _durability()._admit_tool_attempts(data["attempts"])
+        return data["value"]
 
-    def _turn_call_unit(self, run: DurableRun, call: Any) -> tuple[Any, dict[str, Any], Any]:
-        """A call the harness makes inside a turn: named by its tool and arguments, and the first
-        occurrence of them this attempt has not reached, so a call made again finds its record
-        and calls made at once get keys of their own."""
+    def _turn_call(self, run: DurableRun, call: Any) -> tuple[_TurnState, str, str, str]:
+        """A call the harness makes inside a turn: the turn, the call's key, digest and label. It is
+        named by its tool and arguments, and the first occurrence of them this attempt has not
+        reached, so a call made again finds its record and calls made at once get keys of their
+        own."""
         state = self._turns.get(id(call.notes))
         if state is None:
             raise run.stop(
@@ -1100,6 +1143,11 @@ class DurableHook:
                 key = f"{prefix}{n}"
             state.reached.add(key)
             self._named_calls.add(key)
+        return state, key, digest, label
+
+    def _turn_call_unit(
+        self, run: DurableRun, call: Any, state: _TurnState, key: str, digest: str, label: str
+    ) -> tuple[Any, dict[str, Any]]:
         unit = run.unit_at(
             key,
             digest,
@@ -1116,7 +1164,7 @@ class DurableHook:
             "procedure": call.procedure,
             "risk": call.risk,
         }
-        return unit, record, state
+        return unit, record
 
     @staticmethod
     def _ambiguous(run: DurableRun, label: str) -> None:
@@ -1138,16 +1186,20 @@ class DurableHook:
         """A Kedi tool a harness calls inside its turn: a unit inside the turn's. It is recorded
         when it ends, with its arguments, so the turn's replay can make its writes again: also
         when it fails, since the harness hands most errors to its model and goes on."""
+        from kedi.agent_adapter.execution import run_in_worker
+
         run = self._active()
         if run is None:
             return await run_call()
         live: list[Any] = []
         counted: list[Any] = []
         with _stopping(run):
-            unit, record, state = self._turn_call_unit(run, call)
+            state, key, *said = self._turn_call(run, call)
             if call.notes.kept:
-                for key, earlier in self._kept_calls(state, unit.key):
-                    await self._replay_call(run, key, earlier, state.turn)
+                await run_in_worker(_over, self._replay_kept(run, state, key))
+            if key in state.replays:  # a lenient run takes it as the same call
+                return state.replays[key].result()
+            unit, record = self._turn_call_unit(run, call, state, key, *said)
 
             async def execute() -> Answer:
                 with (
@@ -1179,10 +1231,12 @@ class DurableHook:
         live: list[Any] = []
         counted: list[Any] = []
         with _stopping(run):
-            unit, record, state = self._turn_call_unit(run, call)
+            state, key, *said = self._turn_call(run, call)
             if call.notes.kept:
-                for key, earlier in self._kept_calls(state, unit.key):
-                    self._replay_call_sync(run, key, earlier, state.turn)
+                _over(self._replay_kept(run, state, key))
+            if key in state.replays:
+                return state.replays[key].result()
+            unit, record = self._turn_call_unit(run, call, state, key, *said)
 
             def execute() -> Answer:
                 with (

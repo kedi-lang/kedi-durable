@@ -121,7 +121,7 @@ class Unit:
     occurrence: int | None = None
     risk: str | None = None  # a tool's declared risk, when Kedi passes it
     batched: bool = False  # its records do not wait for the disk (Python)
-    reentrant: bool = False  # a tool that is a Kedi procedure: everything it does is units
+    reentrant: bool = False  # everything it does is units: a Kedi procedure, a harness's turn
     failed: bool = False  # a call recorded as failed, named again to replay that
     about: str | None = None  # an approval: the key of the tool call it decides
     site: str | None = None  # a turn's call: the statement of its turn, where it is approved
@@ -325,6 +325,11 @@ class DurableRun:
                 self._settled_keys.add(unit.key)
 
     # Running ---------------------------------------------------------------------------------
+
+    def finished_before(self, unit: Unit) -> bool:
+        """Whether an earlier attempt finished this unit, so that it replays."""
+        record = self.recorded.get(unit.key)
+        return record is not None and record.status == "done"
 
     def started_before(self, unit: Unit) -> bool:
         """Whether an earlier attempt started this unit, as it is now, and never finished it."""
@@ -625,9 +630,8 @@ class DurableRun:
 
     @_own_work
     def _replayed(self, unit: Unit) -> None:
-        """The unit's record answers for it. A turn's own is done after its calls'."""
-        if unit.kind != "turn":
-            self.preludes.restore(unit.key, unit.given)
+        """The unit's record answers for it."""
+        self.preludes.restore(unit.key, unit.given)
         unit.again()
         self.counts.replayed += 1
 
@@ -1000,7 +1004,7 @@ tool that replays does not reach them. One that runs again replays its hooks and
 approvals."""
 
 _REENTER: Any = RecordedUnit("tool", "done", "", None, "re-entered")
-"""``_before``'s answer for a finished tool with units inside: run it, its inner units replay."""
+"""``_before``'s answer for a finished unit with units inside: run it, its inner units replay."""
 
 
 def _ask_on_terminal(question: str) -> bool:

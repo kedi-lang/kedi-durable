@@ -230,6 +230,19 @@ def counted(name: str) -> str:
     return name
 
 
+def in_turn(name: str) -> str:
+    """An effect that comes after those before it in ORDER, and the lines that follow them."""
+    order = os.environ["ORDER"].split()
+    before = set(order[: order.index(name)])
+    while not before <= {
+        event.get("tool") for event in map(json.loads, (STATE / "events.jsonl").open())
+    }:
+        time.sleep(0.01)
+    time.sleep(0.15)
+    crash_at("note_" + name)
+    return counted(name)
+
+
 class Point:
     """A class defined outside any module a second process could import it from."""
 
@@ -882,6 +895,20 @@ SOURCES["codex_seen_procedure_first"] = SOURCES["codex_seen_procedure"].replace(
     "[a] << Say hi\n", ""
 )
 SOURCES["bridge_seen_procedure"] = SOURCES["codex_seen_procedure"].replace("> agent: codex\n", "")
+# A harness makes two calls at the same time: of a procedure whose steps, in the order that ORDER
+# says, put an object of the program into a list of the prelude, and change it there.
+SOURCES["codex_beside"] = (
+    "```\nfrom harness_tools import in_turn\nLOG = []\n```\n@note(x: str) -> str:\n"
+    "  > tool:\n      risk: read_only\n  [row: Any] = `[x]`\n"
+    "  `in_turn(x + '1')`\n  `LOG.append(row)`\n  `in_turn(x + '2')`\n  `row.append(len(LOG))`\n"
+    "  = noted\n> agent: codex\n> history: enabled\n> use: note\n[a] << Use note a, note b\n"
+    "[b] << Name a fruit for Oslo, after <`a`>\n= <`LOG`> / <b>\n"
+)
+SOURCES["native_beside"] = (
+    SOURCES["codex_beside"]
+    .replace("> agent: codex\n> history: enabled\n", "")
+    .replace("Use note a, note b", "Call note(a) note(b)")
+)
 # The run stops inside the second of the turn's calls, at a value pickle cannot write: in the call's
 # hook (STOPS=pre or post), or in a procedure the call's procedure calls (``line``), whose error
 # the Python around it catches (``swallowed``) or raises as another one (``wrapped``).
@@ -1356,6 +1383,7 @@ def main() -> None:
 
     STATE.mkdir(parents=True, exist_ok=True)
     (STATE / "work").mkdir(exist_ok=True)
+    (STATE / "events.jsonl").touch()
     sys.modules["harness_tools"] = sys.modules[
         "__main__"
     ]  # the program's Python block imports the tools

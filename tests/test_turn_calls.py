@@ -7,8 +7,10 @@ replaying makes the write again without the effect."""
 
 from __future__ import annotations
 
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, field
+from functools import partial
 from threading import Event, Thread
 from time import sleep
 from typing import Any
@@ -16,7 +18,7 @@ from typing import Any
 import pytest
 from kedi.errors import KediTraceFrame
 
-from kedi_durable import seam
+from kedi_durable import order, seam
 from kedi_durable.codec import Unrecordable
 from kedi_durable.engine import Divergence, DurableRun, UnknownOutcome
 from kedi_durable.errors import RequestFailed
@@ -121,8 +123,18 @@ class World:
             raise LookupError(f"no {x}")
         return said
 
-    def harness_calls(self, *words: str, kept: bool, swallow: bool) -> Any:
-        """The harness's turn: it calls ``note`` for each word, through the hook. ``kept``: on
+    def made(self, word: str, swallow: bool) -> None:
+        call = Call(self.notes, "note", {"x": word}, risk=self.risk, procedure=self.procedure)
+        try:
+            self.hook.harness_tool_sync(call, lambda: self.fail_after(word))
+        except Exception as error:
+            if not swallow:
+                raise
+            self.errors.append(type(error).__name__)
+
+    def harness_calls(self, *words: str | tuple[str, ...], kept: bool, swallow: bool) -> Any:
+        """The harness's turn: it calls ``note`` for each word, through the hook, and for those of a
+        tuple at the same time. ``kept``: on
         resume, the harness goes on with the earlier attempt (Codex continuing on its thread).
         ``swallow``: a call's error goes back to the model as text (a Codex tool callback).
         ``"die"`` as a word: the process dies there, after the calls before it; ``"503"``: the
@@ -142,22 +154,22 @@ class World:
                     if word == "step":
                         self.hook.requested(self.left(word))
                         continue
-                    call = Call(
-                        self.notes, "note", {"x": word}, risk=self.risk, procedure=self.procedure
-                    )
-                    try:
-                        self.hook.harness_tool_sync(call, lambda w=word: self.fail_after(w))
-                    except Exception as error:
-                        if not swallow:
-                            raise
-                        self.errors.append(type(error).__name__)
+                    if isinstance(word, str):
+                        self.made(word, swallow)
+                        continue
+                    with ThreadPoolExecutor() as pool:
+                        made = [
+                            pool.submit(copy_context().run, self.made, w, swallow) for w in word
+                        ]
+                    for call in made:
+                        call.result()
             finally:
                 self.notes.active = False
             return Record("answer", ())
 
         return run_turn
 
-    def turn(self, *words: str, kept: bool = False, swallow: bool = False) -> Any:
+    def turn(self, *words: str | tuple[str, ...], kept: bool = False, swallow: bool = False) -> Any:
         seam.activate(self.run)
         try:
             turn = Turn(self.notes, self.call)
@@ -175,6 +187,44 @@ class Record:
 
 
 EFFECTS: list[str] = []
+
+
+class Steps(World):
+    """Its calls have two steps each. Where these really run, they do so in the order ``steps``.
+    ``ended``: all of them, as they ended or replayed."""
+
+    def __init__(self, journal: Journal, *steps: str, **settings: Any) -> None:
+        super().__init__(journal, **settings)
+        self.steps = steps
+        self.ended: list[str] = []
+        self.dead = False
+        told = self.run.order.ended
+
+        def ended(key: str) -> None:
+            if key.startswith("python:"):
+                self.ended.append(key.rpartition(">>")[2].partition("#")[0])
+            told(key)
+
+        self.run.order.ended = ended  # type: ignore[method-assign]
+
+    def note(self, x: str) -> str:
+        for step in (f"{x}1", f"{x}2"):
+            unit = self.run.name("python", digest_of(step), step, site=step, effectful=True)
+            self.run.run(unit, partial(self.step, step))
+        return f"noted {x}"
+
+    def step(self, name: str) -> bytes:
+        while not self.dead and next(s for s in self.steps if s not in EFFECTS) != name:
+            sleep(0.01)
+        if self.dead or name == self.kill_in:
+            self.dead = True
+            raise Killed
+        sleep(0.05)  # what ended before it is recorded
+        EFFECTS.append(name)
+        return b""
+
+
+TOGETHER = ("a1", "b1", "b2", "a2")
 
 
 @pytest.fixture
@@ -454,3 +504,59 @@ def test_a_request_that_fails_in_a_call_stops_the_turn(journal: Journal) -> None
     assert isinstance(stopped.value.error, ConnectionError)
     assert World(journal).turn("a").value == "answer"
     assert EFFECTS == ["a"]  # the call ran again, and what had finished in it did not
+
+
+def test_calls_made_at_the_same_time_replay_at_the_same_time(journal: Journal) -> None:
+    """In a finished turn, each step finds what the ones before it did, of all the calls."""
+    first = Steps(journal, *TOGETHER)
+    assert first.turn(("a", "b")).value == "answer"
+    again = Steps(journal)
+    assert again.turn("never called").value == "answer"
+    assert again.ended == first.ended == [*TOGETHER] == EFFECTS
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_cut_call_replays_beside_the_one_that_ran_beside_it(journal: Journal, kept: bool) -> None:
+    """The harness makes the cut call again, or (sent again) both. What finished replays where it
+    was: the other call's steps come between the two of the cut one."""
+    with pytest.raises(Killed):
+        Steps(journal, *TOGETHER, kill_in="a2").turn(("a", "b"))
+    resumed = Steps(journal, "a2", "c1", "c2")
+    assert resumed.turn("a" if kept else ("a", "b"), "c", kept=kept).value == "answer"
+    assert resumed.ended == [*TOGETHER, "c1", "c2"] == EFFECTS
+
+
+def test_a_new_call_comes_after_all_that_ended_before_it(journal: Journal) -> None:
+    with pytest.raises(Killed):
+        Steps(journal, *TOGETHER, "c1", kill_in="c1").turn(("a", "b"), "c")
+    resumed = Steps(journal, "d1", "d2", "c1", "c2")
+    assert resumed.turn("d", "c", kept=True).value == "answer"
+    assert resumed.ended == [*TOGETHER, "d1", "d2", "c1", "c2"] == EFFECTS
+
+
+def test_a_call_that_ran_beside_the_cut_one_and_comes_again_cannot_be_told(
+    journal: Journal,
+) -> None:
+    """It replays by itself then, beside the cut one: the repeat may be that call, or a new one."""
+    with pytest.raises(Killed):
+        Steps(journal, *TOGETHER, kill_in="a2").turn(("a", "b"))
+    with pytest.raises(Divergence, match="cannot tell which"):
+        Steps(journal, "a2").turn("a", "b", kept=True)
+    lenient = Steps(journal, "a2", divergence="lenient")
+    assert lenient.turn("a", "b", kept=True).value == "answer"
+    assert lenient.ended == [*TOGETHER] == EFFECTS
+
+
+@pytest.mark.waits_in_vain
+def test_a_model_that_makes_its_calls_one_by_one_this_time_gets_through(
+    journal: Journal, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The turn is sent again. The cut step waits for those of the other call, which come only after
+    it now: it goes on without them, with a warning."""
+    monkeypatch.setattr(order, "LIMIT", 0.02)
+    with pytest.raises(Killed):
+        Steps(journal, *TOGETHER, kill_in="a2").turn(("a", "b"))
+    resumed = Steps(journal, "a2")
+    assert resumed.turn("a", "b").value == "answer"
+    assert resumed.ended == ["a1", "a2", "b1", "b2"] and EFFECTS == [*TOGETHER]
+    assert "going on without it" in capsys.readouterr().err
