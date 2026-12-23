@@ -836,6 +836,7 @@ SOURCES["claude"] = (
     "[w: Weather] << Weather in Ankara?\n"
     "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
 )
+SOURCES["claude_default"] = SOURCES["claude"].replace("> agent: claude\n", "")
 # Claude calls a Kedi procedure twice inside its turn: each appends to an outer list.
 SOURCES["claude_notes"] = SOURCES["bridge_notes"].replace(
     "> history: enabled\n> use: note", "> agent: claude\n> history: enabled\n> use: note"
@@ -1410,8 +1411,9 @@ def main() -> None:
             journal=STATE / "journal.sqlite",
             interrupted_tools=os.environ.get("POLICY") or None,  # type: ignore[arg-type]
             divergence=os.environ.get("DIVERGENCE", "strict"),  # type: ignore[arg-type]
-            # A bridge is selected in the program, by its package; the run's default adapter stays.
-            adapter=ADAPTER if ADAPTER in ("pydantic", "langchain") else "pydantic",
+            # A harness is selected in the program, unless DEFAULT makes it the run's own.
+            adapter=os.environ.get("DEFAULT")
+            or (ADAPTER if ADAPTER == "langchain" else "pydantic"),
             mode=MODE,
             keep_artifacts=bool(os.environ.get("KEEP_ARTIFACTS")),
             artifact_expiry=os.environ.get("ARTIFACT_EXPIRY"),

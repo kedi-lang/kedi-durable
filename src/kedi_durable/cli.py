@@ -61,9 +61,9 @@ def run_cli(
     finished = True
     if outcome.resumed and not quiet:
         counts = outcome.counts
-        line = f"Continued {name}: {counts.replayed} units replayed, {counts.live} live"
+        line = f"Continued {name}: {counts.replayed} steps replayed, {counts.live} live"
         if counts.rerun_interrupted:
-            line += f", {counts.rerun_interrupted} interrupted tools run again"
+            line += f" ({counts.rerun_interrupted} interrupted before)"
         click.echo(line, err=True)
     return outcome.result
 
@@ -83,7 +83,7 @@ def _with_run_id(typed: Sequence[str], run_id: str) -> list[str]:
 
 @click.command("kedi durable")
 @click.option("--list", "list_runs", is_flag=True, help="List the runs in the journal.")
-@click.option("--show", "run_id", metavar="RUN-ID", help="Show one run and its units.")
+@click.option("--show", "run_id", metavar="RUN-ID", help="Show one run and its steps.")
 @click.pass_obj
 def _inspect(journal: Path, *, list_runs: bool, run_id: str | None) -> None:
     """Look at the journal of durable runs."""
@@ -105,7 +105,7 @@ def _inspect(journal: Path, *, list_runs: bool, run_id: str | None) -> None:
                 raise click.ClickException(f"{journal} has no run {run_id!r}.")
             _show(info)
             _table(
-                ("STATUS", "UNIT", "WHAT"),
+                ("STATUS", "STEP", "WHAT"),
                 [(u.status, u.kind, u.label) for u in store.units(run_id).values()],
             )
     except JournalError as error:

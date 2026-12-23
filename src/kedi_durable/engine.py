@@ -526,14 +526,21 @@ class DurableRun:
         ``ask`` asks whether to go on, and otherwise stops with :class:`UnknownOutcome`."""
         message = f"{label} started in an earlier attempt, never finished, and was not run again"
         if self.interrupted_tools == "ask":
-            confirm = self.confirm
-            if confirm is None and sys.stdin is not None and sys.stdin.isatty():
-                confirm = _ask_on_terminal
-            if confirm is None or not confirm(f"{message}; go on without it?"):
-                self._stopped = UnknownOutcome(f"{message}; its outcome is unknown")
-                raise self._stopped
+            self._ask(message, "go on without it?")
         else:
             print(f"kedi-durable: warning: {message}", file=sys.stderr, flush=True)
+
+    def _ask(self, message: str, question: str) -> None:
+        """Ask whether to go on, or stop where there is nobody to ask, or the answer is no."""
+        confirm = self.confirm
+        if confirm is None and sys.stdin is not None and sys.stdin.isatty():
+            confirm = _ask_on_terminal
+        if confirm is None or not confirm(f"{message}; {question}"):
+            self._stopped = UnknownOutcome(
+                f"{message}; its outcome is unknown. Check what it did, then continue the run on "
+                "a terminal, where Kedi asks, or with --interrupted-tools rerun"
+            )
+            raise self._stopped
 
     def interrupted(self, unit: Unit) -> None:
         """The policy for a unit that an earlier attempt started and never finished."""
@@ -551,15 +558,10 @@ class DurableRun:
             self.counts.rerun_interrupted += 1
             return
         if self.interrupted_tools == "ask":
-            confirm = self.confirm
-            if confirm is None and sys.stdin is not None and sys.stdin.isatty():
-                confirm = _ask_on_terminal
-            if confirm is None or not confirm(f"{message}; run it again?"):
-                self._stopped = UnknownOutcome(f"{message}; its outcome is unknown")
-                raise self._stopped
+            self._ask(message, "run it again?")
         else:
             again = (
-                "the harness continues it where it can"
+                "the harness continues it if it can, or starts it again"
                 if unit.kind == "turn"
                 else "running it again"
             )

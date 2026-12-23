@@ -163,6 +163,18 @@ def test_a_claude_turn_that_finished_replays_and_the_one_cut_continues_on_a_sess
     assert again.outcome["live"] == 0 and harness.events("again", "claude") == []
 
 
+def test_a_harness_can_be_the_runs_own_agent(harness: Harness) -> None:
+    """``kedi PROGRAM --agent claude --durable``: no `> agent:` in the program."""
+    env = {"MODE": "agent", "DEFAULT": "claude"}
+    crashed = harness.run("claude", "claude_default", CRASH="fruit", **env)
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run("claude", "claude_default", PHASE="resume", **env)
+    assert resumed.outcome.get("result") == "21 / fig-Oslo-resume", resumed.outcome
+    assert [e["phase"] for e in harness.effects()] == ["run"]
+    again = harness.run("claude", "claude_default", PHASE="again", **env)
+    assert (again.outcome.get("result"), again.outcome["live"]) == ("21 / fig-Oslo-resume", 0)
+
+
 @pytest.mark.parametrize("survivor", ["", "1"])
 def test_a_claude_turn_cut_inside_a_call_keeps_its_finished_call_and_makes_the_cut_one_again(
     harness: Harness, survivor: str

@@ -118,15 +118,6 @@ def test_a_module_that_cannot_be_found_stops_the_run(tmp_path: Path) -> None:
         run(program, run_id="r", journal=tmp_path / "j.sqlite")
 
 
-def test_other_default_adapters_are_refused(tmp_path: Path) -> None:
-    program = tmp_path / "p.kedi"
-    program.write_text("[a] << hi\n= <a>\n")
-    with pytest.raises(DurableError, match="select codex in the program"):
-        run(program, run_id="r", journal=tmp_path / "j.sqlite", adapter="codex")
-    with pytest.raises(DurableError, match="bedrock adapter is not durable yet.*langchain$"):
-        run(program, run_id="r", journal=tmp_path / "j.sqlite", adapter="bedrock")
-
-
 def test_the_harness_adapters_start_inside_a_durable_run(tmp_path: Path) -> None:
     """Claude, an ACP agent and an A2A agent pass the seam, turn by turn: none is refused."""
     from kedi.agent_adapter.adapters.a2a import A2AAdapter

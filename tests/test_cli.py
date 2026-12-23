@@ -68,7 +68,7 @@ def test_a_cut_run_continues_with_the_command_it_printed(folder: Path) -> None:
     resumed = kedi(folder, *again)
     assert (resumed.returncode, resumed.stdout) == (0, "New York\n")
     assert resumed.stderr.splitlines()[-1] == (
-        f"Continued {run_id}: 2 units replayed, 3 live, 1 interrupted tools run again"
+        f"Continued {run_id}: 2 steps replayed, 3 live (1 interrupted before)"
     )
     assert "continue it with" not in resumed.stderr
     shown = kedi(folder, "durable", "--show", run_id).stdout

@@ -258,7 +258,9 @@ refused, so use a new journal file.
   map body therefore runs one at a time; requests in the loop body stay parallel. Before a write
   replays (a change in place, or an assignment), the value must be in the state the write found
   it in; otherwise the run stops with `Divergence` instead of losing a write.
-- **Direct and agent mode** are both covered, on the Pydantic AI and LangChain adapters.
+- **Direct and agent mode** are both covered, on the Pydantic AI and LangChain adapters. Codex,
+  Claude and an ACP agent can be the whole run's agent (`--agent codex`, or from Python
+  `adapter="codex", mode="agent"`) or be selected in the program (`> agent:`).
 
 What runs on every attempt: what rebuilds the program in memory (the prelude, type expressions,
 defaults, a judge's definition), and values that are functions or connections (a history
@@ -356,8 +358,6 @@ Refused with an error before the first request:
   from `.cache.kedi`.
 - The check reads the program and every `.kedi` module it imports. A module it cannot find stops
   the run.
-- **Default adapters** other than `pydantic` and `langchain`. Codex, Claude, an ACP or A2A
-  agent and a JSON-RPC bridge are durable where the program selects them with `> agent:`.
 
 Refused when it starts inside a durable run:
 - **A package adapter with a Python class.** A package's JSON-RPC bridge is durable.
@@ -441,7 +441,7 @@ the following, with the trace frames of the Kedi statement that made each one:
 
 The hook sits inside Kedi's request admission, so budgets count replayed requests. It is
 private, and its shape is not a decided contract. `kedi_durable/seam.py` lists what the package
-still reaches into: `kedi.app.run_program_cli`, and the harness adapters it refuses.
+still reaches into: `kedi.app.run_program_cli`, and the package adapter it refuses.
 
 ## Development
 
