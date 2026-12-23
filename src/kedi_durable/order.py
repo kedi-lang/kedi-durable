@@ -33,6 +33,9 @@ from dataclasses import dataclass, field
 from math import inf
 from typing import Any
 
+from kedi.engine import waiting
+from kedi.promise import DependentFuture
+
 from .naming import around
 from .store import RecordedUnit
 
@@ -47,7 +50,7 @@ class _Waiter:
     until: float
     scopes: tuple[str, ...]
     around: frozenset[str]  # it, and the units it runs inside of: they wait with it
-    come: Future[None] = field(default_factory=Future)
+    come: Future[None] = field(default_factory=DependentFuture)
 
 
 class Order:
@@ -109,8 +112,9 @@ class Order:
             return False
         try:
             # On an event loop it cannot: what comes before the unit may need the loop to go on.
-            while not _on_a_loop() and not wait([waiter.come], LIMIT).done:
-                self._goes_without(waiter)
+            with waiting(waiter.come):
+                while not _on_a_loop() and not wait([waiter.come], LIMIT).done:
+                    self._goes_without(waiter)
         finally:
             self._goes_on(waiter)
         return True
@@ -121,8 +125,9 @@ class Order:
             return
         come = asyncio.wrap_future(waiter.come)
         try:
-            while not (await asyncio.wait([come], timeout=LIMIT))[0]:
-                self._goes_without(waiter)
+            with waiting(waiter.come):
+                while not (await asyncio.wait([come], timeout=LIMIT))[0]:
+                    self._goes_without(waiter)
         finally:
             self._goes_on(waiter)
 

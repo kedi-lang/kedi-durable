@@ -7,8 +7,10 @@ replaying makes the write again without the effect."""
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from dataclasses import dataclass, field
-from threading import Event
+from threading import Event, Thread
+from time import sleep
 from typing import Any
 
 import pytest
@@ -17,6 +19,7 @@ from kedi.errors import KediTraceFrame
 from kedi_durable import seam
 from kedi_durable.codec import Unrecordable
 from kedi_durable.engine import Divergence, DurableRun, UnknownOutcome
+from kedi_durable.errors import RequestFailed
 from kedi_durable.hooks import DurableHook
 from kedi_durable.naming import digest_of
 from kedi_durable.store import Journal
@@ -90,6 +93,7 @@ class World:
         self.bad: tuple[str, ...] = ()
         self.risk = "mutating"
         self.procedure = True
+        self.left: Any = None  # makes the requests that a call, or a step, leaves behind
 
     def note(self, x: str) -> str:
         """The procedure: a unit inside it, then its write to the program."""
@@ -111,6 +115,8 @@ class World:
     def fail_after(self, x: str) -> str:
         """``note``, which then fails for the words in ``bad`` with an error a model can read."""
         said = self.note(x)
+        if self.left is not None:
+            self.hook.requested(self.left(x))
         if x in self.bad:
             raise LookupError(f"no {x}")
         return said
@@ -120,7 +126,8 @@ class World:
         resume, the harness goes on with the earlier attempt (Codex continuing on its thread).
         ``swallow``: a call's error goes back to the model as text (a Codex tool callback).
         ``"die"`` as a word: the process dies there, after the calls before it; ``"503"``: the
-        turn fails there with an ordinary error."""
+        turn fails there with an ordinary error; ``"step"``: a handler of the program leaves a
+        request behind, around a tool of the harness's own."""
 
         def run_turn(interrupted: bool = False, name: str | None = None) -> Any:
             self.names.append(name)
@@ -132,6 +139,9 @@ class World:
                         raise Killed
                     if word == "503":
                         raise RuntimeError("503 from the harness")
+                    if word == "step":
+                        self.hook.requested(self.left(word))
+                        continue
                     call = Call(
                         self.notes, "note", {"x": word}, risk=self.risk, procedure=self.procedure
                     )
@@ -404,3 +414,43 @@ def test_a_turn_sent_again_tries_a_failed_call_again(journal: Journal) -> None:
     resumed = World(journal)
     assert resumed.turn("a").value == "answer" and resumed.errors == []
     assert resumed.state == ["a"] and EFFECTS == ["a"]
+
+
+@pytest.mark.parametrize("word", ["a", "step"])
+def test_a_call_and_a_turn_end_after_the_requests_made_in_them(journal: Journal, word: str) -> None:
+    """Also where a finished turn makes its call again."""
+    ended: list[tuple[str, list[str]]] = []
+
+    def left(x: str) -> Future[str]:
+        def end() -> None:
+            sleep(0.05)
+            ended.append((x, [unit.status for unit in journal.units("r1").values()]))
+            answer.set_result("fig")
+
+        answer: Future[str] = Future()
+        Thread(target=end).start()
+        return answer
+
+    for attempt in range(2):
+        world = World(journal)
+        world.left = left
+        assert world.turn(word).value == "answer"
+        assert len(ended) == (1 if word == "step" else attempt + 1)
+    before = ["started"] if word == "step" else ["started", "started", "done"]
+    assert ended[0] == (word, before)  # the turn, its call, and the unit in that
+
+
+def test_a_request_that_fails_in_a_call_stops_the_turn(journal: Journal) -> None:
+    def left(x: str) -> Future[str]:
+        answer: Future[str] = Future()
+        answer.set_exception(ConnectionError("no answer"))
+        return answer
+
+    first = World(journal)
+    first.left = left
+    with pytest.raises(RequestFailed, match="a request that .* made failed") as stopped:
+        first.turn("a", swallow=True)  # its error goes back to the model, and the run ends for it
+        first.run.ended()
+    assert isinstance(stopped.value.error, ConnectionError)
+    assert World(journal).turn("a").value == "answer"
+    assert EFFECTS == ["a"]  # the call ran again, and what had finished in it did not

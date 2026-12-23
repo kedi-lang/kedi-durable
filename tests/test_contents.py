@@ -20,7 +20,7 @@ import pytest
 from kedi.promise import KediPromise
 
 from kedi_durable import codec
-from kedi_durable.contents import BUSY, OPAQUE, SKIP, look, mark, snapshot, state
+from kedi_durable.contents import BUSY, OPAQUE, SKIP, look, look_aside, mark, snapshot, state
 from kedi_durable.objects import fill, is_definition
 
 
@@ -117,6 +117,58 @@ def test_a_value_whose_lock_is_held_is_being_changed() -> None:
         assert mark(held, runtime()) is OPAQUE and state(held, runtime()) is None
         assert isinstance(contents([held], runtime(), own), bytes)  # it goes by its name there
     assert isinstance(contents([held], runtime()), bytes)
+
+
+class Index:
+    """It leaves out what it works out from its rows, and its client."""
+
+    def __init__(self, *rows: Any, client: Any = None) -> None:
+        self.rows, self.client = list(rows), client
+        self.by_name = {str(row): row for row in rows}
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"rows": self.rows}
+
+
+def aside(value: Any) -> Any:
+    return look_aside(look(value, runtime()), runtime(), codec.NOTHING)
+
+
+def test_a_second_look_finds_what_a_class_leaves_out() -> None:
+    inner = Index([1])
+    index = Index([2], inner)
+    before = aside([index])
+    assert {id(index.by_name), id(inner.by_name)} <= before.aside.met.keys()
+    assert not {id(index.by_name), id(inner.by_name)} & before.met.keys()
+    assert [row[0] for row in before.rows.values()] == [index, inner]
+    # What it tells is no part of the state of the value.
+    inner.by_name["other"] = inner.rows[0]
+    after = aside([index])
+    assert after.mark == before.mark and after.aside.mark != before.aside.mark
+    inner.by_name["other"] = [1]  # an object like the one in the rows
+    assert aside([index]).aside.mark != after.aside.mark
+    assert aside([[1]]).aside is None
+
+
+def test_a_client_and_an_answer_that_has_not_come_stay_out() -> None:
+    answer: Future[Any] = Future()
+    index = Index(client=iter(()))
+    index.by_name["later"] = KediPromise(answer, "later")
+    found = aside([index])
+    [(_, _, stays, made)] = found.rows.values()
+    assert stays == ("by_name", "client") and made and found.renewed
+    answer.set_result({"later": "fig"})
+    [(_, _, stays, made)] = aside([index]).rows.values()
+    assert stays == ("client",) and made
+
+
+def test_a_value_is_being_changed_while_what_it_leaves_out_is() -> None:
+    guarded = Guarded()
+    index = Index()
+    index.by_name["guarded"] = guarded
+    assert isinstance(aside([index]).mark, bytes)
+    with guarded.lock:
+        assert aside([index]).mark is BUSY and isinstance(contents([index], runtime()), bytes)
 
 
 def test_a_preludes_object_and_function_go_by_their_names() -> None:

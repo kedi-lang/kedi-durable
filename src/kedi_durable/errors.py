@@ -23,5 +23,14 @@ class DuplicateUnit(DurableError):
     """Two units in one attempt got the same key (for example, two tool calls with one id)."""
 
 
+class RequestFailed(DurableError):
+    """A request failed that a unit's code had made and left behind. The unit is not over without
+    it, so the run ends here: with ``error``, the request's own, as a plain run does."""
+
+    def __init__(self, message: str, error: Exception | None = None) -> None:
+        super().__init__(message)
+        self.error = self.__cause__ = error
+
+
 class Unrecordable(DurableError):
     """A value cannot be recorded, so the unit that produced it cannot be replayed."""

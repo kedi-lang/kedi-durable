@@ -40,19 +40,22 @@ class Cut(BaseException):
 
 
 class Script:
-    """Answers the requests, and cuts the run at the ``cut``-th."""
+    """Answers the requests, and cuts the run at the ``cut``-th, or at the one that asks it."""
 
     cuts_with: type[BaseException] = Cut
 
     def __init__(self) -> None:
-        self.asked = self.cut = 0
+        self.asked = 0
+        self.cut: int | str = 0
+        self.answered: list[str] = []
 
     def calls(self, prompt: str, tools: Mapping[str, Any]) -> list[tuple[str, dict[str, str]]]:
         """A request comes. The calls that the model makes for the prompt, with the schemas of
         what the tools take."""
         self.asked += 1
-        if self.asked == self.cut:
+        if self.cut in (self.asked, prompt):
             raise self.cuts_with
+        self.answered.append(prompt)
         calls = re.findall(r"(\w+)\((\w+)\)", prompt)
         if "Weather in" in prompt:
             calls = [("lookup", "Ankara")]
@@ -115,7 +118,7 @@ def answers_with(monkeypatch: pytest.MonkeyPatch, adapter: Any) -> None:
 def durable(program: Path, folder: Path, script: Script) -> Callable[..., str]:
     mode: Any = "agent" if "> use:" in program.read_text() else "direct"
 
-    def run(run_id: str | None = None, cut: int = 0) -> str:
+    def run(run_id: str | None = None, cut: int | str = 0) -> str:
         script.asked, script.cut = 0, cut
         if run_id is None:
             return app.run_program_cli(str(program), adapter="pydantic", model=None, mode=mode)[1]

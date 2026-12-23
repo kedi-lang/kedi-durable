@@ -57,13 +57,19 @@ outcome = kedi_durable.run("report.kedi", run_id="report-2026-12-20", args={"cit
 print(outcome.result)
 ```
 
-The journal is one SQLite file. Its schema is version 9: a journal an older kedi-durable wrote is
+The journal is one SQLite file. Its schema is version 14: a journal an older kedi-durable wrote is
 refused, so use a new journal file.
 
 ## What is recorded
 
 - **Units:** a unit is one model request, one tool call, or one Python execution in the program
   body. Each one is recorded once it finishes. A tool's start is recorded before its body runs.
+- **Requests that nothing waits for:** a tool that is a Kedi procedure, a handler or a line of
+  Python can be over before a request it made has its answer (`[note] << ...`, with nothing there
+  that reads `<note>`). A plain run waits for such requests when the program ends. In a durable
+  run the tool, the handler or the line ends after them, so its record stands for all it did, and
+  a model reads such a tool's result that much later. If one of them fails, the run ends there
+  with the error a plain run ends with, and the next start makes the request again.
 - **Hook events** whose chain has handlers (`> hooks:`, handlers registered from Python, and
   `> guards:` judges) are units: a resume replays what they decided (a denial, an edited prompt
   or arguments) without running them again. A chain the run died in runs again on resume,
@@ -130,7 +136,8 @@ refused, so use a new journal file.
     failed, whose error the model read, is one of them: what it wrote before it failed is
     written again.
   - A turn that failed with an ordinary error (a 503) after it made calls is resumed as one the
-    run died in. Tried again in the same process, its new calls are new.
+    run died in, though `ask` does not ask about it. Tried again in the same process, its new
+    calls are new.
   - A Codex turn the run died in, which Codex goes on with (it is asked to continue, or its
     thread holds the finished turn): before each call Codex makes, the calls the attempt
     finished before it replay, in their place; those it never makes again replay when the turn
@@ -357,6 +364,8 @@ An example. The artifact is made at 10:00 and the power goes at 10:20.
   - `"ask"` asks on a terminal. Without a terminal it stops with `UnknownOutcome`.
   - Python waits for the answers it names before it counts as started, so a crash while it only
     waits is not an interrupted unit.
+  - What failed with an error is no such unit: it ended. The next start runs it again without a
+    question, also under `"ask"`, and what it had done outside the program is done again.
 
 Python records do not wait for the disk one by one: every earlier record is on disk before a model
 request is sent or a tool starts, and when the run ends. Python that finished after the last of
@@ -382,6 +391,10 @@ Refused when it starts inside a durable run:
 - **A package adapter with a Python class.** A package's JSON-RPC bridge is durable.
 
 Refused when it happens:
+- **A request made in a tool that needs the answer the tool is a part of:** the tool asks
+  something with `<late>` in it and does not read the answer, and `late` comes after the request
+  that called the tool. A plain run ends the tool without it. Here the two would wait for each
+  other, so the run stops.
 - **A Codex turn with code mode**, whose submissions are kept outside its answer.
 - **An artifact made in an inventory the run does not keep** (one Python opens with a session
   of its own): the unit that makes it stops the run, since a resume could not restore it.
@@ -408,9 +421,10 @@ Known gaps:
     again, and unless it does the same again, the later line's work does not fit any more.
   - A harness (Codex, Claude, a bridge) made such calls at the same time and they wrote one value
     in turns: a finished turn replays its calls one after another.
-- **A finished tool call with a failed request in it:** a tool that is a Kedi procedure can answer
-  its model without a request it made (`[note] << ...` that only a later line uses). If that
-  request fails, the program does in its end, and every resume stops with `ReplayedFailure`.
+  - Work that was cut while another call of the same answer went on to its end. What the cut one
+    had done to the value by then is in the other's record, and it runs again. If the value is a
+    prelude's, the run stops. If it is a binding, it goes on with the warning that a line runs
+    again, and the value can have that part twice.
 - **An object in two places** is one object after a resume, or the run stops:
   - An approval or a hook's handler, or a tool, that puts what a binding holds into a prelude value
     stops the first attempt. A Python line of the program can do it.

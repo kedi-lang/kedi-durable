@@ -21,6 +21,8 @@ unit runs, the run looks it up by its key:
   ends the call where it ended the first time (:class:`ReplayedFailure`).
 - **A unit that failed inside another** may leave a record of the failure (``failed``). It is
   replayed only when the unit around it is, and otherwise runs live.
+- **The requests made in a unit** end before it does, also those whose answers its code never
+  reads. The run stops for one that failed (:class:`~kedi_durable.errors.RequestFailed`).
 - **What a unit did to the values of the preludes** is part of its record, and done again when it
   replays (:class:`~kedi_durable.prelude.Preludes`).
 - **The units replay in the order they ended in,** also those of flows that ran at the same time,
@@ -44,18 +46,21 @@ import asyncio
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterator
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial, wraps
 from typing import Any, Literal, cast
 
+from kedi.engine import EndlessWaitError, waiting
+
 from .errors import (
     ConcurrentRepeat,
     Divergence,
     DuplicateUnit,
     DurableError,
+    RequestFailed,
     UnknownOutcome,
 )
 from .known import Answer
@@ -128,6 +133,7 @@ class Unit:
     # What waits for it is told that it ended once the program has its value (bindings.Statement).
     ended: Callable[[Callable[[], None]], None] = lambda tell: tell()
     windows: list[Any] = field(default_factory=list)  # over the bindings its record leaves out
+    requests: list[Future[Any]] = field(default_factory=list)  # that its code made
 
 
 @dataclass
@@ -768,6 +774,67 @@ class DurableRun:
     @property
     def stopped(self) -> DurableError | None:
         return self._stopped
+
+    # The requests a unit makes ------------------------------------------------------------------
+
+    def whole(self, unit: Unit, code: Callable[[], Any]) -> Any:
+        """Run the unit's code, to the end of the requests it made. It waits by itself only for
+        those whose answers it uses, and Kedi for the rest when the program ends. A record made
+        before that would answer for what those requests never did."""
+        try:
+            value = code()
+        except Exception:
+            self._end_requests(unit)
+            raise
+        self._end_requests(unit)
+        return value
+
+    async def awhole(self, unit: Unit, code: Callable[[], Awaitable[Any]]) -> Any:
+        try:
+            value = await code()
+        except Exception:
+            await self._aend_requests(unit)
+            raise
+        await self._aend_requests(unit)
+        return value
+
+    def _end_requests(self, unit: Unit) -> None:
+        for request in unit.requests:  # there can be more of them by then
+            with self._ends(unit, request), suppress(CancelledError):
+                request.exception()
+
+    async def _aend_requests(self, unit: Unit) -> None:
+        for request in unit.requests:
+            with self._ends(unit, request):
+                ended = asyncio.wrap_future(request)
+                await asyncio.wait([ended])
+                _ = ended.cancelled() or ended.exception()  # it is read from the request itself
+
+    @contextmanager
+    def _ends(self, unit: Unit, request: Future[Any]) -> Iterator[None]:
+        """The body waits for a request the unit made. If it failed the run stops, as a plain one
+        does at its end, and the next start makes it again: the unit is not over without it."""
+        try:
+            with waiting(request):
+                yield
+        except EndlessWaitError:
+            raise self.stop(
+                DurableError(
+                    f"{unit.label} made a request that needs the answer it is itself a part of. A "
+                    "durable run records the two together, so neither could ever go on: make that "
+                    "request outside of it, or run the program without durability"
+                )
+            ) from None
+        try:
+            error = request.exception()
+        except CancelledError:  # as another one failed: the program ends with that error
+            raise self.stop(
+                RequestFailed(f"a request that {unit.label} made was cancelled")
+            ) from None
+        if isinstance(error, Exception):
+            raise self.stop(RequestFailed(f"a request that {unit.label} made failed", error))
+        if error is not None:
+            raise error
 
     def _start_waits(self, unit: Unit) -> bool:
         return not unit.batched or self.interrupted_tools == "ask"

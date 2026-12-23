@@ -20,6 +20,7 @@ import threading
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, cast
 
 from pydantic import TypeAdapter
@@ -553,6 +554,12 @@ class DurableHook:
         for window in open_windows():
             window.assigned(owner, name)
 
+    def requested(self, future: Any) -> None:
+        """The program made a request. The unit that did ends after it."""
+        unit = current_unit()
+        if unit is not None:
+            unit.requests.append(future)
+
     def turn_step(self, step: Any, run_step: Any) -> Any:
         """What Kedi runs inside a harness turn for a tool of the harness's own: the program's
         hooks, or its approval handler. It is part of the turn, which replays whole."""
@@ -638,7 +645,7 @@ class DurableHook:
                 _durability()._counting_tool_attempts() as attempts,
             ):
                 try:
-                    outcome = _Outcome(value=await send())
+                    outcome = _Outcome(value=await run.awhole(unit, send))
                 except ToolRetryError as error:
                     outcome = _Outcome(retry=error)
                 except waits:
@@ -668,7 +675,7 @@ class DurableHook:
                 _durability()._counting_tool_attempts() as attempts,
             ):
                 try:
-                    outcome = _Outcome(value=send())
+                    outcome = _Outcome(value=run.whole(unit, send))
                 except ToolRetryError as error:
                     outcome = _Outcome(retry=error)
                 except Exception:
@@ -755,7 +762,7 @@ class DurableHook:
 
         def ask() -> Answer:
             with self._unrecorded(run, unit, unit.label, handler=call.handler):
-                live.append(decide())
+                live.append(run.whole(unit, decide))
             return self._answer(run, unit, call, live[0])
 
         payload = run.run(unit, ask)
@@ -770,7 +777,7 @@ class DurableHook:
 
         async def ask() -> Answer:
             with self._unrecorded(run, unit, unit.label, handler=call.handler):
-                live.append(await decide())
+                live.append(await run.awhole(unit, decide))
             return self._answer(run, unit, call, live[0])
 
         payload = await run.arun(unit, ask)
@@ -800,7 +807,7 @@ class DurableHook:
 
         def execute() -> Answer:
             with self._unrecorded(run, unit, unit.label):
-                live.append(run_chain())
+                live.append(run.whole(unit, run_chain))
             return self._dumps(run, unit, live[0])
 
         payload = run.run(unit, execute)
@@ -815,7 +822,7 @@ class DurableHook:
 
         async def execute() -> Answer:
             with self._unrecorded(run, unit, unit.label):
-                live.append(await run_chain())
+                live.append(await run.awhole(unit, run_chain))
             return self._dumps(run, unit, live[0])
 
         payload = await run.arun(unit, execute)
@@ -857,12 +864,14 @@ class DurableHook:
                 try:
                     try:
                         sent = run_turn(interrupted, name, run.work(unit))
-                        live.append(await _until_stopped(run, turn.notes, sent))
+                        ended = partial(_until_stopped, run, turn.notes, sent)
+                        live.append(await run.awhole(unit, ended))
                     except _durability()._LostWork:
                         await run.works(unit, None)
                         run.interrupted(unit)
                         sent = run_turn(interrupted, name, None)
-                        live.append(await _until_stopped(run, turn.notes, sent))
+                        ended = partial(_until_stopped, run, turn.notes, sent)
+                        live.append(await run.awhole(unit, ended))
                     made.extend(_turn_artifacts(live[0]))
                     if turn.notes.kept:
                         for key, record in self._kept_calls(state, None):
@@ -900,8 +909,9 @@ class DurableHook:
             state = self._open_turn(run, unit, turn)
             with _restorable(run, unit) as made:
                 try:
+                    sent = partial(run_turn, interrupted, _turn_name(run, unit))
                     with run.turn(turn.notes.stopped.set):
-                        live.append(run_turn(interrupted, _turn_name(run, unit)))
+                        live.append(run.whole(unit, sent))
                     made.extend(_turn_artifacts(live[0]))
                     if turn.notes.kept:
                         for key, record in self._kept_calls(state, None):
@@ -1009,13 +1019,15 @@ class DurableHook:
         call_unit, data = self._replay_unit(run, key, record, turn)
         ran: list[bool] = []
 
+        async def call() -> Any:
+            value = turn.call(data["tool"], data["arguments"], data["call_id"])
+            return await value if inspect.isawaitable(value) else value
+
         async def again() -> Answer:
             ran.append(True)
             token = _durability()._turn_notes.set(None)
             try:
-                value = turn.call(data["tool"], data["arguments"], data["call_id"])
-                if inspect.isawaitable(value):
-                    value = await value
+                value = await run.awhole(call_unit, call)
             except Exception:
                 if not call_unit.failed or run.stopped is not None:
                     raise
@@ -1030,13 +1042,14 @@ class DurableHook:
 
     def _replay_call_sync(self, run: DurableRun, key: str, record: Any, turn: Any) -> None:
         call_unit, data = self._replay_unit(run, key, record, turn)
+        call = partial(turn.call, data["tool"], data["arguments"], data["call_id"])
         ran: list[bool] = []
 
         def again() -> Answer:
             ran.append(True)
             token = _durability()._turn_notes.set(None)
             try:
-                value = turn.call(data["tool"], data["arguments"], data["call_id"])
+                value = run.whole(call_unit, call)
             except Exception:
                 if not call_unit.failed or run.stopped is not None:
                     raise
@@ -1144,7 +1157,7 @@ class DurableHook:
                     _durability()._counting_tool_attempts() as attempts,
                 ):
                     counted.append(attempts)
-                    live.append(await run_call())
+                    live.append(await run.awhole(unit, run_call))
                     data = {
                         **record,
                         "value": live[0],
@@ -1179,7 +1192,7 @@ class DurableHook:
                     _durability()._counting_tool_attempts() as attempts,
                 ):
                     counted.append(attempts)
-                    live.append(run_call())
+                    live.append(run.whole(unit, run_call))
                     data = {
                         **record,
                         "value": live[0],
@@ -1248,7 +1261,7 @@ class DurableHook:
                 program.running(),
                 _restorable(run, unit),
             ):
-                live.append(execute())
+                live.append(run.whole(unit, execute))
             with _stopping(run):
                 return watched[0].record(unit.label, live[0])
 

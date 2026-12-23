@@ -725,6 +725,12 @@ SOURCES["native_binding"] = (
     "> approval: `lambda request: allow(approve(request.arguments['word']))`\n> hooks:\n    pre_tool_use: `lambda event: (before(event.arguments['word']), None)[1]`\n"
     "[a] << Run one two\n[b] << Name a fruit for Oslo, after <a>\n= <`(b, seen)[1]`> / <b>\n"
 )
+# A Kedi tool the harness calls leaves a request behind.
+SOURCES["native_left_behind"] = (
+    "@note(x: str) -> str:\n  [f] << Name a slow fruit for <x>\n  = noted <x>\n"
+    "> approval: allow\n> use: note\n[r] << Call note(1)\n"
+    "[b] << Name a fruit for Oslo, after <r>\n= <r> / <b>\n"
+)
 # The same handlers around a Kedi tool, outside a turn.
 SOURCES["procedure_handlers"] = (
     "```\nfrom harness_tools import allow, file_report\n```\n~Weather(summary: str, temp: int)\n"

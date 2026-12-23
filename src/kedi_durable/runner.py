@@ -23,7 +23,7 @@ from typing import Any, cast
 
 from ._version import __version__
 from .engine import DivergenceMode, DurableRun, InterruptedTools, UnitCounts
-from .errors import DurableError
+from .errors import DurableError, RequestFailed
 from .inventories import Inventories, run_directory
 from .naming import digest_of
 from .program import program_files
@@ -225,9 +225,11 @@ def _recorded(store: Journal, durable: DurableRun, program: Callable[[], str]) -
         durable.ended()
         status = "finished"
         return result
-    except Exception as exc:
+    except Exception as raised:
+        stop = durable.stopped
+        exc = (stop.error if isinstance(stop, RequestFailed) else None) or raised
         error = f"{type(exc).__name__}: {exc}"
-        raise
+        raise exc
     except BaseException as exc:  # Ctrl-C, SystemExit: the run can resume
         status, error = "interrupted", type(exc).__name__
         raise
