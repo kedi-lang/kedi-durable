@@ -1,0 +1,11 @@
+```
+class User:
+    def __init__(self, name):
+        self.name = name
+USERS = [User('ann'), User('bob')]
+def place(user):
+    return USERS.index(user) if user in USERS else -1
+```
+[u: Any] = `USERS[1]`
+[b] << Name a fruit for Oslo
+= <`(b, place(u))[1]`> / <b>

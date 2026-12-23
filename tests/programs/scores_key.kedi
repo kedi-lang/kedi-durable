@@ -1,0 +1,10 @@
+```
+class User:
+    def __init__(self, name):
+        self.name = name
+USERS = [User('ann'), User('bob')]
+SCORES = {user: len(user.name) for user in USERS}
+```
+[u: Any] = `USERS[0]`
+[b] << Name a fruit for Oslo
+= <`(b, SCORES.get(u, 'none'))[1]`> / <`[SCORES.get(user, 'none') for user in USERS]`> / <b>

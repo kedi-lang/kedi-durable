@@ -1,0 +1,12 @@
+```
+import numpy as np
+GRID = np.zeros((2, 2), int)
+ROW = GRID[0]
+def bump():
+    ROW[0] += 1
+    return int(GRID[0, 0])
+```
+[p: int] = `bump()`
+[b] << Name a fruit for Oslo
+[q: int] = `(b, bump())[1]`
+= <`[p, q]`> / <b>

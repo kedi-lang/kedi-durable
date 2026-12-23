@@ -1,0 +1,16 @@
+```
+from collections import OrderedDict
+class LRU(OrderedDict):
+    def __init__(self, size):
+        super().__init__()
+        self.size = size
+    def put(self, key, value):
+        self[key] = value
+        if len(self) > self.size:
+            self.popitem(last=False)
+CACHE = LRU(2)
+```
+`CACHE.put('a', 1)`
+[b] << Name a fruit for Oslo
+`(b, CACHE.put('b', 2))`
+= <`list(CACHE)`> / <b>

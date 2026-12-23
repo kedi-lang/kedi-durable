@@ -1,0 +1,14 @@
+```
+class Node:
+    def __init__(self, name, parent=None):
+        self.name, self.parent, self.children = name, parent, []
+    def add(self, name):
+        self.children.append(Node(name, self))
+```
+[tree: Any] = `Node('root')`
+`tree.add('a')`
+[h] << Say hi
+`(h, tree.add('b'))`
+[b] << Name a fruit for Oslo
+`(b, tree.add('c'))`
+= <`[c.parent is tree for c in tree.children]`> / <b>

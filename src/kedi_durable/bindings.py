@@ -56,10 +56,6 @@ def _wait(values: Iterable[Any]) -> None:
                 pass
 
 
-def _given(record: int, binding: str, number: int) -> Reference:
-    return record, (binding,), number
-
-
 def _is_given(reference: Reference, record: int) -> bool:
     return reference[0] == record and isinstance(reference[1], tuple) and len(reference[1]) == 1
 
@@ -78,19 +74,28 @@ class _LineAnswer(Answer):
     assigned: Mapping[str, str] = field(default_factory=dict)
 
     def named(self, record: int, ident: int) -> Reference | None:
-        for binding, found in self.looks.items():
-            if ident in found.met:
-                return _given(record, binding, found.met[ident][0])
-        return _given(record, self.others[ident], 0) if ident in self.others else None
+        for met, place in self._places():
+            if ident in met:
+                return record, place, met[ident][0]
+        return (record, (self.others[ident],), 0) if ident in self.others else None
+
+    def _places(self) -> list[tuple[Mapping[int, tuple[int, Any]], tuple[str]]]:
+        return [(found.met, (binding,)) for binding, found in self.looks.items()]
 
     def written(self, known: Known, record: int, before: Named) -> bytes:
         """The fingerprints of what the bindings must hold when this is done again, the objects of
         theirs that the preludes' values have now, and the rest."""
-        names = known.names
+        names, places = known.names, self._places()
 
         def named(item: Any) -> tuple[Reference, Any]:
-            found = names.get(id(item)) or before.get(id(item))
-            return found or (self.named(record, id(item)), item)  # type: ignore[return-value]
+            ident = id(item)
+            found = names.get(ident) or before.get(ident)
+            if found is not None:
+                return found
+            for met, place in places:
+                if ident in met:
+                    return (record, place, met[ident][0]), item
+            return (record, (self.others[ident],), 0), item
 
         with codec.unrecordable(self.what):
             mine = [found.met for found in self.looks.values()]
@@ -107,7 +112,8 @@ class _LineAnswer(Answer):
             for ident in found.met.keys() & names.keys()
             if ident not in found.stops
         ]
-        used = {name[1][0] for name, _ in (*theirs, *whole) if _is_given(name, record)}
+        used = {name[1] for name, _ in (*theirs, *whole) if name[0] == record}
+        used = {place[0] for place in used if type(place) is tuple and len(place) == 1}
         used |= {binding for _, binding, _ in kept}
         marks = {
             name: contents.fingerprint(self.looks[name].mark) for name in used & self.looks.keys()
@@ -266,6 +272,7 @@ class Replay:
             for name in self._found
             if name in self._held and type(self._held[name]) not in ATOMS
         }
+        self._inside: dict[str, list[Any]] = {}  # the objects of each, by their numbers
         self._replaced: list[tuple[Any, Any]] = []
         self.given: tuple[tuple[Reference, Any], ...] = ()
         if self._strayed() is None:
@@ -278,7 +285,9 @@ class Replay:
         """An object the line was given."""
         if binding not in self._looks:
             return self._held[binding]
-        return [*self._looks[binding].met.values()][number][1]
+        if binding not in self._inside:
+            self._inside[binding] = [item for _, item in self._looks[binding].met.values()]
+        return self._inside[binding][number]
 
     def _strayed(self) -> str | None:
         """A binding that does not hold what it held when the line ran."""

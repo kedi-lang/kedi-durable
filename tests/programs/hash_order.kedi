@@ -1,0 +1,20 @@
+```
+import random
+class User:
+    def __init__(self, name):
+        self.name, self.logins = name, 0
+# In another order in every attempt, as a set is.
+NAMES = random.sample(['ann', 'bob', 'cem', 'dan', 'eda', 'fay', 'gus'], 7)
+USERS = [User(name) for name in NAMES]
+BY_NAME = {user.name: user for user in USERS}
+def login(name):
+    BY_NAME[name].logins += 1
+def report():
+    return sorted((user.name, user.logins) for user in USERS)
+```
+[u: Any] = `BY_NAME['cem']`
+`login('dan')`
+`setattr(u, 'logins', 3)`
+[b] << Name a fruit for Oslo
+`(b, login('cem'), login('dan'))`
+= <`[f'{name} {logins}' for name, logins in report()]`> / <`u.name`> / <`u in USERS`> / <b>

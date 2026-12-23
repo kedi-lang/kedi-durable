@@ -70,7 +70,7 @@ class Attempt:
         return None if value is None else Answer(value, self.runtime, "an answer")
 
     def ends(self, key: str, *, status: str = "done", answer: Any = None) -> None:
-        unit = SimpleNamespace(key=key, kind="tool", label=key)
+        unit = SimpleNamespace(key=key, kind="tool", label=key, windows=[])
         self.seq += 1
         left, said, _ = self.preludes.leaves(
             unit, self.answer(answer), record=self.seq, done=status == "done"

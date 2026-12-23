@@ -78,8 +78,14 @@ def snapshot(value: Any, runtime: Any, own: Own = NOTHING) -> Any:
 def mark(value: Any, runtime: Any, own: Own = NOTHING) -> Any:
     """What tells one state of a value from another in this process: its snapshot, or the value
     itself when it cannot change."""
-    snap = snapshot(value, runtime, own)
-    return atom(value) if snap is SKIP else snap
+    return mark_of(value, look(value, runtime, own))
+
+
+def mark_of(value: Any, found: Look) -> Any:
+    """The same, from a look at the value."""
+    if found.mark is SKIP:
+        return atom(value)
+    return OPAQUE if found.mark is BUSY else found.mark
 
 
 def atom(value: Any) -> tuple[type, Any]:

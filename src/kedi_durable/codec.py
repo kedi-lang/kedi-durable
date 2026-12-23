@@ -31,6 +31,8 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
+from itertools import groupby
+from operator import itemgetter
 from types import FunctionType, MappingProxyType, ModuleType
 from typing import Any
 
@@ -375,12 +377,10 @@ def write(
 
 def _in_runs(references: list[Reference]) -> list[tuple[int, Any, Any]]:
     """The names, those that follow each other in one place together, with their numbers."""
-    runs: list[tuple[int, Any, list[int]]] = []
-    for record, place, number in references:
-        if not runs or runs[-1][:2] != (record, place):
-            runs.append((record, place, []))
-        runs[-1][2].append(number)
-    return [(record, place, _counted(numbers)) for record, place, numbers in runs]
+    return [
+        (record, place, _counted([number for _, _, number in run]))
+        for (record, place), run in groupby(references, itemgetter(0, 1))
+    ]
 
 
 def _counted(numbers: list[int]) -> Any:

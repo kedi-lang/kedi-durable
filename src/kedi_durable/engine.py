@@ -99,6 +99,7 @@ class Unit:
     site: str | None = None  # a turn's call: the statement of its turn, where it is approved
     code: Any = None  # the program's code that runs, if known (reach.Values.reach); () for none
     given: tuple[Any, ...] = ()  # what a line that replays put into the preludes (bindings.Replay)
+    windows: list[Any] = field(default_factory=list)  # over the bindings its record leaves out
 
 
 @dataclass

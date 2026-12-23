@@ -1,0 +1,17 @@
+```
+class Section:
+    def __init__(self, doc, title):
+        self.doc, self.title = doc, title
+    def write(self, text):
+        self.doc.words += len(text.split())
+class Doc:
+    def __init__(self):
+        self.sections, self.words = [], 0
+    def section(self, title):
+        self.sections.append(Section(self, title))
+DOC = Doc()
+```
+`DOC.section('Intro')`
+[b] << Name a fruit for Oslo
+`(b, DOC.sections[0].write('one two three'))`
+= <`DOC.words`> / <b>

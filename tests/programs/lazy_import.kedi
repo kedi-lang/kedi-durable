@@ -1,0 +1,12 @@
+```
+js = None
+def text(x):
+    global js
+    if js is None:
+        import json as js
+    return js.dumps(x)
+```
+[p: str] = `text(1)`
+[b] << Name a fruit for Oslo
+[q: str] = `(b, text(2))[1]`
+= <q> / <b>

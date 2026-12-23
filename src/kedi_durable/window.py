@@ -17,7 +17,7 @@ that only a calling procedure holds.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Set
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -27,7 +27,7 @@ from typing import Any
 from kedi.promise import KediPromise
 
 from . import codec
-from .contents import OPAQUE, mark
+from .contents import OPAQUE, Look, look, mark, mark_of
 from .objects import ATOMS
 from .writes import Target, Writes
 
@@ -44,6 +44,7 @@ class _Value:
     name: str
     runtime: Any  # the program it is a value of
     value: Any
+    look: Look
     mark: Any
 
 
@@ -74,7 +75,8 @@ class Window:
                 # A value that cannot change in place can only be assigned over: see `assigned`.
                 if target in self._values or id(value) in own.names or _is_fixed(value):
                     continue
-                self._values[target] = _Value(name, owner, value, mark(value, owner, own))
+                found = look(value, owner, own)
+                self._values[target] = _Value(name, owner, value, found, mark_of(value, found))
         self._opened = writes.moment()
 
     @contextmanager
@@ -87,6 +89,15 @@ class Window:
 
     def close(self) -> None:
         self._writes.close_window()
+
+    def held(self, objects: Set[int]) -> dict[int, str]:
+        """Which of the objects (by their ids) the program's bindings held, and no value of a
+        prelude, before the code ran. Each with the binding."""
+        return {
+            ident: value.name
+            for value in self._values.values()
+            for ident in (value.look.met.keys() & objects) - value.look.stops
+        }
 
     def assigned(self, owner: Any, name: str) -> None:
         """Kedi or Python inside the window assigned a binding of ``owner``."""

@@ -37,9 +37,11 @@ from __future__ import annotations
 
 import pickle
 import threading
-from collections.abc import Callable, Iterable, Mapping
+from bisect import bisect_right
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from math import inf
+from operator import attrgetter
 from typing import Any
 
 from . import codec
@@ -231,7 +233,7 @@ class Preludes:
             for name, value in self._now.now.items()
             if moved
             and name not in changed
-            and self._as_held(name).mark is not OPAQUE
+            and isinstance(self._as_held(name).mark, bytes)
             and codec.held_in(codec.held_by([value]), moved)
         ]
 
@@ -352,7 +354,11 @@ class Preludes:
         for name in self._known.values_of(held) - said.keys():
             if self._is_unrecorded(name):
                 said[name] = "pinned", (), ()
-        did = self._written(unit, record, said, looks, answer) if said else None
+        did = None
+        if said:
+            did, new = self._written(unit, record, said, looks, answer)
+            before = {**before, **new}
+        self._check_bindings(unit, record)
         if answer is not None:
             payload = answer.written(self._known, record, before)
         return did, payload, stale
@@ -400,6 +406,22 @@ class Preludes:
                 "out of what its class's __getstate__ returns"
             )
 
+    def _check_bindings(self, unit: Any, record: int) -> None:
+        """What ``unit``, or a line inside it, put into the values is not what a binding of the
+        program held before. On a resume none of these run, and the value would get a copy."""
+        names = self._known.names
+        for window in unit.windows:
+            for ident, binding in window.held(names.keys()).items():
+                (by, *_), _ = names[ident]
+                if by == record or within(self._known.unit(by), unit.key):
+                    held_by = " and ".join(map(self._said, self._known.shown[ident]))
+                    raise Unrecordable(
+                        f"{unit.label} put an object that the program's {binding!r} holds into "
+                        f"{held_by}, and a durable run does not record that yet: a resume would "
+                        "have two objects there. Do it in a Python line of the program, or in a "
+                        "tool that is a Kedi procedure (both are recorded)"
+                    )
+
     def _is_unrecorded(self, name: Name) -> bool:
         """Whether no record holds a state of the value."""
         held = self._as_held(name)
@@ -413,7 +435,7 @@ class Preludes:
         said: _Changes,
         looks: Mapping[Name, Look],
         answer: Answer | None,
-    ) -> bytes:
+    ) -> tuple[bytes, codec.Named]:
         changed = [name for name, (how, *_) in said.items() if how != "pinned"]
         place = self._place(unit, changed)
         moved = any(said[name][0] in ("assigned", "deleted") for name in changed)
@@ -432,7 +454,7 @@ class Preludes:
             self._held[name].mark = found[name].mark
         values = {name: self._value(name) for name in said}
         with codec.unrecordable(f"{unit.label} (in the prelude)"):
-            dumped, losers = self._known.write(record, values, found, answer)
+            dumped, losers, new = self._known.write(record, values, found, answer)
         self._changed_before[unit.key] = changed
         if place is not None:
             self._ended[unit.key] = place
@@ -440,11 +462,12 @@ class Preludes:
             self._ended.pop(unit.key, None)
         marks = {name: _lasting(found[name].mark) for name in said}
         whole = {name: (*did, marks[name], name in losers) for name, did in said.items()}
-        return pickle.dumps((place, whole, dumped))
+        return pickle.dumps((place, whole, dumped)), new
 
     def recorded(self, key: str, seq: int) -> None:
         """The record of what the unit left is the ``seq``-th."""
         self._ended.setdefault(key, seq)
+        self._known.recorded(key, seq)
 
     def began(self, key: str) -> bytes | None:
         """For the record that a unit starts: if it had ended before, where, and what it had
@@ -468,7 +491,7 @@ class Preludes:
         name = min(after)[1]
         self._conflict(
             f"{unit.label} changed {self._said(name)}, and what "
-            f"{self._label(self._waiting(name)[0].unit)} did to it in an earlier attempt is not "
+            f"{self._label(next(self._waiting(name)).unit)} did to it in an earlier attempt is not "
             "back yet: one of the two changes would be lost"
         )
         return None
@@ -507,9 +530,22 @@ class Preludes:
                         f"{self._said(name)} was changed in this attempt before {self._label(key)} "
                         "replayed, which changed it too: one of the two changes would be lost"
                     )
-            self._put(due, key)
+            if due:
+                self._put({**self._passed(max(s.order for s in due.values())), **due}, key)
             for unit in units:
                 self._known.forget(unit)
+
+    def _passed(self, until: float, names: Iterable[Name] | None = None) -> dict[Name, _State]:
+        """The last states before ``until`` that these values (or all) were not given yet. Units
+        that ran at the same time may replay in any order, and values that hold an object together
+        must have it as it was at one moment."""
+        found = {}
+        for name in self._states if names is None else names:
+            for state in self._waiting(name):
+                if state.order >= until or not state.stands or not self._all_done(state.around):
+                    break  # what comes next holds this one's work too
+                found[name] = state
+        return found
 
     def _is_as_made(self, name: Name, state: _State) -> bool:
         """Whether the state is only what the prelude made of the value, in this attempt too."""
@@ -517,16 +553,8 @@ class Preludes:
 
     def _catch_up(self, key: str, reached: Iterable[Name]) -> None:
         """Give the values that a unit can reach the states of the units that ran beside it."""
-        if not self._states:
-            return
-        until = self._ended.get(key, inf)
-        due = {}
-        for name in reached:
-            for state in self._waiting(name):
-                if state.order >= until or not state.stands or not self._all_done(state.around):
-                    break  # what comes next holds this one's work too
-                due[name] = state
-        self._put(due, key)
+        if self._states:
+            self._put(self._passed(self._ended.get(key, inf), reached), key)
 
     def _all_done(self, keys: Iterable[str]) -> bool:
         return all(self._done(key) for key in keys)
@@ -573,13 +601,16 @@ class Preludes:
         )
         given: dict[int, Any] = {}
         names: dict[int, Any] = {}
+        lost: list[Any] = []
         for unit in dict.fromkeys(unit for _, unit, *_ in steps):
             for module, states in self._known.read(unit).items():
                 mine = [(n[1], last) for _, u, n, last in steps if u == unit and n[0] == module]
                 where: dict[int, None] = {}
                 for name, last in mine:
                     where |= dict.fromkeys(states.shows.get(name, ()) if last else ())
-                    where |= dict.fromkeys(states.lost.get(name, ()))
+                    let_go = dict.fromkeys(states.lost.get(name, ()))
+                    where |= let_go
+                    lost += [states.given[at][0] for at in let_go]
                 refused = give_all((*states.given[at], states.data.get(at)) for at in where)
                 for item in refused:
                     self._conflict(
@@ -593,6 +624,7 @@ class Preludes:
                         self._stand((module, name), states.tops.get(name, GONE))
         self._look()
         self._settle(due, given, names)
+        self._known.let_go(lost)
 
     def _stand(self, name: Name, value: Any) -> None:
         """The name stands for this object. A tuple that holds the same objects stays the same."""
@@ -616,7 +648,7 @@ class Preludes:
                     f"{self._said(name)} is not as {self._label(state.unit)} left it, once it was "
                     "given that state"
                 )
-        self._known.shows({name: found.met for name, found in looks.items()}, names)
+        self._known.show(looks, names)
         shown = self._known.shown
         for name in {name for ident in given for name in shown.get(ident, ())} - due.keys():
             found = self._look_at(name, tops)
@@ -727,10 +759,11 @@ class Preludes:
     def _state(self, name: Name, unit: str) -> _State:
         return next(state for state in self._states[name] if state.unit == unit)
 
-    def _waiting(self, name: Name) -> list[_State]:
+    def _waiting(self, name: Name) -> Iterator[_State]:
         """The states the value was not given yet, in their order."""
-        order = self._order(name)
-        return [state for state in self._states.get(name, ()) if state.order > order]
+        states = self._states.get(name, [])
+        first = bisect_right(states, self._order(name), key=attrgetter("order"))
+        return map(states.__getitem__, range(first, len(states)))
 
     def _names(self, name: Name, key: str) -> bool:
         return any(state.stands and key in state.beside for state in self._states.get(name, ()))

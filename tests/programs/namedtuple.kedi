@@ -1,0 +1,11 @@
+```
+from collections import namedtuple
+class State(namedtuple('State', 'log seen')):
+    def add(self, x):
+        self.log.append(x)
+STATE = State([], {})
+```
+`STATE.add('a')`
+[b] << Name a fruit for Oslo
+`(b, STATE.add('b'))`
+= <`STATE.log`> / <b>

@@ -1,0 +1,15 @@
+```
+import uuid
+class User:
+    def __init__(self, name):
+        self.id, self.name, self.logins = uuid.uuid4().hex, name, 0
+USERS = [User('ann'), User('bob')]
+BY_ID = {user.id: user for user in USERS}
+def login(key):
+    BY_ID[key].logins += 1
+```
+[u: Any] = `USERS[0]`
+[key: str] = `u.id`
+[b] << Name a fruit for Oslo
+`(b, login(key))`
+= <`u.id == key`> / <`BY_ID.get(key) is u`> / <`[user.logins for user in USERS]`> / <b>

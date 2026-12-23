@@ -694,12 +694,16 @@ def _has_the_same_state(kind: type, was: Any, now: Any) -> bool:
 
 
 def _are_the_same(was: Any, now: Any) -> bool:
-    if type(was) is not type(now) or type(was) not in (list, dict):
+    kind = type(was)
+    if kind is not type(now) or kind not in (list, dict):
         return _is_the_same(was, now)
-    if len(was) != len(now):
+    if len(was) != len(now) or not _each_is_the_same(was, now):
         return False
-    pairs = [(was, now)] if type(was) is list else [(was, now), (was.values(), now.values())]
-    return all(all(map(operator.is_, a, b)) or all(map(_is_the_same, a, b)) for a, b in pairs)
+    return kind is list or _each_is_the_same(was.values(), now.values())
+
+
+def _each_is_the_same(was: Iterable[Any], now: Iterable[Any]) -> bool:
+    return all(map(operator.is_, was, now)) or all(map(_is_the_same, was, now))
 
 
 def _is_the_same(was: Any, now: Any) -> bool:

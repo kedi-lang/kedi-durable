@@ -490,6 +490,7 @@ class DurableHook:
     def _unrecorded(
         self,
         run: DurableRun,
+        unit: Any,
         label: str,
         *,
         records: bool = False,
@@ -499,15 +500,17 @@ class DurableHook:
         """Python the run replays from a record that does not hold what it did to the program's
         bindings: a tool, a hook's handlers, an approval handler. A resume would lose such a change
         without an error, so the run stops when one is made, also by Python that then fails (a
-        failed call in a harness turn is recorded too). ``records``: a Kedi procedure, whose own
-        units record it. ``kept``: the code of a step that is not made again when its harness goes
-        on with the turn: then what it does to the preludes' values has no record either."""
+        failed call in a harness turn is recorded too). ``unit``: whose record answers for it.
+        ``records``: a Kedi procedure, whose own units record it. ``kept``: the code of a step that
+        is not made again when its harness goes on with the turn: then what it does to the
+        preludes' values has no record either."""
         if records:
             yield
             return
         told = handler if callable(getattr(handler, "restore", None)) else None
         values = run.preludes.marks() if kept is not None else {}
         window = Window(self._writes, _durability()._scopes(), run.preludes.own(), told)
+        unit.windows.append(window)
 
         def check() -> None:
             changed = [f"the program's {name!r}" for name in window.changed()]
@@ -545,14 +548,16 @@ class DurableHook:
         run = self._active()
         if run is None:
             return run_step()
-        with self._unrecorded(run, step.label, kept=self._step(run, step)):
+        kept, unit = self._step(run, step), self._turns[id(step.notes)].unit
+        with self._unrecorded(run, unit, step.label, kept=kept):
             return run_step()
 
     async def turn_step_async(self, step: Any, run_step: Any) -> Any:
         run = self._active()
         if run is None:
             return await run_step()
-        with self._unrecorded(run, step.label, kept=self._step(run, step)):
+        kept, unit = self._step(run, step), self._turns[id(step.notes)].unit
+        with self._unrecorded(run, unit, step.label, kept=kept):
             return await run_step()
 
     def _step(self, run: DurableRun, step: Any) -> tuple[Any, ...] | None:
@@ -618,7 +623,7 @@ class DurableHook:
         async def execute() -> Answer:
             with (
                 _restorable(run, unit),
-                self._unrecorded(run, unit.label, records=unit.reentrant),
+                self._unrecorded(run, unit, unit.label, records=unit.reentrant),
                 _durability()._counting_tool_attempts() as attempts,
             ):
                 try:
@@ -648,7 +653,7 @@ class DurableHook:
         def execute() -> Answer:
             with (
                 _restorable(run, unit),
-                self._unrecorded(run, unit.label, records=unit.reentrant),
+                self._unrecorded(run, unit, unit.label, records=unit.reentrant),
                 _durability()._counting_tool_attempts() as attempts,
             ):
                 try:
@@ -737,7 +742,7 @@ class DurableHook:
         live: list[Any] = []
 
         def ask() -> Answer:
-            with self._unrecorded(run, unit.label, handler=call.handler):
+            with self._unrecorded(run, unit, unit.label, handler=call.handler):
                 live.append(decide())
             return self._answer(run, unit, call, live[0])
 
@@ -752,7 +757,7 @@ class DurableHook:
         live: list[Any] = []
 
         async def ask() -> Answer:
-            with self._unrecorded(run, unit.label, handler=call.handler):
+            with self._unrecorded(run, unit, unit.label, handler=call.handler):
                 live.append(await decide())
             return self._answer(run, unit, call, live[0])
 
@@ -782,7 +787,7 @@ class DurableHook:
         live: list[Any] = []
 
         def execute() -> Answer:
-            with self._unrecorded(run, unit.label):
+            with self._unrecorded(run, unit, unit.label):
                 live.append(run_chain())
             return self._dumps(run, unit, live[0])
 
@@ -797,7 +802,7 @@ class DurableHook:
         live: list[Any] = []
 
         async def execute() -> Answer:
-            with self._unrecorded(run, unit.label):
+            with self._unrecorded(run, unit, unit.label):
                 live.append(await run_chain())
             return self._dumps(run, unit, live[0])
 
@@ -1123,7 +1128,7 @@ class DurableHook:
                 with (
                     _stopping(run),
                     _restorable(run, unit),
-                    self._unrecorded(run, unit.label, records=call.procedure),
+                    self._unrecorded(run, unit, unit.label, records=call.procedure),
                     _durability()._counting_tool_attempts() as attempts,
                 ):
                     counted.append(attempts)
@@ -1158,7 +1163,7 @@ class DurableHook:
                 with (
                     _stopping(run),
                     _restorable(run, unit),
-                    self._unrecorded(run, unit.label, records=call.procedure),
+                    self._unrecorded(run, unit, unit.label, records=call.procedure),
                     _durability()._counting_tool_attempts() as attempts,
                 ):
                     counted.append(attempts)

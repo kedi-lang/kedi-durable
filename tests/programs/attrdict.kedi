@@ -1,0 +1,9 @@
+```
+class AttrDict(dict):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.__dict__ = self
+CONFIG = AttrDict(retries=3)
+```
+[b] << Name a fruit for Oslo
+= <`CONFIG.retries`> / <b>

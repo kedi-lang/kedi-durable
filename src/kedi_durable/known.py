@@ -17,14 +17,14 @@ is new. A resume gives these contents to the objects it has.
 from __future__ import annotations
 
 import pickle
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from types import FunctionType
 from typing import Any, cast
 
 from . import codec
 from .codec import Named, Reference
-from .contents import Look
+from .contents import Look, look
 from .errors import Unrecordable
 from .objects import (
     ATOMS,
@@ -38,7 +38,6 @@ from .objects import (
     is_definition,
     left_out,
     made_empty,
-    taker,
 )
 from .reach import GONE, Name
 from .store import RecordedUnit
@@ -57,7 +56,8 @@ class Answer:
         return None
 
     def written(self, known: Known, record: int, before: Named) -> bytes:
-        """``before``: the names there were when the unit ended."""
+        """``before``: the names there were when the unit ended, and those of what the values lost
+        since."""
         with codec.unrecordable(self.what):
             held = codec.held_in([self.value], known.names, before)
             names = [known.names.get(ident) or before[ident] for ident in held]
@@ -88,7 +88,7 @@ class Known:
         self.defined: dict[int, tuple[Reference, Any]] = {}  # the preludes' classes and functions
         self._ids: dict[Name, set[int]] = {}  # what each value shows
         self._left: dict[int, dict[str, Any]] = {}  # see `data_of`
-        self._taken: dict[int, Any] = {}  # objects that a binding can hold: see `_lost_by`
+        self._taken: dict[int, Any] = {}  # those that a binding can hold: see `_lost`
         # What a resume finds the objects of records by:
         self._units = {unit.seq: key for key, unit in recorded.items()}
         self._objects: dict[Reference, Any] = {}
@@ -124,19 +124,25 @@ class Known:
         """Looks at them, as the preludes left them. What pickle cannot write has no state, so
         what is inside it has no name."""
         names: dict[int, tuple[Reference, Any]] = {}
-        for name, look in looks.items():
-            if isinstance(look.mark, bytes):
-                self._first[name] = list(look.met.values())
-                for ident, (number, item) in _own(look).items():
-                    names.setdefault(ident, ((0, name, number), item))
-        self.shows({name: _own(looks[name]) for name in looks if name in self._first}, names)
+        looks = {name: found for name, found in looks.items() if isinstance(found.mark, bytes)}
+        for name, found in looks.items():
+            self._first[name] = list(found.met.values())
+            for ident, (number, item) in _own(found).items():
+                names.setdefault(ident, ((0, name, number), item))
+        self.show(looks, names)
 
     def shows(self, values: Mapping[Name, Iterable[int]], names: Named) -> None:
         """The values show these objects now, by their ids. ``names``: those of the new ones."""
-        known, shown, new = dict(self.names), dict(self.shown), []
+        changes = {}
         for name, met in values.items():
-            now = {ident for ident in met if ident in known or ident in names}
-            before = self._ids.get(name, set())
+            met, before = set(met), self._ids.get(name, set())
+            now = met & self.names.keys() | met & names.keys()
+            if now != before:
+                changes[name] = before, now
+        if not changes:
+            return
+        known, shown, new = dict(self.names), dict(self.shown), []
+        for name, (before, now) in changes.items():
             self._ids[name] = now
             for ident in before - now:
                 others = tuple(other for other in shown[ident] if other != name)
@@ -152,10 +158,15 @@ class Known:
         for ident in known.keys() - shown.keys():
             del known[ident]
             self._left.pop(ident, None)
+            self._taken.pop(ident, None)
         for item in _leaving_out(new):
             self._left[id(item)] = _left_out(item)
         # Others go on with the tables they were given: they compare two looks by them.
         self.names, self.shown = known, shown
+
+    def show(self, looks: Mapping[Name, Look], names: Named) -> None:
+        """The values are as these looks found them."""
+        self.shows({name: _own(found) for name, found in looks.items()}, names)
 
     def values_of(self, objects: Iterable[int]) -> set[Name]:
         """The values that show one of the objects inside them, and those that show an object with
@@ -179,15 +190,35 @@ class Known:
         self._taken.update(held)
         return held
 
-    def _lost_by(self, name: Name, looks: Mapping[Name, Look]) -> dict[int, Any]:
-        """The objects that the value showed, and no value shows now, though a binding can hold
-        them: what became of them is in no value's state."""
-        gone = self._ids.get(name, set()) - looks[name].met.keys()
-        return {
-            ident: self._taken[ident]
-            for ident in gone & self._taken.keys()
-            if all(other in looks and ident not in looks[other].met for other in self.shown[ident])
+    def _lost(self, looks: Mapping[Name, Look]) -> dict[Name, tuple[list[Any], Look]]:
+        """The objects that a value showed, and no value shows now, though a binding can hold them:
+        what became of them is in no value's state. By the values, each with a look at them."""
+
+        def is_shown(ident: int) -> bool:
+            return any(n not in looks or ident in looks[n].met for n in self.shown[ident])
+
+        gone = {
+            name: self._ids.get(name, set()) - found.met.keys() & self._taken.keys()
+            for name, found in looks.items()
         }
+        lost = {
+            name: [self._taken[ident] for ident in idents if not is_shown(ident)]
+            for name, idents in gone.items()
+        }
+        if not any(lost.values()):
+            return {}
+        names = {ident: named for ident, named in self.names.items() if is_shown(ident)}
+        own = codec.Own(names, self.defined)
+        return {
+            name: (items, look(items, self._owner(name[0]), own))
+            for name, items in lost.items()
+            if items
+        }
+
+    def let_go(self, items: Iterable[Any]) -> None:
+        """No value shows these objects now, but bindings do: what these hold is held by a binding
+        too."""
+        self._taken.update(codec.held_in(codec.held_by([*items]), self.names))
 
     def data_of(self, item: Any) -> dict[str, Any] | None:
         """The plain data that the object's class leaves out of what it writes. None when a client
@@ -206,11 +237,11 @@ class Known:
         values: Mapping[Name, Any],
         looks: Mapping[Name, Look],
         answer: Answer | None,
-    ) -> tuple[dict[str, tuple[bytes, list[int]]], set[Name]]:
+    ) -> tuple[dict[str, tuple[bytes, list[int]]], Set[Name], Named]:
         """The states of the values for the record that comes next, those of one module in one
         pickle: an object that two of them hold stays one. Its new objects have their names then.
-        Also: which values lost an object (see :meth:`_lost_by`)."""
-        dumped, losers = {}, set()
+        Also: which values lost an object (see :meth:`_lost`), and these names."""
+        dumped, lost = {}, self._lost(looks)
         new: dict[int, tuple[Reference, Any]] = {}
 
         def named(ident: int) -> Reference | None:
@@ -222,9 +253,13 @@ class Known:
         for module in dict.fromkeys(module for module, _ in values):
             mine = {name[1]: name for name in values if name[0] == module}
             table = _Table(named)
-            shows = {key: table.add(looks[name]) for key, name in mine.items()}
-            lost = {key: table.add_lost(self._lost_by(name, looks)) for key, name in mine.items()}
-            losers |= {mine[key] for key, idents in lost.items() if idents}
+            shows = {key: table.add(looks[name].met, looks[name]) for key, name in mine.items()}
+            loses = {}
+            for key, name in mine.items():
+                if name in lost:
+                    items, found = lost[name]
+                    inside = {i: at for i, at in found.met.items() if at[1] is not items}
+                    loses[key] = table.add(inside, found)
             given = [item for _, item in (*table.in_parts.values(), *table.whole.values())]
             leaving = {id(item) for item in _leaving_out(given)}
             value = {
@@ -236,7 +271,7 @@ class Known:
                     if id(item) in leaving and (data := self.data_of(item)) is not None
                 },
                 "shows": {key: table.positions(idents) for key, idents in shows.items()},
-                "lost": {key: table.positions(idents) for key, idents in lost.items() if idents},
+                "lost": {key: table.positions(idents) for key, idents in loses.items()},
             }
             written = codec.write(
                 value,
@@ -249,10 +284,13 @@ class Known:
             numbers = written.numbers() if table.new else {}
             added = {i: item for i, item in table.new.items() if i in numbers}
             new |= {i: ((record, module, numbers[i][0]), item) for i, item in added.items()}
-            new |= {i: named for i, named in table.named.items() if i not in self.names}
+            of_bindings = {i: named for i, named in table.named.items() if i not in self.names}
+            self._taken.update((ident, item) for ident, (_, item) in of_bindings.items())
+            new |= of_bindings
             dumped[module] = written.data, [numbers[ident][0] for ident in added]
-        self.shows({name: _own(looks[name]) for name in values}, new)
-        return dumped, losers
+        self.show({name: looks[name] for name in values}, new)
+        self.let_go(item for items, _ in lost.values() for item in items)
+        return dumped, lost.keys(), new
 
     # Read -----------------------------------------------------------------------------------------
 
@@ -326,6 +364,7 @@ class Known:
     def is_given(self, reference: Reference, item: Any) -> bool:
         """A line that replays has the object of the name. False when a state that came before it
         had to make another one."""
+        self._taken[id(item)] = item
         return self._objects.setdefault(reference, item) is item
 
     def _known(self, reference: Reference, kind: type | None) -> Any:
@@ -374,11 +413,13 @@ class _Table:
     def named(self) -> Named:
         return {**self.in_parts, **self.whole}
 
-    def add(self, look: Look) -> list[int]:
-        """What a value shows. Returns the objects that get contents, by their ids."""
+    def add(self, met: Mapping[int, tuple[int, Any]], look: Look) -> list[int]:
+        """These objects of a look. Returns those that get contents, by their ids."""
         given = []
-        for ident, (number, item) in look.met.items():
-            if not is_changeable(type(item)):
+        kinds = {type(item) for _, item in met.values()}
+        parted = {kind: comes_in_parts(kind) for kind in kinds if is_changeable(kind)}
+        for ident, (number, item) in met.items():
+            if type(item) not in parted:
                 continue
             name = self.name_of(ident)
             if name is None:
@@ -387,22 +428,14 @@ class _Table:
                 self.mentions[ident] = name, item
             else:
                 given.append(ident)
-                if ident not in self.in_parts and ident not in self.whole:
-                    self._give(name, item, look.parts[number])
+                if ident in self.in_parts or ident in self.whole:
+                    continue
+                if parted[type(item)]:
+                    self.in_parts[ident] = name, item
+                    self.parts.append(look.parts[number])
+                else:
+                    self.whole[ident] = name, item
         return given
-
-    def add_lost(self, objects: Mapping[int, Any]) -> list[int]:
-        for ident, item in objects.items():
-            if ident not in self.in_parts and ident not in self.whole:
-                self._give(cast("Reference", self.name_of(ident)), item)
-        return list(objects)
-
-    def _give(self, name: Reference, item: Any, parts: Any = None) -> None:
-        if comes_in_parts(type(item)):
-            self.in_parts[id(item)] = name, item
-            self.parts.append(taker(type(item))(item) if parts is None else parts)
-        else:
-            self.whole[id(item)] = name, item
 
     def only_mentioned(self) -> list[tuple[Reference, Any]]:
         """Values that others hold, and that have no state in the record."""
@@ -439,12 +472,16 @@ def _gets(item: Any, own: Any, data: dict[str, Any] | None) -> bool:
     return fill(item, own, data)
 
 
-def _own(look: Look) -> dict[int, tuple[int, Any]]:
+def _own(look: Look) -> Mapping[int, tuple[int, Any]]:
     """The objects of a look that are the value's own, and can change."""
+    kinds = {type(item) for _, item in look.met.values()}
+    fixed = {kind for kind in kinds if not is_changeable(kind)}
+    if not fixed and not look.stops:
+        return look.met
     return {
-        ident: (number, item)
-        for ident, (number, item) in look.met.items()
-        if ident not in look.stops and is_changeable(type(item))
+        ident: at
+        for ident, at in look.met.items()
+        if ident not in look.stops and type(at[1]) not in fixed
     }
 
 

@@ -1,0 +1,17 @@
+```
+from collections import namedtuple
+class State(namedtuple('State', 'log seen')):
+    def add(self, x):
+        self.log.append(x)
+STATE = State([], {})
+def lookup(city: str) -> str:
+    """Look up the weather."""
+    STATE.add(city)
+    return city + ': sunny 21'
+```
+~Weather(summary: str, temp: int)
+> approval: allow
+> use: lookup
+[w: Weather] << Weather in Ankara?
+[b] << Name a fruit for Oslo, after <`w.temp`>
+= <`(b, STATE.log)[1]`> / <b>
