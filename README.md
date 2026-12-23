@@ -68,9 +68,9 @@ refused, so use a new journal file.
   `> guards:` judges) are units: a resume replays what they decided (a denial, an edited prompt
   or arguments) without running them again. A chain the run died in runs again on resume,
   whatever `interrupted_tools` says: it is Kedi's step, not a tool. A handler with effects of its
-  own outside Kedi makes them again then. Not yet for `pre_tool_use`: it runs inside its tool's
-  call, so a run killed there meets the tool's `interrupted_tools` policy, as if the tool had
-  started.
+  own outside Kedi makes them again then. Not for `pre_tool_use` on Pydantic AI and in the turn of
+  a harness: it runs inside its tool's call there, so a run killed in it meets the tool's
+  `interrupted_tools` policy, as if the tool had started.
 - **JSON-RPC bridges and Codex:** each turn (a bridge's `run` request, a Codex turn) is a unit, as
   a whole: its answer, the Kedi tools it called, and what it did in Kedi (budget admissions, usage
   reports, in order). A resume replays it without the harness and does those again, and the
@@ -258,9 +258,10 @@ refused, so use a new journal file.
   map body therefore runs one at a time; requests in the loop body stay parallel. Before a write
   replays (a change in place, or an assignment), the value must be in the state the write found
   it in; otherwise the run stops with `Divergence` instead of losing a write.
-- **Direct and agent mode** are both covered, on the Pydantic AI and LangChain adapters. Codex,
-  Claude and an ACP agent can be the whole run's agent (`--agent codex`, or from Python
-  `adapter="codex", mode="agent"`) or be selected in the program (`> agent:`).
+- **Direct and agent mode** are both covered, on the Pydantic AI and LangChain adapters. Codex and
+  Claude can be the whole run's agent (`--agent codex`, or from Python `adapter="codex",
+  mode="agent"`); they, an ACP or A2A agent and a JSON-RPC bridge can be selected in the program
+  (`> agent:`).
 
 What runs on every attempt: what rebuilds the program in memory (the prelude, type expressions,
 defaults, a judge's definition), and values that are functions or connections (a history

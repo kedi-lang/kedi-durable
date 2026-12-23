@@ -10,13 +10,14 @@ What it keeps of the real SDK, as a live probe saw it
   has none;
 - asked to continue, the model makes the call it was cut in again, leaves the finished ones
   alone, and goes on to the ones it had not reached;
-- every tool call passes the caller's ``PreToolUse`` hooks first, and its ``PostToolUse`` hooks
-  see the result;
+- every tool call passes the caller's ``PreToolUse`` hooks first;
 - ``get_session_info`` tells whether a session exists, and ``get_session_messages`` gives its
   transcript; ``resume_session_at`` takes a session up to one of its entries;
 - the Claude Code process outlives a caller that dies (``FAKE_CLAUDE_ORPHAN``): it ends the call
   the caller died in as an error, makes it again, is refused (its approvals died with the
   caller), and ends the turn. A model that reads the refusal does not make the call again.
+
+Not from a probe, but from the SDK's documentation: a tool's ``PostToolUse`` hooks see its result.
 """
 
 from __future__ import annotations
@@ -225,7 +226,7 @@ async def query(*, prompt: Any, options: ClaudeAgentOptions) -> Any:
         # A model that read a refusal obeys it: it makes no more calls.
         for name, args in [] if refused else harness.tool_calls(text)[len(finished) :]:
             harness.on_request("tool_call", text)
-            call = f"toolu_{len(entries)}"
+            call = f"toolu_{uuid.uuid4().hex}"
             use = {"type": "tool_use", "id": call, "name": f"mcp__kedi__{name}", "input": args}
             entries.append(_entry("assistant", [use]))
             _save(session, entries)

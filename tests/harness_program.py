@@ -837,10 +837,36 @@ SOURCES["claude"] = (
     "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`w.temp`> / <b>\n"
 )
 SOURCES["claude_default"] = SOURCES["claude"].replace("> agent: claude\n", "")
+SOURCES["codex"] = SOURCES["claude"].replace("> agent: claude", "> agent: codex")
 # Claude calls a Kedi procedure twice inside its turn: each appends to an outer list.
 SOURCES["claude_notes"] = SOURCES["bridge_notes"].replace(
     "> history: enabled\n> use: note", "> agent: claude\n> history: enabled\n> use: note"
 )
+SOURCES["codex_notes"] = SOURCES["claude_notes"].replace("> agent: claude", "> agent: codex")
+# Hooks of the calls inside a harness's turn add to a list of the prelude, and so does the tool: a
+# Python function, or (``_procedure``) a Kedi procedure. The turn goes on with a conversation, or
+# (``_first``) begins it.
+SOURCES["codex_seen"] = (
+    "```\nimport kedi\nfrom harness_tools import counted, crash_at\nLOG = []\n"
+    "def seen(event):\n    LOG.append(event.event.split('_')[0] + ' ' + event.arguments['x'])\n"
+    "@kedi.tool(risk='read_only')\ndef note(x: str) -> str:\n    LOG.append('in ' + counted(x))\n"
+    "    crash_at('note_' + x)\n    return 'noted'\n```\n~Weather(summary: str, temp: int)\n"
+    "> agent: codex\n> history: enabled\n"
+    "> hooks:\n    pre_tool_use: `seen`\n    post_tool_use: `seen`\n> use: note\n"
+    "[a] << Say hi\n[w: Weather] << Note the words a and b\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`LOG`> / <b>\n"
+)
+SOURCES["codex_seen_procedure"] = (
+    "```\nfrom harness_tools import counted, crash_at\nLOG = []\n"
+    "def seen(event):\n    LOG.append(event.event.split('_')[0] + ' ' + event.arguments['x'])\n```\n"
+    "~Weather(summary: str, temp: int)\n@note(x: str) -> str:\n  > tool:\n      risk: read_only\n"
+    "  `LOG.append('in ' + counted(x))`\n  `crash_at('note_' + x)`\n  = noted\n"
+    + SOURCES["codex_seen"][SOURCES["codex_seen"].index("> agent: codex") :]
+)
+SOURCES["codex_seen_procedure_first"] = SOURCES["codex_seen_procedure"].replace(
+    "[a] << Say hi\n", ""
+)
+SOURCES["bridge_seen_procedure"] = SOURCES["codex_seen_procedure"].replace("> agent: codex\n", "")
 # Claude's turn makes two long reports, each kept as an artifact; a later turn reads the first.
 SOURCES["claude_artifact"] = (
     "```\nfrom harness_tools import big_lookup\n```\n"
@@ -1078,7 +1104,7 @@ def jsonrpc_adapter() -> Any:
             parts = [
                 {
                     "type": "toolCall",
-                    "id": f"t{i}",
+                    "id": f"t{i}-{PHASE}",  # as a provider: a new id each time
                     "name": "lookup_city" if "lookup_city" in names else name,
                     "arguments": args,
                 }
@@ -1248,7 +1274,7 @@ def langchain_adapter() -> Any:
                     "",
                     tool_calls=[
                         # c1, c3: the output call that ends the run is c2.
-                        {"name": name, "args": args, "id": f"c{2 * number + 1}"}
+                        {"name": name, "args": args, "id": f"c{2 * number + 1}-{PHASE}"}
                         for number, (name, args) in enumerate(tool_calls(user_text))
                     ],
                 )
@@ -1382,8 +1408,9 @@ def main() -> None:
 
     def test_adapter(adapter: str, model: Any, **kw: Any) -> Any:
         # A test model, not a provider; an ACP or A2A agent the program names is the tests' own,
-        # and so is the Claude SDK.
-        return real(adapter, model, **kw) if adapter in ("acp", "a2a", "claude") else build()
+        # and so are the Claude SDK and the Codex CLI.
+        own = ("acp", "a2a", "claude", "codex")
+        return real(adapter, model, **kw) if adapter in own else build()
 
     app._build_runtime_adapter = test_adapter
     if ADAPTER == "a2a":
@@ -1393,6 +1420,10 @@ def main() -> None:
 
         os.environ["FAKE_CLAUDE_SESSIONS"] = str(STATE / "claude-sessions")
         sys.modules["claude_agent_sdk"] = fake_claude_sdk
+    if ADAPTER == "codex":
+        import fake_codex
+
+        fake_codex.install(STATE / "codex-threads")
     if "parallel" in VARIANT:
         from kedi.engine import ThreadEngine
 

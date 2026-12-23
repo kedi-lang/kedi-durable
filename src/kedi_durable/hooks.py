@@ -334,6 +334,14 @@ def _site(frames: Any) -> str:
     return site
 
 
+def _call_around(site: str) -> str | None:
+    """The key of the call a step at ``site`` (a hook event, an approval) runs inside and is about,
+    when a harness made it inside its turn. That key names the step too: the call's id is another
+    one in every attempt (the harness makes a new one, or Kedi does)."""
+    outer = current_unit()
+    return outer.key if outer is not None and outer.site == site else None
+
+
 def _python_label(run: Any) -> str:
     span = run.frames[-1].span if run.frames else None
     where = f" at line {span.start_line}" if span is not None else ""
@@ -630,13 +638,10 @@ class DurableHook:
         """An approval is named by the tool call it is about, and counted there: several
         policies, or a second approval after an edit that raised the risk, ask in turn."""
         site = _site(call.frames)
-        outer = current_unit()
-        about = None
-        if outer is not None and outer.site == site:
-            about = outer.key  # a call of a harness turn, which its approval is asked inside
-        elif call.call_id is not None:
+        about = _call_around(site)
+        if about is None and call.call_id is not None:
+            outer = current_unit()
             about = f"tool:{f'{outer.key}>' if outer is not None else ''}{site}:{call.call_id}"
-        if call.call_id is not None:
             site = f"{site}:{call.call_id}"
         subject = {
             "tool": call.tool,
@@ -700,9 +705,9 @@ class DurableHook:
     def _hook_unit(self, run: DurableRun, event: Any) -> Any:
         """A hook event is named by its event and, for a tool's event, the tool call; its digest
         is what the handlers read that does not change between attempts."""
-        site = f"{_site(event.frames)}:{event.event}"
-        if event.call_id is not None:
-            site = f"{site}:{event.call_id}"
+        site = _site(event.frames)
+        call = event.call_id if _call_around(site) is None else None
+        site = f"{site}:{event.event}" if call is None else f"{site}:{event.event}:{call}"
         subject = to_jsonable_python(event.subject, fallback=lambda value: type(value).__name__)
         return run.name(
             "hook",
@@ -893,7 +898,9 @@ class DurableHook:
             else:
                 run.unfinished(record.label)
 
-    def _replay_unit(self, run: DurableRun, key: str, record: Any) -> tuple[Any, dict[str, Any]]:
+    def _replay_unit(
+        self, run: DurableRun, key: str, record: Any, turn: Any
+    ) -> tuple[Any, dict[str, Any]]:
         data = codec.loads(cast(bytes, record.payload), self._runtime)
         self._named_calls.add(key)
         unit = run.unit_at(
@@ -902,6 +909,7 @@ class DurableHook:
             record.label,
             reentrant=data["procedure"],
             failed=record.status == "failed",
+            site=_site(turn.frames),
             code=() if data["procedure"] else None,
         )
         return unit, data
@@ -911,7 +919,7 @@ class DurableHook:
         with its units replaying, so its writes to the program are made again, up to where it
         failed if it did; a Python tool's record stands. It runs outside the turn's notes: it is
         not a call the harness makes."""
-        call_unit, data = self._replay_unit(run, key, record)
+        call_unit, data = self._replay_unit(run, key, record, turn)
         ran: list[bool] = []
 
         async def again() -> bytes:
@@ -934,7 +942,7 @@ class DurableHook:
             _durability()._admit_tool_attempts(data["attempts"])
 
     def _replay_call_sync(self, run: DurableRun, key: str, record: Any, turn: Any) -> None:
-        call_unit, data = self._replay_unit(run, key, record)
+        call_unit, data = self._replay_unit(run, key, record, turn)
         ran: list[bool] = []
 
         def again() -> bytes:

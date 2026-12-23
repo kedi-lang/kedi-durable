@@ -3,6 +3,7 @@ mode, so every model request the bridge makes comes back to the scripted model."
 
 from __future__ import annotations
 
+import json
 import shutil
 
 import pytest
@@ -161,6 +162,58 @@ def test_a_claude_turn_that_finished_replays_and_the_one_cut_continues_on_a_sess
     again = harness.run("claude", "claude", PHASE="again")
     assert again.outcome.get("result") == "21 / fig-Oslo-resume", again.outcome
     assert again.outcome["live"] == 0 and harness.events("again", "claude") == []
+
+
+def test_a_codex_turn_that_finished_replays_and_the_one_cut_continues_on_its_thread(
+    harness: Harness,
+) -> None:
+    """Two turns of Codex in one conversation; the run dies in the second. On resume the first
+    replays without Codex (its tool does not run again), and Codex is asked to continue the second,
+    on the same thread."""
+    assert harness.run("codex", "codex", CRASH="fruit").returncode == 17
+    resumed = harness.run("codex", "codex", PHASE="resume")
+    assert resumed.outcome.get("result") == "21 / fig-Oslo-resume", resumed.outcome
+    assert [e["continued"] for e in harness.events("run", "codex")] == [False, False]
+    assert [e["continued"] for e in harness.events("resume", "codex")] == [True]
+    assert len({e["thread"] for e in harness.events(kind="codex")}) == 1
+    assert [e["phase"] for e in harness.effects()] == ["run"]
+    again = harness.run("codex", "codex", PHASE="again")
+    assert (again.outcome.get("result"), again.outcome["live"]) == ("21 / fig-Oslo-resume", 0)
+
+
+def test_a_codex_turn_that_finished_unrecorded_is_not_asked_again(harness: Harness) -> None:
+    """Codex answered the second turn, and the run died before it recorded that: the thread holds
+    the answer."""
+    env = {"CRASH": "codex_answered", "CRASH_AT_TURN": "2"}
+    assert harness.run("codex", "codex", **env).returncode == 17
+    resumed = harness.run("codex", "codex", PHASE="resume")
+    assert resumed.outcome.get("result") == "21 / fig-Oslo-run", resumed.outcome
+    assert harness.events("resume", "codex") == []
+
+
+@pytest.mark.parametrize("cut", ["note_a", "note_b", "codex_answered", "fruit"])
+@pytest.mark.parametrize(
+    "variant",
+    ["codex_seen", "codex_seen_procedure", "codex_seen_procedure_first", "bridge_seen_procedure"],
+)
+def test_what_the_hooks_of_a_turns_calls_wrote_is_there_once(
+    harness: Harness, variant: str, cut: str
+) -> None:
+    """Hooks add to a list of the prelude before and after each call of a turn, and so does the
+    call. Cut before, in or after a call, the resumed run has each entry once, in order. A call's
+    id is another one in every attempt: on Codex Kedi makes one up, a bridge gives its model's.
+    (Live, a hook with a Kedi procedure stopped every resume.)"""
+    adapter = "jsonrpc" if variant.startswith("bridge") else "codex"
+    if adapter == "jsonrpc" and cut == "codex_answered":
+        pytest.skip("Codex keeps a turn's answer; a bridge does not")
+    log = [f"{when} {word}" for word in "ab" for when in ("pre", "in", "post")]
+    env = {"CRASH_AT_TURN": "2" if "first" not in variant else "1", "MODE": "agent"}
+    assert harness.run(adapter, variant, CRASH=cut, **env).returncode == 17
+    resumed = harness.run(adapter, variant, PHASE="resume", MODE="agent")
+    result = f"{json.dumps(log, separators=(',', ':'))} / fig-Oslo-resume"
+    assert resumed.outcome.get("result") == result, resumed.outcome
+    again = harness.run(adapter, variant, PHASE="again", MODE="agent")
+    assert (again.outcome.get("result"), again.outcome.get("live")) == (result, 0), again.outcome
 
 
 def test_a_harness_can_be_the_runs_own_agent(harness: Harness) -> None:
