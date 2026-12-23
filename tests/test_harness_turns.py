@@ -217,15 +217,33 @@ def test_what_the_hooks_of_a_turns_calls_wrote_is_there_once(
 
 
 @pytest.mark.parametrize("cut", ["note_b", "codex_between"])
+@pytest.mark.parametrize("variant", ["codex_seen", "codex_seen_procedure"])
+def test_codex_is_told_what_the_calls_of_a_cut_script_returned(
+    harness: Harness, variant: str, cut: str
+) -> None:
+    """Codex made both calls from one script, and its model reads nothing of a script that was cut.
+    Live, it answered "the interruption returned no results, so I can't tell which calls
+    finished", and the run ended with that. The continue message says what the calls returned."""
+    env = {"MODE": "agent", "CODEX_SCRIPT": "1"}
+    assert harness.run("codex", variant, CRASH=cut, **env).returncode == 17
+    resumed = harness.run("codex", variant, PHASE="resume", **env)
+    log = [f"{when} {word}" for word in "ab" for when in ("pre", "in", "post")]
+    result = f"{json.dumps(log, separators=(',', ':'))} / fig-Oslo-resume"
+    assert resumed.outcome.get("result") == result, resumed.outcome
+    assert [e["phase"] for e in harness.effects() if e["tool"] == "a"] == ["run"]
+    again = harness.run("codex", variant, PHASE="again", **env)
+    assert (again.outcome.get("result"), again.outcome.get("live")) == (result, 0), again.outcome
+
+
+@pytest.mark.parametrize("cut", ["note_b", "codex_between"])
 def test_a_run_that_stops_inside_a_codex_turn_ends_the_turn_there(
     harness: Harness, cut: str
 ) -> None:
-    """Codex made both calls from one script, and a cut one loses what its calls returned: asked to
-    continue, the model makes the finished call again, and the run stops, since it cannot tell
-    whether that is the same call. Live, the model read the error, answered without that call,
-    and the next start took this answer as the turn's. The turn ends where the run stops, so
-    each start stops again, until a lenient one takes the call as the same."""
-    env = {"MODE": "agent", "CODEX_SCRIPT": "1"}
+    """Asked to continue, the model makes a finished call again, and the run stops, since it cannot
+    tell whether that is the same call. Live, the model read the error, answered without that
+    call, and the next start took this answer as the turn's. The turn ends where the run stops,
+    so each start stops again, until a lenient one takes the call as the same."""
+    env = {"MODE": "agent", "CODEX_SCRIPT": "again"}
     assert harness.run("codex", "codex_seen_procedure", CRASH=cut, **env).returncode == 17
     for phase in ("resume", "second"):
         stopped = harness.run("codex", "codex_seen_procedure", PHASE=phase, **env)

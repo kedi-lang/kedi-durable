@@ -10,7 +10,8 @@ the interrupted Codex turns):
 - asked to continue, the model makes the call it was cut in again, leaves the finished ones
   alone, and goes on to the ones it had not reached;
 - unless it made them from one script (``CODEX_SCRIPT``): the script ends as "aborted by user",
-  the model never read what its calls returned, and it makes them all again;
+  and the model knows of its calls only what the continue message says (``CODEX_SCRIPT=again``:
+  it makes them all again);
 - a call that fails is read by the model, which goes on, and answers without what it lacks;
 - an interrupt ends a turn at once, also one that waits for a call's answer.
 """
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import uuid
 from collections.abc import Iterator
@@ -100,7 +102,7 @@ class AppServer:
         turns.append(turn)
         _save(thread, turns)
         self._send(id=request, result={"turn": turn})
-        harness.log("codex", thread=thread, continued=turn["prompt"] == _CONTINUE)
+        harness.log("codex", thread=thread, continued=turn["prompt"].startswith(_CONTINUE))
         about = {"threadId": thread, "turnId": turn["id"]}
         try:
             self._model(params, turns, about)
@@ -117,11 +119,12 @@ class AppServer:
 
         thread, turn, items = about["threadId"], turns[-1], turns[-1]["items"]
         # The turn's own request: the one before the continue messages.
-        asked = [i for i, turn in enumerate(turns) if turn["prompt"] != _CONTINUE][-1]
+        asked = [i for i, turn in enumerate(turns) if not turn["prompt"].startswith(_CONTINUE)][-1]
         text = turns[asked]["prompt"]
         finished = [i["said"] for t in turns[asked:] for i in t["items"] if i.get("said")]
         if os.environ.get("CODEX_SCRIPT"):
-            finished = []
+            told = re.findall(r"finished\. It returned:\n(.*)", turn["prompt"])
+            finished = [] if os.environ["CODEX_SCRIPT"] == "again" else told
         lacks = False
         for command in text.split()[1:] if text.startswith("Run ") else []:  # Codex's own tool
             asked_for = {"itemId": str(uuid.uuid4()), "command": command}

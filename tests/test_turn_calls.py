@@ -32,6 +32,7 @@ class Notes:
     adapter: str = "codex"
     events: list[Any] = field(default_factory=list)
     kept: bool = False
+    earlier: tuple[Any, ...] = ()
     stopped: Event = field(default_factory=Event)
 
 

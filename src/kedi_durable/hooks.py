@@ -155,6 +155,22 @@ def _calls_of(run: DurableRun, turn: Any) -> list[tuple[str, Any]]:
     )
 
 
+def _said_to_model(value: Any) -> str | None:
+    """What a harness's model reads of a call's result, as the call returns it (the result can
+    change later). None for one with no text (an image)."""
+    from kedi.agent_adapter.tools.execution import tool_result_text
+
+    try:
+        return tool_result_text(value)
+    except Exception:  # noqa: BLE001 - the harness answers its model with this error then
+        return None
+
+
+def _failed_call(record: dict[str, Any], error: Exception, attempts: int) -> dict[str, Any]:
+    said = f"{type(error).__name__}: {error}"
+    return {**record, "value": None, "said": said, "attempts": attempts}
+
+
 def streamed_refusal() -> DurableError:
     return DurableError(
         "a streamed model request (Stream[...], a shown stream) is not durable yet; "
@@ -888,7 +904,18 @@ class DurableHook:
         earlier = [(key, record) for key, record in calls if key not in self._named_calls]
         state = _TurnState(unit, turn, earlier, {key for key, _ in calls} & self._named_calls)
         self._turns[id(turn.notes)] = state
+        turn.notes.earlier = tuple(self._earlier_call(record) for _, record in earlier)
         return state
+
+    def _earlier_call(self, record: Any) -> Any:
+        """A call an earlier attempt of a turn made, for the harness that goes on with the turn."""
+        call = record.label.partition("turn's tool ")[2]
+        if record.status == "started":
+            return _durability()._EarlierCall(call, "cut")
+        data = codec.loads(cast(bytes, record.payload), self._runtime)
+        if record.status == "failed":
+            return _durability()._EarlierCall(call, "failed", data["said"])
+        return _durability()._EarlierCall(call, "returned", data["said"])
 
     def _kept_calls(self, state: _TurnState, key: str | None) -> list[tuple[str, Any]]:
         """The calls of an earlier attempt that ended (finished, or failed with an error the
@@ -1090,12 +1117,16 @@ class DurableHook:
                 ):
                     counted.append(attempts)
                     live.append(await run_call())
-                    data = {**record, "value": live[0], "attempts": attempts[0]}
+                    data = {
+                        **record,
+                        "value": live[0],
+                        "said": _said_to_model(live[0]),
+                        "attempts": attempts[0],
+                    }
                     return self._dumps(run, unit, data)
 
-            def failure(_: Exception) -> bytes:
-                data = {**record, "value": None, "attempts": counted[0][0]}
-                return self._dumps(run, unit, data)
+            def failure(error: Exception) -> bytes:
+                return self._dumps(run, unit, _failed_call(record, error, counted[0][0]))
 
             payload = await run.arun(unit, execute, failure=failure)
             return live[0] if live else self._replayed_call(run, payload)
@@ -1121,12 +1152,16 @@ class DurableHook:
                 ):
                     counted.append(attempts)
                     live.append(run_call())
-                    data = {**record, "value": live[0], "attempts": attempts[0]}
+                    data = {
+                        **record,
+                        "value": live[0],
+                        "said": _said_to_model(live[0]),
+                        "attempts": attempts[0],
+                    }
                     return self._dumps(run, unit, data)
 
-            def failure(_: Exception) -> bytes:
-                data = {**record, "value": None, "attempts": counted[0][0]}
-                return self._dumps(run, unit, data)
+            def failure(error: Exception) -> bytes:
+                return self._dumps(run, unit, _failed_call(record, error, counted[0][0]))
 
             payload = run.run(unit, execute, failure=failure)
             return live[0] if live else self._replayed_call(run, payload)

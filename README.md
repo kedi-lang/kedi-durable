@@ -57,7 +57,7 @@ outcome = kedi_durable.run("report.kedi", run_id="report-2026-12-20", args={"cit
 print(outcome.result)
 ```
 
-The journal is one SQLite file. Its schema is version 8: a journal an older kedi-durable wrote is
+The journal is one SQLite file. Its schema is version 9: a journal an older kedi-durable wrote is
 refused, so use a new journal file.
 
 ## What is recorded
