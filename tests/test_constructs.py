@@ -3,6 +3,7 @@ loudly."""
 
 from __future__ import annotations
 
+import stat
 from typing import Any
 
 import pytest
@@ -150,7 +151,9 @@ def test_an_artifact_is_kept_on_disk_and_read_after_a_resume(
     ]
     sequences = [event["sequence"] for event in after["history"]["events"]]
     assert sequences == list(range(sequences[0], sequences[0] + len(sequences)))
-    assert (run_directory(harness.state / "journal.sqlite", "r1") / "session_1").is_dir()
+    folder = run_directory(harness.state / "journal.sqlite", "r1")
+    closed = [folder.parent, folder, folder / "session_1"]  # to other users
+    assert {stat.S_IMODE(place.stat().st_mode) for place in closed} == {0o700}
 
 
 @pytest.mark.parametrize("adapter", ["pydantic", "langchain"])

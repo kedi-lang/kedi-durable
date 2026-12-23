@@ -2,9 +2,10 @@
 
 Kedi calls :class:`~kedi_durable.hooks.DurableHook` through its private durability seam
 (``kedi._durability``, a Kedi branch for #119; not public API). Kedi hands the hook every model
-request and tool call, in direct and agent mode, on Pydantic AI and LangChain, and every Python
-execution in the program body, with the trace frames of the Kedi statement that made it (a loop
-iteration has a frame of its own) and a tool's declared risk.
+request and tool call, in direct and agent mode, on Pydantic AI and LangChain, every turn of a
+harness, every hook event and approval that has a handler, and every Python execution in the program
+body, with the trace frames of the Kedi statement that made it (a loop iteration has a frame of its
+own) and a tool's declared risk.
 
 Kedi internals still used here, for the contract options:
 

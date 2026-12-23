@@ -285,6 +285,18 @@ class DurableRun:
         record = self.recorded.get(unit.key)
         return record is not None and record.status == "started" and record.digest == unit.digest
 
+    def work(self, unit: Unit) -> str | bytes | None:
+        """What goes on outside Kedi for a turn an earlier attempt began (an A2A task), if that
+        attempt learned what its agent calls it: its start holds the name."""
+        return self.recorded[unit.key].payload if self.started_before(unit) else None
+
+    def works(self, unit: Unit, work: str | None) -> Future[None]:
+        """The turn's agent named its work, or (None) lost it."""
+        with self._lock:
+            record = replace(self.recorded[unit.key], payload=work)
+            self.recorded[unit.key] = record
+            return self.journal.put_unit(self.run_id, unit.key, record)
+
     def _before(self, unit: Unit) -> RecordedUnit | None:
         """The recorded payload to replay, or None to run the unit live (after any warnings)."""
         self.raise_write_failure()
@@ -307,10 +319,20 @@ class DurableRun:
             return None
         if record.status == "failed" and unit.failed:
             return _REENTER if unit.reentrant and unit.key in self._parents else record
-        if record.status != "done":
+        if record.status == "started":
+            self._ends_replay(unit, None)
+            if record.payload is None:
+                self.interrupted(unit)
+            else:
+                print(
+                    f"kedi-durable: {unit.label} started in an earlier attempt and never finished; "
+                    "its agent works on it, following that",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return None
+        if record.status == "failed":
             self._ends_replay(unit, record.payload)
-            if record.status == "started":
-                self._interrupted(unit)
             return None
         if self._live_from is not None and record.seq > self._live_from:
             return None  # it may have been built from a unit that ran live in this attempt
@@ -372,7 +394,7 @@ class DurableRun:
         if _replaying.get() and self.divergence == "strict":
             return False  # the call itself ends the replay
         if call.status == "started":
-            self._interrupted(Unit("tool", about, call.digest, call.label, True, risk=unit.risk))
+            self.interrupted(Unit("tool", about, call.digest, call.label, True, risk=unit.risk))
         return True
 
     def _waits(self, unit: Unit) -> Future[None]:
@@ -513,7 +535,8 @@ class DurableRun:
         else:
             print(f"kedi-durable: warning: {message}", file=sys.stderr, flush=True)
 
-    def _interrupted(self, unit: Unit) -> None:
+    def interrupted(self, unit: Unit) -> None:
+        """The policy for a unit that an earlier attempt started and never finished."""
         if unit.key in self._met:
             return  # its approval, asked again, came first
         self._met.add(unit.key)
@@ -614,6 +637,12 @@ class DurableRun:
             self._forgotten(unit, [key for key in answers if not _only_failed(self.recorded[key])])
         return self._record(unit, "failed", payload)
 
+    def _left_open(self, unit: Unit) -> None:
+        """A turn failed, and its work goes on outside Kedi: the journal keeps its start, for the
+        next attempt. In this one the request failed, as in a plain run: made again, it is new."""
+        with self._lock:
+            self.recorded.pop(unit.key, None)
+
     def _flushed(self) -> Future[None] | None:
         """The last queued record, if it is not on disk yet: the journal commits in order, so
         once it is, every earlier record is too."""
@@ -662,9 +691,11 @@ class DurableRun:
         *,
         failure: Callable[[Exception], bytes | None] | None = None,
         waits: tuple[type[Exception], ...] = (),
+        goes_on: Callable[[], bool] = lambda: False,
     ) -> Any:
         """Run or replay ``unit``. ``waits``: the errors by which a call says, before it does
-        anything, that it needs an approval first."""
+        anything, that it needs an approval first. ``goes_on``: whether the work of a turn that
+        failed goes on outside Kedi, so the next attempt can follow it."""
         failed = True
         try:
             if waits and self._waited(unit):
@@ -696,7 +727,7 @@ class DurableRun:
                 self.raise_write_failure()
             self._begins(unit)
             if unit.effectful:
-                started = self._record(unit, "started", None)
+                started = self._record(unit, "started", self.work(unit))
                 if self._start_waits(unit):
                     await asyncio.wrap_future(started)
             token = _current_unit.set(unit)
@@ -711,7 +742,9 @@ class DurableRun:
                 # Cancellation and Ctrl-C are not Exceptions: a unit stopped that way keeps its
                 # started marker, and a resume warns before running it again. So does a unit
                 # the run itself stopped in: it may have done its work first.
-                if unit.kind != "model" and error is not self._stopped:
+                if goes_on():
+                    self._left_open(unit)
+                elif unit.kind != "model" and error is not self._stopped:
                     settled = self._failed(unit, error, failure)
                     if not unit.batched:
                         await asyncio.wrap_future(settled)

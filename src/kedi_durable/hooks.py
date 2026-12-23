@@ -11,6 +11,7 @@ Python leaves behind are pickled (:mod:`kedi_durable.codec`), so they replay as 
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
@@ -770,12 +771,18 @@ class DurableHook:
         unit = self._turn_unit(run, turn)
         live: list[Any] = []
         interrupted = self._attempted(run, unit)
+        name = _turn_name(run, unit)
 
         async def execute() -> bytes:
             state = self._open_turn(run, unit, turn)
             with _restorable(run, unit) as made:
                 try:
-                    live.append(await run_turn(interrupted, _turn_name(run, unit)))
+                    try:
+                        live.append(await run_turn(interrupted, name, run.work(unit)))
+                    except _durability()._LostWork:
+                        await asyncio.wrap_future(run.works(unit, None))
+                        run.interrupted(unit)
+                        live.append(await run_turn(interrupted, name, None))
                     made.extend(_turn_artifacts(live[0]))
                     if turn.notes.kept:
                         for key, record in self._kept_calls(state, None):
@@ -785,7 +792,7 @@ class DurableHook:
                 self._unreached(run, state)
             return self._dumps(run, unit, live[0])
 
-        payload = await run.arun(unit, execute)
+        payload = await run.arun(unit, execute, goes_on=lambda: turn.notes.work is not None)
         if live:
             return live[0]
         for key, record in _calls_of(run, unit):  # a finished turn: its calls' writes, in order
@@ -793,6 +800,13 @@ class DurableHook:
                 await self._replay_call(run, key, record, turn)
         run.preludes.restore(unit.key)
         return self._loads(run, payload)
+
+    async def turn_work(self, notes: Any) -> None:
+        """The turn's agent named what it does for it: recorded before the turn goes on, so a run
+        that dies from here on, or loses sight of the work, follows it when it is resumed."""
+        run = self._active()
+        if run is not None:
+            await asyncio.wrap_future(run.works(self._turns[id(notes)].unit, notes.work))
 
     def harness_turn_sync(self, turn: Any, run_turn: Any) -> Any:
         run = self._active()

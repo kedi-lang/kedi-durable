@@ -75,10 +75,6 @@ def call_path(frames: Iterable[Any]) -> str:
     return ">".join(parts)
 
 
-def program_digest(*texts: str) -> str:
-    return digest_of(list(texts))
-
-
 def within(key: str, outer: str) -> bool:
     """Whether the unit ``key`` ran inside the unit ``outer``, at any depth: a unit inside another
     is keyed "<kind>:<outer key>><its own call path>"."""

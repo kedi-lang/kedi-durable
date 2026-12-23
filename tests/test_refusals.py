@@ -6,7 +6,8 @@ import pytest
 
 from kedi_durable import seam
 from kedi_durable.engine import DurableError, DurableRun
-from kedi_durable.runner import refuse_unsupported, run
+from kedi_durable.program import program_files, refuse_unsupported
+from kedi_durable.runner import ProgramChanged, run
 from kedi_durable.store import Journal
 
 
@@ -31,46 +32,83 @@ def test_programs_using_what_is_not_durable_are_refused_before_any_request(
     source: str, what: str
 ) -> None:
     with pytest.raises(DurableError, match="not durable yet") as info:
-        refuse_unsupported(Path("p.kedi"), [source])
+        refuse_unsupported(Path("p.kedi"), source)
     assert what in str(info.value)
 
 
-def test_a_plain_program_passes() -> None:
-    refuse_unsupported(Path("p.kedi"), ["[a] << Say hi\n= <a>\n"])
-    # Decisions that are the same on every attempt are durable as they are.
-    refuse_unsupported(Path("p.kedi"), ["> approval: allow\n> hooks: disabled\n[a] << hi\n"])
-    refuse_unsupported(Path("p.kedi"), ["> approval: deny\n[a] << hi\n"])
-    refuse_unsupported(Path("p.kedi"), ["> codemode: disabled\n[a] << hi\n"])
-    refuse_unsupported(
-        Path("p.kedi"), ["> history:\n    enabled: true\n    compaction_mode: disabled\n"]
-    )
-    # Approval handlers, judges, hooks and guards: their decisions are recorded.
-    refuse_unsupported(
-        Path("p.kedi"),
-        ["> approval: `approve`\n> hooks:\n    pre_tool_use: `check`\n> guards:\n    x: y\n"],
-    )
+@pytest.mark.parametrize(
+    "source",
+    [
+        "[a] << Say hi\n= <a>\n",
+        # Decisions that are the same on every attempt are durable as they are.
+        "> approval: allow\n> hooks: disabled\n[a] << hi\n",
+        "> approval: deny\n[a] << hi\n",
+        "> codemode: disabled\n[a] << hi\n",
+        "> history:\n    enabled: true\n    compaction_mode: disabled\n",
+        # Approval handlers, judges, hooks and guards: their decisions are recorded.
+        "> approval: `approve`\n> hooks:\n    pre_tool_use: `check`\n> guards:\n    x: y\n",
+    ],
+)
+def test_a_plain_program_passes(source: str) -> None:
+    refuse_unsupported(Path("p.kedi"), source)
 
 
 def test_an_imported_module_is_checked_and_is_part_of_the_program(tmp_path: Path) -> None:
     """The check reads every module the program imports, through other modules too, and an
     edit to one is an edit to the program."""
-    from kedi_durable.runner import ProgramChanged, program_files
-
     (tmp_path / "inner.kedi").write_text("@ask(x: str) -> str:\n  = <x>\n> export:\n  ask\n")
     (tmp_path / "outer.kedi").write_text("> import: inner\n> export:\n  ask\n")
     program = tmp_path / "p.kedi"
     program.write_text("> import: outer\n= done\n")
-    assert [f.name for f in program_files(program)] == ["p.kedi", "outer.kedi", "inner.kedi"]
+    assert list(program_files(program)) == ["p.kedi", "outer.kedi", "inner.kedi"]
     first = run(program, run_id="r", journal=tmp_path / "j.sqlite")
     assert first.result == "done"
     (tmp_path / "inner.kedi").write_text("@ask(x: str) -> str:\n  = <x>!\n> export:\n  ask\n")
-    with pytest.raises(ProgramChanged):
+    with pytest.raises(ProgramChanged, match="^inner.kedi changed since run 'r' started"):
         run(program, run_id="r", journal=tmp_path / "j.sqlite")
     (tmp_path / "inner.kedi").write_text(
         "@ask(x: str) -> str:\n  [s: Stream[str]] << Tell <x>\n  = <s>\n> export:\n  ask\n"
     )
     with pytest.raises(DurableError, match="inner.kedi:2 uses a streamed output"):
         run(program, run_id="r2", journal=tmp_path / "j.sqlite")
+
+
+def test_a_python_module_that_is_not_installed_is_part_of_the_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever imports it: the prelude, a block, another module, a function that has not run."""
+    monkeypatch.syspath_prepend(str(tmp_path / "lib"))
+    for name, text in {
+        "p.kedi": "```\nimport json, helpers\nfrom pack import tools\n```\n"
+        "@ask() -> str:\n  ```\n  import inner\n  ```\n  = `helpers.name() + tools.NAME`\n= <ask()>\n",
+        "lib/helpers.py": "import pytest\ndef name():\n    import lazy\n    return lazy.NAME\n",
+        "lib/lazy.py": "NAME = 'a'\n",
+        "lib/pack/__init__.py": "",
+        "lib/pack/tools.py": "from . import names\nfrom .names import NAME\nfrom .names import *\n",
+        "lib/pack/names.py": "NAME = 'b'\n",
+        "lib/pack/unused.py": "",
+        "lib/unused.py": "",
+        "inner.py": "import nowhere\n",  # beside the program, not on the path
+    }.items():
+        file = tmp_path / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+    program = tmp_path / "p.kedi"
+    assert list(program_files(program)) == [
+        "p.kedi",
+        "inner.py",
+        "lib/helpers.py",
+        "lib/lazy.py",
+        "lib/pack/__init__.py",
+        "lib/pack/names.py",
+        "lib/pack/tools.py",
+    ]
+    program.write_text(program.read_text().replace("  ```\n  import inner\n  ```\n", ""))
+    assert run(program, run_id="r", journal=tmp_path / "j.sqlite").result == "ab"
+    (tmp_path / "lib/pack/names.py").write_text("NAME = 'c'\n")
+    (tmp_path / "lib/unused.py").write_text("X = 1\n")
+    with pytest.raises(ProgramChanged, match="^lib/pack/names.py changed since run 'r' started"):
+        run(program, run_id="r", journal=tmp_path / "j.sqlite")
 
 
 def test_a_module_that_cannot_be_found_stops_the_run(tmp_path: Path) -> None:

@@ -57,7 +57,7 @@ outcome = kedi_durable.run("report.kedi", run_id="report-2026-12-20", args={"cit
 print(outcome.result)
 ```
 
-The journal is one SQLite file. Its schema is version 7: a journal an older kedi-durable wrote is
+The journal is one SQLite file. Its schema is version 8: a journal an older kedi-durable wrote is
 refused, so use a new journal file.
 
 ## What is recorded
@@ -71,17 +71,27 @@ refused, so use a new journal file.
   own outside Kedi makes them again then. Not yet for `pre_tool_use`: it runs inside its tool's
   call, so a run killed there meets the tool's `interrupted_tools` policy, as if the tool had
   started.
-- **JSON-RPC bridges and Codex:** each turn (a bridge's `run` request, a Codex turn) is a unit, as a whole: its answer, the Kedi
-  tools it called, and what it did in Kedi (budget admissions, usage reports, in order). A
-  resume replays it without the harness and does those again, and the conversation's next turn
-  goes from the replayed one (on Codex, the thread the replayed turn ran on).
+- **JSON-RPC bridges and Codex:** each turn (a bridge's `run` request, a Codex turn) is a unit, as
+  a whole: its answer, the Kedi tools it called, and what it did in Kedi (budget admissions, usage
+  reports, in order). A resume replays it without the harness and does those again, and the
+  conversation's next turn goes from the replayed one (on Codex, the thread the replayed turn ran
+  on).
+  - A turn the run died in meets the `interrupted_tools` policy: its steps happened outside the
+    journal. Run again, it is sent to a bridge as written. (Tested with Kedi's reference bridge,
+    whose conversation is Kedi's transcript; a bridge that keeps a session of its own is not
+    tested yet.)
+  - Codex continues it, on a thread the run knows: Kedi reads the thread's latest turns. An
+    unfinished attempt gets a turn asking Codex to continue without repeating finished steps (that
+    message stays in the conversation); a finished one that was never recorded gives its answer;
+    nothing there, and the turn is sent as written. A first turn starts over on a new thread. The
+    killed attempt's requests are not counted against the budget.
 - **Claude:** each query to the Claude harness is a unit, and each Kedi tool it calls inside is
   a unit of its own, as for Codex. A finished turn replays without Claude, and the
   conversation's next turn goes on from its session.
   - Every attempt at a turn runs on a Claude session of its own, named from the run (as this
-    journal first took it), the turn and its request: a later turn forks the session of the turn before. A Claude Code process outlives a
-    Kedi process that dies and goes on with the turn by itself (seen live); no later attempt
-    reads the session it writes.
+    journal first took it), the turn and its request: a later turn forks the session of the turn
+    before. A Claude Code process outlives a Kedi process that dies and goes on with the turn by
+    itself (seen live); no later attempt reads the session it writes.
   - A turn the run died in is asked to continue, on a fork of the cut attempt's session taken
     up to its last tool result that is not an error. Claude keeps the calls before: it makes
     the call it was cut in again (that call meets the `interrupted_tools` policy) and leaves
@@ -98,21 +108,19 @@ refused, so use a new journal file.
     They are outside Kedi's budgets. It cannot use Claude Code's own tools: their approval
     died with Kedi, and the calls are refused.
   - Refused: a turn with code mode, with output fields its tools submit, or with live input.
-- **ACP and A2A agents:** each prompt to an ACP agent and each message to an A2A agent is a
-  unit, as a whole. A finished one replays without the agent; on A2A the conversation's next
-  message goes on the context the replayed one came back with. One the run died in meets the
-  `interrupted_tools` policy: what the agent did with it is unknown. Sent again, an A2A agent
-  starts a second task for it (the first task's id is not recorded yet, so it is not picked up).
-  A send that fails with an error (also one that may have reached the agent, or timed out)
-  leaves no record: a resume sends it again, without asking.
-  A Codex turn the run died in, on a thread the run knows, continues there: Kedi reads the
-  thread's latest turns. An unfinished attempt gets a turn asking Codex to continue without
-  repeating finished steps (that message stays in the conversation); a finished one that was
-  never recorded gives its answer; nothing there, and the turn is sent as written. A first turn
-  starts over on a new thread. The killed attempt's requests are not counted against the budget.
-  A turn the run did not finish runs again, under the interrupted-tool policy. Bridges are
-  tested with Kedi's reference bridge, whose conversation is Kedi's transcript; a bridge that
-  keeps its own session state is not tested yet.
+- **ACP agents:** each prompt to an ACP agent is a unit, as a whole. A finished one replays without
+  the agent. One the run died in meets the `interrupted_tools` policy: what the agent did with it is
+  unknown. One that fails with an error leaves no record: a resume sends it again, without asking.
+- **A2A agents:** each message to an A2A agent is a unit, as a whole. A finished one replays without
+  the agent, and the conversation's next message goes on the context it came back with.
+  - The agent works on a message as a task, which goes on when Kedi dies. The journal holds the
+    task's id from the agent's first word of it, and a resume follows the task to its answer. The
+    message is not sent again, so `ask` has nothing to ask. The same after a send that failed while
+    its task went on: the connection was lost, or the task took longer than `task_timeout` (each
+    attempt waits that long).
+  - A run that died before it heard of a task, and an agent that does not know the task any more,
+    meet the `interrupted_tools` policy: sent again, the message starts a second task.
+  - A task that failed is asked for again, as a new one.
 - **A Kedi tool a turn calls** (a Python tool or a Kedi procedure) is a unit inside the turn's,
   named by its tool and arguments and their occurrence in the turn, and recorded when it
   finishes: a turn that dies keeps the calls it finished. A replayed call is a tool unit
@@ -129,14 +137,14 @@ refused, so use a new journal file.
     ends. A call Codex makes again with a cut call's tool and arguments is that call. One that
     matches only a finished call is ambiguous (its answer may never have reached Codex, or it
     is a new call of the same procedure): a strict run stops with `Divergence`, a lenient one
-    takes it as the finished call and warns. A call that was in
-    flight at the kill, made again, runs again under the interrupted-tool policy (a live check
-    saw Codex make it again). A Codex turn sent as written (a first turn on a new thread, or one
+    takes it as the finished call and warns. A call that was in flight at the kill, made again,
+    runs again under the interrupted-tool policy (a live check saw Codex make it again). A Codex turn sent as written (a first turn on a new thread, or one
     that never reached its thread) is matched as a bridge's.
   - A stop raised inside a call (`UnknownOutcome` under `ask`, an artifact that cannot be kept)
     stops the run even when the harness hands it to its model as the tool's error: the turn
     that ends after it is not recorded.
-  - A bridge's turn is sent again from its start: its calls arrive again and replay.
+  - A bridge's turn is sent again from its start: its calls arrive again and replay. One that
+    failed is tried again (what a procedure finished in it replays).
   - When the turn ends, a finished call the harness did not make again (a model that chose
     otherwise) stops a strict run with `Divergence`, unless it is a `read_only` Python tool,
     which left nothing to miss; a started one it did not make again meets
@@ -305,10 +313,11 @@ An example. The artifact is made at 10:00 and the power goes at 10:20.
   `langchain-core`, as installed) or kedi-durable: the records hold objects those versions wrote, which may
   not load, or may load with another meaning. The strict run stops with `RunChanged`; a lenient
   one warns and reads them.
-- **The program changed** since the run started (its file, a `.kedi` module it imports, or the
-  `.cache.kedi` of either, where `> auto:` procedures live): the run stops with
-  `ProgramChanged`. With `divergence="lenient"` (`--lenient`) it continues, and every unit that
-  changed runs live.
+- **The program changed** since the run started: the run stops with `ProgramChanged`, which names
+  the files. With `divergence="lenient"` (`--lenient`) it continues, and every unit that changed
+  runs live. The program is its file, its `.val.kedi` and optimized prompts, the `.kedi` modules it
+  imports, the `.cache.kedi` of each (where `> auto:` procedures live), and the Python modules all
+  of these import, unless they are installed packages.
   Units below an inserted or deleted line count as changed, because their source position moved.
   Lenient mode after an edit is best effort; strict mode is the one that never mixes old and new.
 - **A unit differs from the recorded one** at the same point, for example a request whose output
@@ -379,9 +388,13 @@ Known gaps:
   not reach the original.
 - **Secrets:** the journal holds what units recorded, in the clear: a model's answers, tool
   results, and the values Python computed, a directive's value included (a computed
-  `extra_headers` with a key in it). Keep the journal where the secrets may be.
-- **Python modules** the prelude imports are not part of the program's digest: an edit to one is
-  not `ProgramChanged`.
+  `extra_headers` with a key in it). So only you can open it: a run closes the journal, SQLite's
+  files beside it and the folder of its artifacts to other users, each time it starts (on a disk
+  that has file permissions). A copy or a backup is yours to protect.
+- **Python modules** are found by the text of the code: a module the program imports by a name it
+  computes, or from a folder only its prelude puts on the path (the program's own folder is always
+  looked in), is not seen, and an edit to it is not `ProgramChanged`. Neither is one to an
+  installed package; a run records the versions of Kedi, Pydantic and the frameworks alone.
 - **A tool, a hook's handler or an approval handler that changes a value the program binds stops
   the run:** a program's list a handler appends to, a number a Kedi procedure the handler calls
   counts in. Its unit records its result and what it did to the prelude's values, not this, so a
@@ -396,15 +409,16 @@ Known gaps:
     it is told of the recorded answers on a resume.
   - Not seen: a value pickle cannot write, and what an object only a calling procedure holds
     keeps to itself.
-- **A hook or an approval that changes a prelude value inside a Codex or Claude turn** stops a
-  strict run, when it is for one of the harness's own tools: after a crash the harness goes on
-  with that turn, and does not make the finished steps again. (On a JSON-RPC bridge the turn is
-  sent again, so there it is recorded.)
+- **A hook or an approval that changes a prelude value inside a Codex or Claude turn** stops the
+  run when it is for one of the harness's own tools, and on Claude for a Kedi tool too: after a
+  crash the harness goes on with that turn, and does not make the finished steps again. (On a
+  JSON-RPC bridge the turn is sent again, so there it is recorded.)
 - **What Python keeps to itself:** what an imported Python module holds, a closure's variables, a
   function's cache. A resume starts from what the program makes again.
-- **Cost:** the values a program binds and the prelude's are read before and after a tool call, a
-  hook event and an approval, and a Python line reads those its code reaches (about 60 ms for a
-  table of 200,000 entries, nothing for small values).
+- **Cost:** a Python line, a tool, a hook's handlers and an approval handler read the prelude's
+  values their code reaches, before and after they run; all but a line also read the values the
+  program binds. For a table of 200,000 numbers that takes about 30 ms each time, for one of
+  200,000 small lists about 350 ms, and for small values less than a millisecond.
 - **What a harness keeps in its own process** is gone after a resume: Codex's `exec` cells can
   `store` a value for a later cell, and a live check saw Codex miss it. The thread, the Kedi
   tools' records and the artifacts are there.
@@ -415,9 +429,14 @@ Kedi's `durable-execution` branch has a private hook, `kedi._durability`. It han
 the following, with the trace frames of the Kedi statement that made each one:
 - every model request (direct and agent mode, Pydantic AI and LangChain, decision models), with
   the model the program wrote it for and, on LangChain, the settings Kedi gives that model;
+- every turn of a harness (a JSON-RPC bridge, Codex, Claude, an ACP or A2A agent), the Kedi tools
+  it calls, what Kedi runs for the harness's own tools, and what its agent goes on with outside
+  Kedi (an A2A task);
 - every tool call (an agent's, and a direct-mode `@` call), with its declared risk;
+- every hook event and approval that has a handler;
 - every Python execution in the program body, with the program bindings it can change and a way
   to write recorded values back;
+- each program and module as it starts and ends, with the values its prelude made;
 - a trace frame for each loop iteration, with its index.
 
 The hook sits inside Kedi's request admission, so budgets count replayed requests. It is

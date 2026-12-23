@@ -46,6 +46,18 @@ def test_a_handler_a_harness_runs_for_its_own_tool_stops_the_run(harness: Harnes
         assert "pre_tool_use hooks of the rpc turn" in error, stopped.outcome
 
 
+@pytest.mark.parametrize("mode", ["strict", "lenient"])
+@pytest.mark.parametrize("event", ["pre_tool_use", "post_tool_use"])
+def test_a_hook_in_a_turn_claude_goes_on_with_stops_the_run(
+    harness: Harness, event: str, mode: str
+) -> None:
+    """After a crash Claude goes on with the turn, and does not make its finished steps again: what
+    a hook did to a value of the prelude would be lost then, also one of a Kedi tool."""
+    stopped = harness.run("claude", f"claude_{event}", DIVERGENCE=mode)
+    error = stopped.outcome.get("error", "")
+    assert f"'LOG' changed while {event} hooks of the claude turn ran" in error, stopped.outcome
+
+
 @pytest.mark.parametrize("variant", ["procedure_beside_tool", "line_beside_tool"])
 @pytest.mark.parametrize("adapter", ADAPTERS)
 def test_a_value_a_line_changes_beside_a_tool_does_not_stop_the_run(

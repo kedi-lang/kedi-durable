@@ -334,17 +334,13 @@ def test_a_change_replayed_onto_another_state_stops_the_run(tmp_path: Any) -> No
     from kedi_durable.store import Journal
 
     with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
-        _, recorded = journal.claim_run(
-            "r", program="p", program_digest="d", identity="{}", policy="rerun"
-        )
+        _, recorded = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         first = DurableRun(journal, "r", recorded, lambda: "s")
         hook = DurableHook(lambda: first)
         bindings: dict[str, Any] = {"out": []}
         hook.python(FakePython(bindings, "out.append(1)", first), lambda: bindings["out"].append(1))
         first._flushed() and first._flushed().result()
-        _, recorded = journal.claim_run(
-            "r", program="p", program_digest="d", identity="{}", policy="rerun"
-        )
+        _, recorded = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         resumed = DurableRun(journal, "r", recorded, lambda: "s")
         hook = DurableHook(lambda: resumed)
         # The list is not empty when the append replays: a unit that ran after it replayed first.
@@ -366,9 +362,7 @@ def test_an_assignment_replayed_over_another_value_stops_the_run(tmp_path: Any) 
     from kedi_durable.store import Journal
 
     def claim(journal: Journal) -> DurableRun:
-        _, recorded = journal.claim_run(
-            "r", program="p", program_digest="d", identity="{}", policy="rerun"
-        )
+        _, recorded = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         return DurableRun(journal, "r", recorded, lambda: "s")
 
     with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:

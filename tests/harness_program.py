@@ -679,6 +679,13 @@ SOURCES["prelude_hook"] = (
     "[w: Weather] << Weather in Ankara?\n"
     "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, LOG)[1]`> / <b>\n"
 )
+# The same for a tool Claude calls: its hooks run inside the turn.
+for _event in ("pre_tool_use", "post_tool_use"):
+    SOURCES[f"claude_{_event}"] = (
+        SOURCES["prelude_hook"]
+        .replace("> hooks:\n", "> agent: claude\n> history: enabled\n> approval: allow\n> hooks:\n")
+        .replace("post_tool_use", _event)
+    )
 # An approval handler changes a prelude value.
 SOURCES["prelude_approval"] = (
     "```\nfrom kedi.agent_adapter.approvals.policy import ApprovalDecision\n"
@@ -1327,6 +1334,25 @@ def main() -> None:
             return future
 
         DurableRun._record = recorded  # type: ignore[method-assign]
+    if CRASH == "turn_work":
+        # The process dies once the name a turn's agent gave its work is on disk...
+        from kedi_durable.hooks import DurableHook
+
+        named = DurableHook.turn_work
+
+        async def turn_work(self: Any, notes: Any) -> None:
+            await named(self, notes)
+            crash_at("turn_work")
+
+        DurableHook.turn_work = turn_work  # type: ignore[method-assign]
+    if CRASH == "turn_follows":
+        # ... or when a later attempt is about to follow that work.
+        from kedi.agent_adapter.adapters import a2a
+
+        async def follow(*a: Any, **kw: Any) -> None:
+            crash_at("turn_follows")
+
+        a2a._recover_observation = follow
     if CRASH == "after_artifact":
         # The process dies after Kedi wrote the artifact, before the unit that made it is recorded.
         from kedi.artifacts.manager import ArtifactManager

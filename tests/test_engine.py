@@ -19,14 +19,12 @@ from kedi_durable.store import Journal, RecordedUnit
 @pytest.fixture
 def journal(tmp_path: Path):
     with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
-        journal.claim_run("r", program="p", program_digest="d", identity="{}", policy="rerun")
+        journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         yield journal
 
 
 def make_run(journal: Journal, site: str = "s", **kw) -> DurableRun:
-    _, recorded = journal.claim_run(
-        "r", program="p", program_digest="d", identity="{}", policy="rerun"
-    )
+    _, recorded = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
     return DurableRun(journal, "r", recorded, lambda: site, **kw)
 
 
@@ -401,23 +399,17 @@ def test_a_replayed_tool_call_charges_the_attempts_it_made(tmp_path: Path) -> No
         return "sunny"
 
     with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
-        _, recorded = journal.claim_run(
-            "r", program="p", program_digest="d", identity="{}", policy="rerun"
-        )
+        _, recorded = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         first = DurableRun(journal, "r", recorded, lambda: "site")
         with run_budget_scope(RunBudget(tool_attempt_limit=5)) as ledger:
             assert DurableHook(lambda: first).tool_call_sync(call, twice) == "sunny"
             assert ledger.spent("tool_attempt") == 2
-        _, recorded = journal.claim_run(
-            "r", program="p", program_digest="d", identity="{}", policy="rerun"
-        )
+        _, recorded = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         again = DurableRun(journal, "r", recorded, lambda: "site")
         with run_budget_scope(RunBudget(tool_attempt_limit=5)) as ledger:
             assert DurableHook(lambda: again).tool_call_sync(call, lambda: "not run") == "sunny"
             assert ledger.spent("tool_attempt") == 2
-        _, recorded = journal.claim_run(
-            "r", program="p", program_digest="d", identity="{}", policy="rerun"
-        )
+        _, recorded = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         tight = DurableRun(journal, "r", recorded, lambda: "site")
         with run_budget_scope(RunBudget(tool_attempt_limit=1)), pytest.raises(RunBudgetExceeded):
             DurableHook(lambda: tight).tool_call_sync(call, lambda: "not run")
@@ -442,9 +434,7 @@ def test_a_turn_a_harness_cannot_record_whole_is_refused(tmp_path: Path) -> None
         raise AssertionError("the turn ran")
 
     with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
-        _, recorded = journal.claim_run(
-            "r", program="p", program_digest="d", identity="{}", policy="rerun"
-        )
+        _, recorded = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         run = DurableRun(journal, "r", recorded, lambda: "site")
         with pytest.raises(DurableError, match="codex turn with code mode is not durable yet"):
             asyncio.run(DurableHook(lambda: run).harness_turn(turn, never))
@@ -454,9 +444,7 @@ def test_started_before_tells_a_started_unfinished_unit_as_it_is_now(tmp_path: P
     """What a harness turn is told on resume: a started record of this unit, with this digest,
     that never finished. A finished record, or one for another request, is not that."""
     with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
-        _, recorded = journal.claim_run(
-            "r", program="p", program_digest="d", identity="{}", policy="rerun"
-        )
+        _, recorded = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         first = DurableRun(journal, "r", recorded, lambda: "site")
         started = first.name("turn", "digest-a", "codex turn", site="s1", effectful=True)
         done = first.name("turn", "digest-b", "codex turn", site="s2", effectful=True)
@@ -464,9 +452,7 @@ def test_started_before_tells_a_started_unfinished_unit_as_it_is_now(tmp_path: P
         first.run(done, lambda: b"answer")
         with pytest.raises(KeyboardInterrupt):
             first.run(started, lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
-        _, recorded = journal.claim_run(
-            "r", program="p", program_digest="d", identity="{}", policy="rerun"
-        )
+        _, recorded = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         again = DurableRun(journal, "r", recorded, lambda: "site")
         assert (
             again.started_before(

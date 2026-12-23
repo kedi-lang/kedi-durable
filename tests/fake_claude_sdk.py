@@ -10,7 +10,8 @@ What it keeps of the real SDK, as a live probe saw it
   has none;
 - asked to continue, the model makes the call it was cut in again, leaves the finished ones
   alone, and goes on to the ones it had not reached;
-- every tool call passes the caller's ``PreToolUse`` hooks first;
+- every tool call passes the caller's ``PreToolUse`` hooks first, and its ``PostToolUse`` hooks
+  see the result;
 - ``get_session_info`` tells whether a session exists, and ``get_session_messages`` gives its
   transcript; ``resume_session_at`` takes a session up to one of its entries;
 - the Claude Code process outlives a caller that dies (``FAKE_CLAUDE_ORPHAN``): it ends the call
@@ -186,6 +187,13 @@ async def _approved(options: ClaudeAgentOptions, name: str, args: dict[str, Any]
     return args
 
 
+async def _used(options: ClaudeAgentOptions, name: str, args: Any, call: str, said: str) -> None:
+    for matcher in (options.hooks or {}).get("PostToolUse", []):
+        for hook in matcher.hooks:
+            used = {"tool_name": f"mcp__kedi__{name}", "tool_input": args, "tool_response": said}
+            await hook(used, call, None)
+
+
 async def query(*, prompt: Any, options: ClaudeAgentOptions) -> Any:
     import harness_tools as harness
     from kedi.agent_adapter.adapters.claude.messages import _CONTINUE
@@ -226,6 +234,7 @@ async def query(*, prompt: Any, options: ClaudeAgentOptions) -> Any:
                 entries.append(_result(call, "denied", error=True))
             else:
                 said = (await tools[name](approved))["content"][0]["text"]
+                await _used(options, name, approved, call, said)
                 entries.append(_result(call, said))
                 returned.append(said)
             _save(session, entries)

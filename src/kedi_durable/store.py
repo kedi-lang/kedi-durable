@@ -21,6 +21,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,7 +32,7 @@ _SCHEMA = """
 CREATE TABLE runs (
     run_id TEXT PRIMARY KEY,
     program TEXT NOT NULL,
-    program_digest TEXT NOT NULL,
+    files TEXT NOT NULL,
     identity TEXT NOT NULL,
     policy TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -81,7 +82,9 @@ class RecordedUnit:
     kind: str  # "model", "tool", "python", "approval", "hook", "turn" or "wait"
     status: str  # "started" (began, and has no outcome yet), "done", or "failed" (it raised)
     digest: str
-    payload: str | bytes | None  # a model response's JSON text; pickled Python values
+    payload: str | bytes | None
+    """A model response's JSON text, or pickled Python values. Of a turn that started: what its
+    agent calls the work that goes on outside Kedi (an A2A task's id)."""
     label: str
     seq: int = 0  # the order of the records of a run: a unit is recorded after its inputs
     prelude: bytes | None = None  # what it did to the preludes' values (prelude.Preludes)
@@ -91,7 +94,7 @@ class RecordedUnit:
 class RunInfo:
     run_id: str
     program: str
-    program_digest: str
+    files: str  # JSON: the files the program is made of, each with its digest
     identity: str  # JSON: the adapter, model, mode, arguments and package versions it started with
     policy: str
     status: str  # "running", "finished", "failed" or "interrupted"
@@ -112,6 +115,13 @@ class RunInfo:
         return "stopped" if self.status == "running" and died else self.status
 
 
+def owner_only(path: Path, mode: int) -> None:
+    """Close ``path`` to other users: a run's files hold what its units recorded, in the clear. One
+    that is another user's, or on a disk that keeps no modes, stays as it is."""
+    with suppress(OSError):
+        path.chmod(mode)
+
+
 _STOP = object()
 
 
@@ -126,6 +136,10 @@ class Journal:
     def __init__(self, path: str | os.PathLike[str], *, fullfsync: bool = True) -> None:
         self.path = Path(path).absolute()  # the program may change directory
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        with suppress(FileExistsError):
+            self.path.touch(mode=0o600, exist_ok=False)
+        for suffix in ("", "-wal", "-shm"):  # SQLite gives the two it makes the journal's mode
+            owner_only(self.path.with_name(self.path.name + suffix), 0o600)
         self._pid = os.getpid()
         self._queue: queue.SimpleQueue[Any] = queue.SimpleQueue()
         self._closed = False
@@ -251,7 +265,7 @@ class Journal:
         run_id: str,
         *,
         program: str,
-        program_digest: str,
+        files: str,
         identity: str,
         policy: str,
         artifact_lifetime: str | None = None,
@@ -281,7 +295,7 @@ class Journal:
                     (
                         run_id,
                         program,
-                        program_digest,
+                        files,
                         identity,
                         policy,
                         pid,
@@ -316,11 +330,11 @@ class Journal:
 
         return self.submit(op)
 
-    def update_program(self, run_id: str, *, program_digest: str) -> Future[None]:
+    def update_files(self, run_id: str, *, files: str) -> Future[None]:
         def op(db: sqlite3.Connection) -> None:
             db.execute(
-                "UPDATE runs SET program_digest = ?, updated_at = ? WHERE run_id = ?",
-                (program_digest, time.time(), run_id),
+                "UPDATE runs SET files = ?, updated_at = ? WHERE run_id = ?",
+                (files, time.time(), run_id),
             )
 
         return self.submit(op)

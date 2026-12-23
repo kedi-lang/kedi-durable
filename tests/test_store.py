@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import textwrap
@@ -31,6 +32,25 @@ def test_a_new_journal_has_the_schema_and_its_version(tmp_path: Path) -> None:
     assert {"runs", "units"} <= tables
 
 
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_a_journal_is_for_its_owner_alone(tmp_path: Path) -> None:
+    """A new one, and one an earlier version left open to others, with what SQLite keeps beside
+    it."""
+    path = tmp_path / "journal.sqlite"
+    names = ["journal.sqlite", "journal.sqlite-shm", "journal.sqlite-wal"]
+    with Journal(path) as journal:
+        assert sorted(p.name for p in tmp_path.iterdir()) == names
+        assert {_mode(p) for p in tmp_path.iterdir()} == {0o600}
+        for file in tmp_path.iterdir():
+            file.chmod(0o644)
+        with Journal(path) as again:
+            assert {_mode(p) for p in tmp_path.iterdir()} == {0o600}
+            assert again.runs() == journal.runs() == []
+
+
 def test_a_journal_from_a_newer_version_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "j.sqlite"
     db = sqlite3.connect(path)
@@ -42,7 +62,7 @@ def test_a_journal_from_a_newer_version_is_refused(tmp_path: Path) -> None:
 
 def test_concurrent_writers_all_land(tmp_path: Path) -> None:
     with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
-        journal.claim_run("r", program="p", program_digest="d", identity="{}", policy="rerun")
+        journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
 
         def write(t: int) -> None:
             futures = [journal.put_unit("r", f"k{t}-{i}", unit(f"{t}-{i}")) for i in range(40)]
@@ -66,7 +86,7 @@ def test_a_committed_unit_survives_the_process_dying_right_after(tmp_path: Path)
         import os
         from kedi_durable.store import Journal, RecordedUnit
         journal = Journal({str(path)!r})
-        journal.claim_run("r", program="p", program_digest="d", identity="{{}}", policy="rerun")
+        journal.claim_run("r", program="p", files="{{}}", identity="{{}}", policy="rerun")
         journal.put_unit("r", "k", RecordedUnit("tool", "started", "d", None, "tool t()")).result()
         os._exit(9)
         """
@@ -86,7 +106,7 @@ def test_a_second_live_process_on_the_same_run_fails_fast(tmp_path: Path) -> Non
         import sys, time
         from kedi_durable.store import Journal
         journal = Journal({str(path)!r})
-        journal.claim_run("r", program="p", program_digest="d", identity="{{}}", policy="rerun")
+        journal.claim_run("r", program="p", files="{{}}", identity="{{}}", policy="rerun")
         print("claimed", flush=True)
         time.sleep(30)
         """
@@ -102,18 +122,14 @@ def test_a_second_live_process_on_the_same_run_fails_fast(tmp_path: Path) -> Non
         with Journal(path, fullfsync=False) as journal:
             started = time.monotonic()
             with pytest.raises(RunInUse, match=f"process {owner.pid}"):
-                journal.claim_run(
-                    "r", program="p", program_digest="d", identity="{}", policy="rerun"
-                )
+                journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
             assert time.monotonic() - started < 5
     finally:
         owner.kill()
         owner.wait()
     # Once the owner is dead, the run can be claimed again.
     with Journal(path, fullfsync=False) as journal:
-        before, _ = journal.claim_run(
-            "r", program="p", program_digest="d", identity="{}", policy="rerun"
-        )
+        before, _ = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         assert before is not None and before.owner_pid == owner.pid
 
 
@@ -154,7 +170,7 @@ def test_awaiting_commits_does_not_block_the_event_loop(tmp_path: Path) -> None:
         return worst
 
     with Journal(tmp_path / "j.sqlite", fullfsync=True) as journal:
-        journal.claim_run("r", program="p", program_digest="d", identity="{}", policy="rerun")
+        journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         worst = asyncio.run(scenario(journal))
         assert len(journal.units("r")) == 200
     assert worst < 0.1, f"the loop stalled for {worst * 1000:.0f} ms"
@@ -162,7 +178,7 @@ def test_awaiting_commits_does_not_block_the_event_loop(tmp_path: Path) -> None:
 
 def test_a_failing_operation_fails_only_its_own_caller(tmp_path: Path) -> None:
     with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
-        journal.claim_run("r", program="p", program_digest="d", identity="{}", policy="rerun")
+        journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         gate = threading.Event()
         blocker = journal.submit(lambda db: gate.wait(5))
         good = journal.put_unit("r", "k", unit())
@@ -183,7 +199,7 @@ def test_an_inventory_row_is_written_with_its_unit_record(tmp_path: Path) -> Non
     """A unit's record and the artifact inventories it leaves commit in one transaction, and a
     run's rows come back in the order of the units that wrote them."""
     with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
-        journal.claim_run("r", program="p", program_digest="d", identity="{}", policy="rerun")
+        journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         journal.put_unit(
             "r", "tool:x#1", RecordedUnit("tool", "done", "d", b"", "x", 2), [("session_1", "b")]
         ).result()
@@ -206,14 +222,12 @@ def test_a_runs_artifact_lifetime_is_recorded_and_replaced(tmp_path: Path) -> No
         journal.claim_run(
             "r",
             program="p",
-            program_digest="d",
+            files="{}",
             identity="{}",
             policy="rerun",
             artifact_lifetime="keep",
         )
-        before, _ = journal.claim_run(
-            "r", program="p", program_digest="d", identity="{}", policy="rerun"
-        )
+        before, _ = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         assert before is not None and before.artifact_lifetime == "keep"
         journal.update_artifact_lifetime("r", lifetime="3600.0").result()
         assert journal.runs()[0].artifact_lifetime == "3600.0"

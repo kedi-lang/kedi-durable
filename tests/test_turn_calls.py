@@ -198,9 +198,7 @@ def test_a_turn_has_one_name_on_every_attempt_and_no_other_runs(
     and with no error."""
 
     def world(opened: Journal, **settings: Any) -> World:
-        opened.claim_run(
-            "r1", program="p.kedi", program_digest="digest", identity="{}", policy="rerun"
-        )
+        opened.claim_run("r1", program="p.kedi", files="{}", identity="{}", policy="rerun")
         return World(opened, **settings)
 
     first = world(journal, kill_in="b")

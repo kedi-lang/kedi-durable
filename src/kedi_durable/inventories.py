@@ -35,6 +35,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .store import owner_only
+
 
 @dataclass
 class _Inventory:
@@ -65,6 +67,8 @@ class Inventories:
             history = checkpoint["history"] if checkpoint else None
             recorded = history["first_sequence"] + len(history["events"]) - 1 if history else 0
             self._opened.append(_Inventory(manager, session, recorded))
+        self.root.parent.mkdir(parents=True, exist_ok=True)
+        owner_only(self.root.parent, 0o700)
         return _durability._ArtifactPlace(self.root, session, checkpoint, self.lifetime)
 
     def session_of(self, manager: Any) -> str | None:
