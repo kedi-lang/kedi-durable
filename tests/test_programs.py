@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from kedi.agent_adapter.adapters.jsonrpc import JsonRpcAdapter
 from kedi.agent_adapter.adapters.langchain.adapter import LangChainAdapter
 from kedi.agent_adapter.adapters.pydantic.adapter import PydanticAdapter
 from kedi.errors import KediExecutionError
+from kedi.lang.compiler.statement_compiler import StatementCompiler
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -204,6 +206,21 @@ def test_more_calls_at_once_than_there_are_threads(tmp_path: Path, script: Scrip
     run = durable(program, tmp_path, script)
     first = run("whole")
     assert run("whole") == first and len(json.loads(first)) == 40
+
+
+@pytest.mark.parametrize("name", ["tools_assign_last", "tools_assign_total"])
+def test_a_line_goes_on_once_the_value_of_the_one_before_it_is_in_its_binding(
+    name: str, tmp_path: Path, script: Script, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kedi evaluates a line, and binds its value a moment later."""
+    assign = StatementCompiler._assign_value
+
+    def slowly(*args: Any) -> None:
+        time.sleep(0.04)
+        assign(*args)
+
+    monkeypatch.setattr(StatementCompiler, "_assign_value", staticmethod(slowly))
+    same_as_plain(Path(__file__).parent / "programs" / f"{name}.kedi", tmp_path, script)
 
 
 PICKS = """```

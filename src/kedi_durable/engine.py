@@ -48,7 +48,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from functools import wraps
+from functools import partial, wraps
 from typing import Any, Literal, cast
 
 from .errors import (
@@ -125,6 +125,8 @@ class Unit:
     # A line's: its turn has come (it had to wait for that); what a replay does to the bindings.
     comes: Callable[[bool], None] = lambda waited: None
     again: Callable[[], None] = lambda: None
+    # What waits for it is told that it ended once the program has its value (bindings.Statement).
+    ended: Callable[[Callable[[], None]], None] = lambda tell: tell()
     windows: list[Any] = field(default_factory=list)  # over the bindings its record leaves out
 
 
@@ -910,7 +912,8 @@ class DurableRun:
             return payload
         finally:
             self.preludes.ends(unit.key)
-            self.order.ended(unit.key)
+            self.order.leaves(unit.key)
+            unit.ended(partial(self.order.ended, unit.key))
             self._settled(unit, failed=failed)
 
 

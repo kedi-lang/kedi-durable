@@ -1,0 +1,14 @@
+```
+rows = []
+```
+@note(x: str) -> str:
+  > tool:
+      risk: read_only
+  `rows.append(x)`
+  = noted <x>
+> approval: allow
+> use: note
+[f] << Call note(1)
+[x] = <`len(rows)`> rows, <f>
+[b] << Name a fruit for Oslo
+= <x> / <b> / <`len(rows)`>

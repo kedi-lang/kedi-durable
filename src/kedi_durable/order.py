@@ -126,6 +126,12 @@ class Order:
         finally:
             self._goes_on(waiter)
 
+    def leaves(self, key: str) -> None:
+        """Nothing goes on in the unit any more. (Those after it can still have to wait: see
+        :meth:`ended`.)"""
+        with self._lock:
+            self._here.discard(key)
+
     def ended(self, key: str) -> None:
         """The unit replayed, or ran. What it did not come to inside it does not come any more."""
         if self._due:

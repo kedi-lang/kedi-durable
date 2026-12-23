@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import pickle
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -58,6 +58,52 @@ def _wait(values: Iterable[Any]) -> None:
                 force(value)
             except Exception:  # noqa: BLE001, S110 - the code meets it again if it reads it
                 pass
+
+
+_statement: ContextVar[Statement | None] = ContextVar("kedi_durable_statement", default=None)
+
+
+class Statement:
+    """A statement that runs a line, and gives its value to a binding then: what comes after the
+    line finds the value there only once the statement is over."""
+
+    def __init__(self, frames: tuple[Any, ...]) -> None:
+        self._frames = frames
+        self._waits: Callable[[], None] | None = None
+
+    @contextmanager
+    def running(self) -> Iterator[None]:
+        _goes_on()
+        token = _statement.set(self)
+        try:
+            yield
+        finally:
+            _statement.reset(token)
+            self._is_told()
+
+    def _is_told(self) -> None:
+        if self._waits is not None:
+            self._waits()
+            self._waits = None
+
+    def ended(self, tell: Callable[[], None]) -> None:
+        """Its line ended: ``tell`` those that wait for it, once they can go on."""
+        self._waits = tell
+
+
+def statement_of(python: Any) -> Statement | None:
+    """The statement that gives the value of this line to a binding, if one does."""
+    _goes_on()
+    statement = _statement.get()
+    return statement if statement and statement._frames == python.frames[:-1] else None
+
+
+def _goes_on() -> None:
+    """More of the program runs in the statement whose line ended (a type of the program that
+    checks the value): that can wait for the line, and must not wait for the statement."""
+    statement = _statement.get()
+    if statement is not None:
+        statement._is_told()
 
 
 def assigned(owner: Mapping[str, Any], name: str) -> None:

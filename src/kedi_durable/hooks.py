@@ -543,6 +543,10 @@ class DurableHook:
         finally:
             window.close()
 
+    def binding(self, frames: Any) -> Any:
+        """Around a statement that evaluates a value and gives it to a binding."""
+        return bindings.Statement(frames).running()
+
     def assigned(self, owner: Any, name: str) -> None:
         """Kedi assigned a binding of ``owner`` another value."""
         bindings.assigned(owner, name)
@@ -1209,6 +1213,9 @@ class DurableHook:
             effectful=True,
             batched=True,
         )
+        statement = bindings.statement_of(python)
+        if statement is not None:
+            unit.ended = statement.ended
         runtime = python.runtime
         inputs = bindings.settled_inputs(python)
         did: list[dict[str, Any]] = []
