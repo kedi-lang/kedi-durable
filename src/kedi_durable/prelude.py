@@ -31,6 +31,10 @@ what it found there: it can change that back, and the outer one can go on to cha
 that it put there. If the outer one is cut and runs again, the objects that it puts there then are
 those that the record names.
 
+**What a class leaves out** of what it writes of an object (an index that it can make again, how
+often it was asked) is no part of the value's state: a change of that alone is recorded, and a
+resume gives it back, but it never stops a run.
+
 **A unit that runs again** (it was cut or it failed, or its approval is asked again) must find the
 work of the units before it, and none of its own. One that had ended takes its old place in the
 order, if it leaves the values as it did then: what was recorded after it holds its work already.
@@ -56,7 +60,7 @@ from .contents import BUSY, OPAQUE, Look, atom, look
 from .errors import Unrecordable
 from .known import Answer, Given, Known, can_be_named
 from .naming import around, within
-from .objects import ATOMS, is_definition, is_same_view, writes_itself
+from .objects import ATOMS, comes_in_parts, is_definition, is_same_view, writes_itself
 from .reach import GONE, Line, Name, Values
 from .store import RecordedUnit
 
@@ -72,9 +76,11 @@ class _Held:
     first: Any = None  # its mark, as the prelude left it in this attempt
     pinned: bool = False  # this attempt recorded it as the prelude left it
     objects: int | None = None  # see `Look.objects`. None: they are others at every look
+    aside: Any = None  # the mark of what the classes in it leave out
 
     def seen(self, found: Look) -> None:
         self.mark, self.objects = found.mark, found.objects
+        self.aside = found.aside and found.aside.mark
 
 
 @dataclass(eq=False)
@@ -84,12 +90,14 @@ class _State:
     unit: str
     order: int
     how: str
-    """"changed" in place, "assigned" (another object), "deleted", "pinned" (as the prelude left it:
-    a record names an object in it), or "begun" (see :meth:`Preludes.began`)."""
+    """"changed" in place, "assigned" (another object), "deleted", "aside" (only what a class leaves
+    out changed), "pinned" (as the prelude left it: a record names an object in it), or "begun"
+    (see :meth:`Preludes.began`)."""
     beside: tuple[str, ...]  # the units that ran then and could have changed it too
     around: tuple[str, ...]  # those that its unit ran inside of
     mark: bytes | None  # of the value then
     lost: bool  # it does not hold an object any more that a binding can hold
+    aside: bytes | None  # the mark of what the classes in it left out
     stands: bool  # its unit replays; otherwise this attempt runs it again
 
 
@@ -97,10 +105,11 @@ class _State:
 class _Found:
     """A value that the units around one had changed when it began. It can change that back, and
     ``fresh`` are the objects that they put there, by their ids: no record names one yet, and what
-    runs around the unit can go on to change it."""
+    runs around the unit can go on to change it. ``is_aside``: see :meth:`Preludes._is_aside`."""
 
     mark: bytes | None
     fresh: Mapping[int, tuple[int, Any]]
+    is_aside: bool
 
 
 @dataclass
@@ -174,13 +183,15 @@ class Preludes:
             if not nested:
                 self._known.begin(new)
             tops = self._tops()
-            looks = {name: self._look_at(name, tops) for name in now}
+            looks = {name: self._look_into(name, tops) for name in now}
+            if not nested:
+                self._known.made({name: looks[name] for name in new})
+                looks = {name: self._known.aside(name, found) for name, found in looks.items()}
+                self._known.made({name: looks[name] for name in new if looks[name].aside})
             for name, found in looks.items():
                 self._held[name].seen(found)
                 if name in new:
                     self._held[name].first = found.mark
-            if not nested:
-                self._known.made({name: looks[name] for name in new})
 
     # The values as they are -------------------------------------------------------------------
 
@@ -204,12 +215,16 @@ class Preludes:
         return codec.Own(names, self._known.defined)
 
     def _look_at(self, name: Name, tops: codec.Own) -> Look:
+        found = self._look_into(name, tops)
+        return found if name[0] in self._nested else self._known.aside(name, found)
+
+    def _look_into(self, name: Name, tops: codec.Own) -> Look:
         value = self._value(name)
         if value is GONE or is_definition(value):
             return Look((type(value), id(value)))
         if type(value) in ATOMS:
             return Look(atom(value))
-        return look(value, self._now.modules[name[0]], tops, into=True)
+        return look(value, self._now.modules[name[0]], tops, into={id(value)})
 
     def own(self) -> codec.Own:
         """The objects that the values are made of, for looks at what a binding holds."""
@@ -244,14 +259,22 @@ class Preludes:
                 differs = _differs(held.value, held.mark, value, found.mark)
                 if differs or name in also or self._has_others(name, found, tops):
                     changed[name] = found
+                elif found.aside and found.aside.mark != held.aside:
+                    changed[name] = found
         return changed
+
+    def _is_aside(self, name: Name, found: Look) -> bool:
+        """Whether the value is as the records hold it, but for what a class leaves out."""
+        held = self._as_held(name)
+        same = self._value(name) is held.value and found.mark == held.mark
+        return same and held.objects in (None, found.objects)
 
     def _has_others(self, name: Name, found: Look, tops: codec.Own) -> bool:
         """Whether a value that holds what it held has another object in the place of one."""
         held = self._as_held(name)
         if held.objects in (None, found.objects) or not isinstance(found.mark, bytes):
             return False
-        if self._look_at(name, tops).objects != found.objects:
+        if self._look_into(name, tops).objects != found.objects:
             held.objects = None  # a class in it makes new ones when it is written
         return held.objects is not None
 
@@ -329,7 +352,7 @@ class Preludes:
             self._look()
             tops = self._tops()
             return {
-                name: (self._value(name), self._look_at(name, tops).mark)
+                name: (self._value(name), self._look_into(name, tops).mark)
                 for name in self._now.names
             }
 
@@ -381,7 +404,11 @@ class Preludes:
         # An interrupted turn goes on, and does not do again what its steps did.
         again = not any(outer.startswith("turn:") for outer in around)
         return {
-            name: _Found(_lasting(found.mark), self._known.fresh(found) if again else {})
+            name: _Found(
+                _lasting(found.mark),
+                self._known.fresh(found) if again else {},
+                self._is_aside(name, found),
+            )
             for name, found in looks.items()
         }
 
@@ -403,11 +430,13 @@ class Preludes:
         held = {} if answer is None else self._known.taken(answer)
         reached = self._reach(ran)
         looks = self._changes(reached if unit.kind == "python" else self._now.names, ran.found)
-        said = self._said_of(unit, reached, looks)
+        said = self._said_of(unit, reached, looks, ran.found)
         for name in self._known.values_of(held) - said.keys():
             if self._is_unrecorded(name):
                 said[name] = "pinned", (), ()
-        place = self._place(unit, [name for name, (how, *_) in said.items() if how != "pinned"])
+        place = self._place(unit, _changed(said))
+        if place is not None:  # the records after that place hold what comes with their state
+            said = {name: did for name, did in said.items() if did[0] != "aside"}
         did = None
         if said:
             did, new = self._written(unit, record, said, looks, answer, place, ran.found)
@@ -421,7 +450,13 @@ class Preludes:
             payload = answer.written(self._known, record, before)
         return did, payload, stale
 
-    def _said_of(self, unit: Any, reached: set[Name], looks: Mapping[Name, Look]) -> _Changes:
+    def _said_of(
+        self,
+        unit: Any,
+        reached: set[Name],
+        looks: Mapping[Name, Look],
+        begun: Mapping[Name, _Found],
+    ) -> _Changes:
         """How ``unit`` changed the values, and which other units could have."""
         said: _Changes = {}
         if not looks:
@@ -443,6 +478,10 @@ class Preludes:
                     "without it"
                 )
             self._check_recordable(unit, name, found)
+            if self._is_aside(name, found) and (name not in begun or begun[name].is_aside):
+                if not any(self._waiting(name)):  # a state that comes holds all of it
+                    said[name] = "aside", (), could(around, name)
+                continue
             before, now = self._as_held(name).value, self._value(name)
             how = "changed" if now is before else "deleted" if now is GONE else "assigned"
             said[name] = how, could(beside, name), could(around, name)
@@ -496,7 +535,7 @@ class Preludes:
         place: int | None,
         begun: Mapping[Name, _Found],
     ) -> tuple[bytes, codec.Named]:
-        changed = [name for name, (how, *_) in said.items() if how != "pinned"]
+        changed = _changed(said)
         moved = any(said[name][0] in ("assigned", "deleted") for name in changed)
         for name in said:
             held, value = self._as_held(name), self._value(name)
@@ -523,9 +562,12 @@ class Preludes:
             self._ended[unit.key] = place
         else:
             self._ended.pop(unit.key, None)
-        marks = {name: _lasting(found[name].mark) for name in said}
+        marks = {n: None if found[n].renewed else _lasting(found[n].mark) for n in said}
         self._changed_before[unit.key] = {name: marks[name] for name in changed}
-        whole = {name: (*did, marks[name], name in losers) for name, did in said.items()}
+        whole = {
+            name: (*did, marks[name], name in losers, _lasting(self._held[name].aside))
+            for name, did in said.items()
+        }
         names = {**fresh, **self._known.names}
         begun = {
             name: (it.mark, {number: names[ident][0] for ident, (number, _) in it.fresh.items()})
@@ -545,7 +587,7 @@ class Preludes:
         if key not in self._ended:
             return None
         before = self._changed_before.get(key, {})
-        said = {name: ("begun", (), (), mark, False) for name, mark in before.items()}
+        said = {name: ("begun", (), (), mark, False, None) for name, mark in before.items()}
         return pickle.dumps((self._ended[key], said, {}, {}))
 
     def _place(self, unit: Any, changed: Iterable[Name]) -> int | None:
@@ -558,14 +600,14 @@ class Preludes:
             (state.order, name)
             for name in names
             for state in self._waiting(name)
-            if state.stands and not within(state.unit, unit.key)
+            if state.stands and state.how != "aside" and not within(state.unit, unit.key)
         ]
         if not after:
             return None
         first, name = min(after)
         ended, tops = self._ended.get(unit.key, 0), self._tops()
         if ended < first and all(self._order(other) < ended for other in names):
-            left = {name: _lasting(self._look_at(name, tops).mark) for _, name in after}
+            left = {name: _lasting(self._look_into(name, tops).mark) for _, name in after}
             if all(mark is not None and mark == before.get(name) for name, mark in left.items()):
                 return ended
         self._conflict(
@@ -601,7 +643,7 @@ class Preludes:
                         due[name] = state
             for name, state in list(due.items()):
                 held = self._as_held(name)
-                if state.order <= held.order:
+                if state.order <= held.order or (held.live and state.how == "aside"):
                     del due[name]
                 elif held.live and not self._is_as_made(name, state):
                     del due[name]
@@ -649,6 +691,8 @@ class Preludes:
         for name in self._states if names is None else names:
             for state in self._waiting(name):
                 if state.order >= until or not state.stands or not self._all_done(state.around):
+                    if state.how == "aside":
+                        continue
                     break  # what comes next holds this one's work too
                 found[name] = state
         return found
@@ -672,9 +716,11 @@ class Preludes:
     def _put(self, due: Mapping[Name, _State], key: str) -> None:
         for name in [name for name, state in due.items() if self._is_as_made(name, state)]:
             held, state = self._as_held(name), due[name]
-            due = {other: state for other, state in due.items() if other != name}
             if held.mark == held.first:
+                if state.aside != _lasting(held.aside):
+                    continue  # the prelude made something else of what is left out, this time
                 held.order = state.order
+            due = {other: state for other, state in due.items() if other != name}
         if not due:
             return
         self._look()
@@ -682,8 +728,10 @@ class Preludes:
         for name in due:
             held = self._as_held(name)
             others = [other for other, names in beside.items() if name in names]
-            now = self._value(name), self._look_at(name, tops).mark
-            if others and _differs(held.value, held.mark, *now):
+            now = self._value(name), self._look_into(name, tops).mark
+            if others and _differs(held.value, held.mark, *now) and due[name].how == "aside":
+                due = {other: state for other, state in due.items() if other != name}
+            elif others and _differs(held.value, held.mark, *now):
                 self._conflict(
                     f"{self._said(name)} gets the state that {self._label(due[name].unit)} left it "
                     f"in, and {self._label(others[0])} is changing it now: that change would be "
@@ -743,8 +791,7 @@ class Preludes:
         self._known.show(looks, given.names)
         shown = self._known.shown
         for name in {name for ident in given.names for name in shown.get(ident, ())} - due.keys():
-            found = self._look_at(name, tops)
-            if found.mark != self._as_held(name).mark:
+            if self._look_into(name, tops).mark != self._as_held(name).mark:
                 self._conflict(
                     f"{self._said(name)} holds an object together with "
                     f"{self._said(next(iter(due)))}, which got an earlier or a later state: the two "
@@ -767,9 +814,9 @@ class Preludes:
     def _is_back(self, name: Name, recorded: bytes | None, now: Look, tops: codec.Own) -> bool:
         if recorded is None or _lasting(now.mark) == recorded:
             return True
-        if self._look_at(name, tops).mark != now.mark:
+        if self._look_into(name, tops).mark != now.mark:
             return True  # its class writes it otherwise every time
-        return any(writes_itself(type(item)) for _, item in now.met.values())
+        return any(writes_itself(kind) and not comes_in_parts(kind) for kind in now.kinds)
 
     # What earlier attempts recorded -------------------------------------------------------------
 
@@ -783,8 +830,10 @@ class Preludes:
             if not said:
                 continue
             stands = unit.status != "started" and self._stands(key, asked_again)
-            for name, (how, beside, inside, mark, lost) in said.items():
-                state = _State(key, self._ended[key], how, beside, inside, mark, lost, stands)
+            for name, (how, beside, inside, mark, lost, aside) in said.items():
+                state = _State(
+                    key, self._ended[key], how, beside, inside, mark, lost, aside, stands
+                )
                 self._states.setdefault(name, []).append(state)
                 for other in beside:
                     self._named_in.setdefault(other, set()).add(name)
@@ -808,6 +857,7 @@ class Preludes:
         undone = [(name, self._state(name, key)) for name in self._left_by.pop(key, ())]
         for name, state in undone:
             self._states[name].remove(state)
+        undone = [(name, state) for name, state in undone if state.how != "aside"]
         if undone:
             self._changed_before[key] = {name: state.mark for name, state in undone}
         return undone
@@ -874,7 +924,7 @@ class Preludes:
     def _origin(self, reference: codec.Reference) -> str:
         record, place, _ = reference
         if record == 0:
-            return self._said(place)
+            return self._said(place[-2:])
         return self._label(self._known.unit(record))
 
     def _label(self, key: str) -> str:
@@ -884,7 +934,12 @@ class Preludes:
 
 _Changes = dict[Name, tuple[str, tuple[str, ...], tuple[str, ...]]]
 """What a record says of each value, beside the value: a state's ``how``, ``beside`` and ``around``.
-(And then its ``mark``, and whether it ``lost`` something.)"""
+(And then its ``mark``, whether it ``lost`` something, and the mark ``aside``.)"""
+
+
+def _changed(said: _Changes) -> list[Name]:
+    """The values whose state is another now."""
+    return [name for name, (how, *_) in said.items() if how not in ("aside", "pinned")]
 
 
 def _fixed(value: Any) -> bool:

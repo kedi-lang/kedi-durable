@@ -1,0 +1,26 @@
+```
+import threading
+class Store:
+    def __init__(self):
+        self.rows, self.by_name, self.lock = [], {}, threading.Lock()
+    def add(self, name):
+        with self.lock:
+            row = {"name": name, "n": len(self.rows)}
+            self.rows.append(row)
+            self.by_name[name] = row
+            return row["n"]
+    def __getstate__(self):
+        return {"rows": self.rows}
+    def __setstate__(self, state):
+        self.__init__()
+        for row in state["rows"]:
+            self.rows.append(row)
+            self.by_name[row["name"]] = row
+```
+[store: Any] = `Store()`
+[a: int] = `store.add("a")`
+[b] << Name a fruit for Oslo
+[d: int] = `store.add("b")`
+[c] << Name a fruit for Rome
+`store.by_name["a"].update(n=7)`
+= <`(b, c, a, d, store.rows, sorted(store.by_name), store.lock.locked())[2:]`>

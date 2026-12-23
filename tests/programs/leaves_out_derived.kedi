@@ -1,0 +1,26 @@
+```
+class Index:
+    """Leaves what it can work out of its state, and works it out again."""
+    def __init__(self, docs):
+        self.docs = docs
+        self.build()
+    def build(self):
+        self.by_name = {doc["name"]: doc for doc in self.docs}
+    def __getstate__(self):
+        return {"docs": self.docs}
+    def __setstate__(self, state):
+        self.docs = state["docs"]
+        self.build()
+DOCS = [{"name": "first", "n": 0}]
+INDEX = Index(DOCS)
+def add(name):
+    DOCS.append({"name": name, "n": len(DOCS)})
+    INDEX.build()
+def seen():
+    return sorted(INDEX.by_name), [INDEX.by_name[doc["name"]] is doc for doc in DOCS if doc["name"] in INDEX.by_name]
+```
+`add("a")`
+[b] << Name a fruit for Oslo
+[s: str] = `str(seen())`
+[c] << Name a fruit for Rome
+= <`(b, c, s, seen())[2:]`>

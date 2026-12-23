@@ -21,21 +21,19 @@ import pytest
 from pydantic import BaseModel
 
 from kedi_durable import codec
-from kedi_durable.contents import look, taken_apart
-from kedi_durable.errors import Unrecordable
+from kedi_durable.contents import look, look_aside, taken_apart
 from kedi_durable.objects import (
     Waits,
     comes_in_parts,
     fill,
     give,
+    has_a_say,
     is_changeable,
-    is_data,
     left_out,
     made_empty,
     taker,
 )
-from kedi_durable.reach import GONE
-from kedi_durable.tables import NAMELESS, Assembly, table
+from kedi_durable.tables import Assembly, table
 
 
 def runtime(**names: Any) -> SimpleNamespace:
@@ -120,17 +118,18 @@ def resumed(target: Any, make: Callable[[], Any], change: Callable[[Any], object
     """What stands in the place of ``target``, made by ``make`` as a prelude would, after a resume
     of a run that made one too and changed it."""
     first = make()
-    names = {ident: number for ident, (number, _) in look(first, runtime()).met.items()}
+    made = look(first, runtime()).met.items()
+    names = {ident: ((0, "v", number), item) for ident, (number, item) in made}
+    was = {ident: left_out(item) for ident, (_, item) in made}
     change(first)
-    apart = taken_apart(first, runtime())
+    apart = look_aside(taken_apart(first, runtime()), runtime(), codec.NOTHING, was)
     here = [item for _, item in look(target, runtime()).met.values()]
 
     def there(name: codec.Reference) -> Any:
         return here[name[2]]
 
     assembly = Assembly(there, there, {})
-    mine = ((0, "v", names[ident]) if ident in names else NAMELESS for ident in apart.met)
-    assembly.add(table(apart, mine), runtime())
+    assembly.add(table(apart, runtime(), {}, names), runtime())
     ((value, _),) = assembly.put_together()
     return value
 
@@ -293,40 +292,55 @@ class Packed:
         return ",".join(map(str, self.rows))
 
     def __setstate__(self, state: str) -> None:
-        self.rows = [int(row) for row in state.split(",")]
+        self.__init__(*map(int, state.split(",")))  # type: ignore[misc]
 
 
-def test_what_a_class_leaves_out_stays_and_the_data_among_it_is_as_recorded() -> None:
-    client, asked = Client(), Client()
-    connection = client.connection
-    assert client.count == 0
-    asked.asked.append("a")
-    assert set(left_out(client)) == {"connection", "count"} and left_out(Plain()) == {}
-    assert left_out(Model(n=1)) == {}
+def test_what_a_class_leaves_out_is_given_back_but_not_its_clients() -> None:
+    here = Client()
+    connection = here.connection
+    assert set(left_out(here)) == {"connection"} and left_out(Plain()) == {}
+    assert not has_a_say(Model)
 
-    def give_that_of(obj: Any, other: Any, data: dict[str, Any] | None = None) -> None:
-        give(obj, taker(type(other))(other), data)
+    def ask(client: Any, *, count: bool) -> None:
+        client.asked.append("a")
+        client.last = client.asked if count else None
+        assert not count or client.count == 1
 
-    give_that_of(client, asked)
-    assert client.connection is connection and client.count == 0  # nothing is known of it
-    give_that_of(client, asked, {})
-    assert client.connection is connection
-    assert client.count == 1  # it had none then: the class works it out again
-    give_that_of(client, asked, {"count": 7})
-    assert client.count == 7
-    slotted, other = SlottedClient(), SlottedClient()
-    slotted.asked, slotted.connection, other.asked = 1, connection, 2
-    give_that_of(slotted, other)
-    assert (slotted.asked, slotted.connection) == (2, connection)
+    assert resumed(here, Client, lambda client: ask(client, count=True)) is here
+    assert here.asked == ["a"] and here.last is here.asked and vars(here)["count"] == 1
+    assert here.connection is connection
+    assert resumed(here, Client, lambda client: ask(client, count=False)) is here
+    assert "count" not in vars(here) and here.last is None
+    assert [*vars(here)] == ["asked", "connection", "last"]  # in the order that they came in
+
+
+def test_what_tells_of_a_client_is_not_given_back_without_it() -> None:
+    def connect(client: Any) -> None:
+        client.asked.append("a")
+        client.connection, client.count = iter(()), 7
+
+    here = Client()
+    connection = here.connection
+    resumed(here, Client, connect)
+    assert here.asked == ["a"] and here.connection is connection and here.count == 1
+
+    slotted, lock = SlottedClient(), threading.Lock()
+    slotted.asked, slotted.connection = 1, lock
+    first = SlottedClient()
+    first.asked, first.connection = 1, threading.Lock()
+    resumed(slotted, lambda: first, lambda client: setattr(client, "asked", 2))
+    assert (slotted.asked, slotted.connection) == (2, lock)
+
+
+def test_a_class_that_reads_its_state_itself_does_so_when_its_client_is_another_one() -> None:
     packed = Packed(1)
     lock = packed.lock
-    give_that_of(packed, Packed(1, 2))
+    assert resumed(packed, lambda: Packed(1), lambda p: p.rows.append(2)) is packed
     assert packed.rows == [1, 2] and packed.lock is lock
-
-
-def test_plain_data() -> None:
-    assert all(map(is_data, (1, "a", None, [1, {"a": (2.0, {3})}], frozenset())))
-    assert not any(map(is_data, (object(), [Plain()], {"a": threading.Lock()}, [print])))
+    resumed(packed, lambda: Packed(1), lambda p: setattr(p, "feed", iter(())))
+    assert packed.rows == [1] and packed.lock is not lock
+    new = resumed([], list, lambda items: items.append(Packed(3)))[0]
+    assert new.rows == [3] and not new.lock.locked()
 
 
 # Records that load -------------------------------------------------------------------------------

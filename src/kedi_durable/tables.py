@@ -15,13 +15,22 @@ import pickle
 import zlib
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 from . import codec
 from .codec import Named, Reference, Runs
-from .contents import Look, changeable
+from .contents import MAIN, Look, changeable
 from .errors import Unrecordable
-from .objects import asks_nothing, build, comes_in_parts, fill, give, made_empty
+from .objects import (
+    Held,
+    asks_nothing,
+    build,
+    comes_in_parts,
+    fill,
+    give,
+    made_empty,
+    writes_itself,
+)
 from .reach import GONE
 
 NAMELESS: Reference = (-1, None, 0)
@@ -31,22 +40,57 @@ _LARGE = 4096  # bytes, from where it is worth it to make them fewer
 
 
 class Table(NamedTuple):
-    """A look, for a record. ``names``: those of its objects, by their numbers. ``left``: the plain
-    data that the classes of some leave out of what they write."""
+    """A look, for a record. ``names``: those of its objects, by their numbers. ``aside``: that
+    of the look that goes with it."""
 
     head: bytes
     body: bytes
     names: Runs
-    left: dict[int, dict[str, Any]]
+    aside: Table | None
 
 
-def table(
-    look: Look, names: Iterable[Reference], left: dict[int, dict[str, Any]] | None = None
-) -> Table:
-    head, body = cast("tuple[bytes, bytes]", look.written)
+def table(found: Look, runtime: Any, defined: Named, *names: Named) -> Table:
+    """``names``: tables of the names that its objects have, and ``defined``: of what a prelude
+    defines. An object that a class makes, or loads, is put together once: a resume is too late to
+    find that it cannot be."""
+    done = _table(found, names)
+    looks = [found, *([found.aside] if found.aside else [])]
+    kinds = {kind for each in looks for kind in each.kinds if writes_itself(kind)}
+    kinds -= {*codec.loads_its_own}
+    if kinds:
+        items = {name: item for name, item in defined.values()}
+        for each in looks:
+            for ident in each.stops - (found.met.keys() if each is not found else set()):
+                name = next(known[ident][0] for known in names if ident in known)
+                items[name] = each.met[ident][1]
+        assembly = Assembly(lambda _: GONE, items.__getitem__, {})
+        with codec.tried(kinds):
+            assembly.add(done, runtime)
+            assembly.put_together()
+    return done
+
+
+def _table(found: Look, names: Iterable[Named], main: Look | None = None) -> Table:
+    named: list[Any] = []
+    for known in names:
+        if not named:
+            named = list(map(known.get, found.met))
+        elif None in named:
+            named = [a or known.get(ident) for ident, a in zip(found.met, named)]
+    for ident in found.stops:
+        number = found.met[ident][0]
+        if main is not None and ident in main.met:
+            named[number] = (MAIN, None, main.met[ident][0]), None
+        elif named[number] is None:
+            raise Unrecordable("it holds a value of a program that runs inside this one")
+    if found.written is None:
+        raise Unrecordable("pickle cannot write what its class leaves out of it")
+    head, body = found.written
     if len(body) > _LARGE:
         body = zlib.compress(body, 1)
-    return Table(head, body, codec.in_runs(names), left or {})
+    runs = codec.in_runs(NAMELESS if each is None else each[0] for each in named)
+    aside = None if found.aside is None else _table(found.aside, names, found)
+    return Table(head, body, runs, aside)
 
 
 def _body(data: bytes) -> bytes:
@@ -74,11 +118,19 @@ class _LaterMethod(tuple[Any, ...]):
     __slots__ = ()
 
 
+class _Load(NamedTuple):
+    table: Table
+    runtime: Any
+    names: list[Reference]
+    objects: list[Any]
+    only_new: bool
+    main: list[Any] | None  # the objects of the table that this one goes with
+
+
 class _Contents(NamedTuple):
     name: Reference
     obj: Any
     parts: Any
-    left: dict[str, Any] | None
 
 
 class Assembly:
@@ -95,9 +147,10 @@ class Assembly:
         self._there = there
         self._find = find
         self._named = named
-        self._loads: list[tuple[Table, Any, list[Any], list[Any], bool]] = []
+        self._loads: list[_Load] = []
         self._new: set[int] = set()
         self._contents: dict[int, _Contents] = {}
+        self._held: dict[int, Held] = {}  # of those whose classes have a say in what is written
         self._others: dict[int, Any] = {}  # those in the tables that get none
         self._late = False  # whether objects are made of their contents
         self._later: dict[Reference, _Later] = {}
@@ -107,7 +160,14 @@ class Assembly:
         """The objects of this attempt that could not get their contents, each with the one that
         takes its place."""
 
-    def add(self, table: Table, runtime: Any, *, only_new: bool = False) -> None:
+    def add(
+        self,
+        table: Table,
+        runtime: Any,
+        *,
+        only_new: bool = False,
+        main: list[Any] | None = None,
+    ) -> None:
         """The objects of the table get their contents from it, and not from one that was added
         before. ``only_new``: only those that this attempt does not have."""
         with codec.loading(runtime, self._find):
@@ -117,7 +177,9 @@ class Assembly:
         objects = [
             GONE if kind is None else self._object(name, kind) for name, kind in zip(names, kinds)
         ]
-        self._loads.append((table, runtime, names, objects, only_new))
+        self._loads.append(_Load(table, runtime, names, objects, only_new, main))
+        if table.aside is not None:
+            self.add(table.aside, runtime, only_new=only_new, main=objects)
 
     def _object(self, name: Reference, kind: type) -> Any:
         there = GONE if name == NAMELESS else self._there(name)
@@ -143,19 +205,22 @@ class Assembly:
         """Gives all objects their contents. Returns the value of each table, with its objects by
         their numbers."""
         values = []
-        for table, runtime, names, objects, only_new in self._loads:
+        for table, runtime, names, objects, only_new, main in self._loads:
             for number, obj in enumerate(objects):
                 if obj is GONE:
-                    obj = self._later.get(names[number]) or self._find(names[number])
-                    objects[number] = self._others[id(obj)] = obj
+                    objects[number] = self._stop(names[number], main)
             with codec.loading(runtime, self._find):
                 parts, value = codec.load(_body(table.body), objects)
             for number, own in enumerate(parts):
                 obj = objects[number]
                 if own is not None and (not only_new or id(obj) in self._new):
-                    left = table.left.get(number)
-                    self._contents[id(obj)] = _Contents(names[number], obj, own, left)
-            values.append((value, objects))
+                    self._contents[id(obj)] = _Contents(names[number], obj, own)
+            if main is None:
+                values.append((value, objects))
+                continue
+            for obj, *held in value:
+                if not only_new or id(obj) in self._new:
+                    self._held[id(obj)] = Held(*held)
         self._give_all()
         self._named.update((name, later._made) for name, later in self._later.items())
         given = ((name, self._made(obj)) for name, obj, *_ in self._contents.values())
@@ -165,16 +230,25 @@ class Assembly:
             for value, objects in values
         ]
 
+    def _stop(self, name: Reference, main: list[Any] | None) -> Any:
+        """An object that the table does not look into."""
+        if name[0] == MAIN and main is not None:
+            return main[name[2]]
+        found = self._later.get(name) or self._find(name)
+        self._others[id(found)] = found
+        return found
+
     def _give_all(self) -> None:
-        late = any(type(obj) is _Later for _, obj, *_ in self._contents.values())
+        late = any(type(obj) is _Later for _, obj, _ in self._contents.values())
         self._late = late or bool(self._later)
         waiting: dict[int, None] = {}
-        for ident, (_, obj, parts, left) in self._contents.items():
-            asks = type(obj) is _Later or not asks_nothing(type(obj), parts)
-            if asks or (self._late and _is_late(parts)):
+        for ident, (_, obj, parts) in self._contents.items():
+            own, is_new = self._held.get(ident), ident in self._new
+            asks = type(obj) is _Later or not asks_nothing(type(obj), parts, own, is_new)
+            if asks or (self._late and (_is_late(parts) or (own and _is_late(own)))):
                 waiting[ident] = None
             else:
-                give(obj, parts, left)
+                give(obj, parts, own, is_new)
         begun: set[int] = set()
         steps: list[Iterator[int]] = [iter(waiting)]
         while steps:
@@ -188,14 +262,16 @@ class Assembly:
     def _completes(self, contents: _Contents, waits: bool) -> Iterator[int]:
         """Gives an object its contents. First, and one after another, the objects that have to be
         complete by then (by their ids)."""
-        _, obj, parts, left = contents
+        _, obj, parts = contents
         if type(obj) is _Later:
             yield from self._makes(obj, *parts)
             return
-        yield from self._inside(parts)
+        own = self._held.get(id(obj))
+        yield from self._inside(parts, own)
         if waits:
             with _told(type(obj)):
-                give(obj, self._with_made(parts), left)
+                own = own and self._with_made(own)
+                give(obj, self._with_made(parts), own, id(obj) in self._new)
 
     def _makes(
         self, later: _Later, make: Any, args: Any, state: Any, items: Any, pairs: Any, gives: Any
@@ -223,9 +299,9 @@ class Assembly:
         inside = codec.held_by([holder])
         return id(obj) in codec.held_in(inside, {id(obj): obj}, self._contents, self._others)
 
-    def _inside(self, parts: Any) -> list[int]:
+    def _inside(self, *parts: Any) -> list[int]:
         """The objects directly inside these parts that get contents here."""
-        found = map(id, changeable(gc.get_referents(parts)))
+        found = map(id, changeable(gc.get_referents(*parts)))
         return [ident for ident in found if ident in self._contents]
 
     def _made(self, obj: Any) -> Any:

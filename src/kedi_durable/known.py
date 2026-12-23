@@ -23,25 +23,15 @@ from __future__ import annotations
 import pickle
 from collections.abc import Callable, Iterable, Mapping, Set
 from dataclasses import dataclass
-from operator import itemgetter
-from types import FunctionType
 from typing import Any, cast
 
 from . import codec
 from .codec import Named, Reference
-from .contents import Look, look, taken_apart
-from .errors import Unrecordable
-from .objects import (
-    ATOMS,
-    Waits,
-    is_changeable,
-    is_data,
-    is_definition,
-    left_out,
-)
+from .contents import Look, look, look_aside, taken_apart
+from .objects import ATOMS, Waits, has_a_say, is_changeable, is_definition, left_out
 from .reach import GONE, Name
 from .store import RecordedUnit
-from .tables import NAMELESS, Assembly, Table, table
+from .tables import Assembly, Table, table
 
 
 @dataclass(frozen=True)
@@ -97,7 +87,8 @@ class Known:
         self.shown: Mapping[int, tuple[Name, ...]] = {}  # by which values
         self.defined: dict[int, tuple[Reference, Any]] = {}  # the preludes' classes and functions
         self._ids: dict[Name, set[int]] = {}  # what each value shows
-        self._left: dict[int, dict[str, Any]] = {}  # see `data_of`
+        self._under: dict[Name, Set[int]] = {}  # those that only the look aside finds
+        self._left: dict[int, dict[str, Any]] = {}  # what classes left out of the preludes' own
         self._taken: dict[int, Any] = {}  # those that a binding can hold: see `_lost`
         # What a resume finds the objects of records by:
         self._units = {unit.seq: key for key, unit in recorded.items()}
@@ -135,10 +126,25 @@ class Known:
         names: dict[int, tuple[Reference, Any]] = {}
         looks = {name: found for name, found in looks.items() if isinstance(found.mark, bytes)}
         for name, found in looks.items():
-            self._first[name] = list(found.met.values())
-            for ident, (number, item) in _own(found).items():
-                names.setdefault(ident, ((0, name, number), item))
+            for place, each in with_aside(name, found):
+                self._first[place] = list(each.met.values())
+                for ident, (number, item) in _own(each).items():
+                    names.setdefault(ident, ((0, place, number), item))
         self.show(looks, names)
+
+    def aside(self, name: Name, found: Look) -> Look:
+        """The look at a value, with one at what its objects hold that their classes do not write."""
+        if not any(map(has_a_say, found.kinds)):
+            return found
+        own = codec.Own(self.names, self.defined)
+        under = set().union(*self._under.values())
+        # An object that another value shows is that one's.
+        into = {
+            ident
+            for ident in under
+            if all(ident in self._under.get(name, ()) for name in self.shown.get(ident, ()))
+        }
+        return look_aside(found, self._owner(name[0]), own, self._left, into)
 
     def shows(self, values: Mapping[Name, Iterable[int]], names: Named) -> None:
         """The values show these objects now, by their ids. ``names``: those of the new ones."""
@@ -163,23 +169,33 @@ class Known:
                 shown[ident] = (*shown.get(ident, ()), name)
                 if ident not in known:
                     known[ident] = names[ident]
-                    new.append(names[ident][1])
+                    new.append(names[ident])
         for ident in known.keys() - shown.keys():
             del known[ident]
             self._left.pop(ident, None)
             self._taken.pop(ident, None)
-        for item in _leaving_out(new):
-            self._left[id(item)] = _left_out(item)
+        for (record, *_), item in new:
+            if record == 0 and has_a_say(type(item)):
+                self._left[id(item)] = _left_out(item)
         # Others go on with the tables they were given: they compare two looks by them.
         self.names, self.shown = known, shown
 
     def show(self, looks: Mapping[Name, Look], names: Named) -> None:
         """The values are as these looks found them."""
-        self.shows({name: _own(found) for name, found in looks.items()}, names)
+        self._under |= {
+            name: _own(found.aside).keys() if found.aside else set()
+            for name, found in looks.items()
+        }
+        self.shows({n: _own(found).keys() | self._under[n] for n, found in looks.items()}, names)
 
     def fresh(self, found: Look) -> dict[int, tuple[int, Any]]:
-        """The objects of a look that have no name yet, each with its number."""
-        return {ident: at for ident, at in _own(found).items() if ident not in self.names}
+        """The objects of a look that have no name yet, each with its number. (Those that only the
+        look has which goes with it come after its own.)"""
+        first = len(found.met)
+        aside = _own(found.aside) if found.aside else {}
+        after = {ident: (first + number, item) for ident, (number, item) in aside.items()}
+        found_ = {**_own(found), **after}
+        return {ident: at for ident, at in found_.items() if ident not in self.names}
 
     def values_of(self, objects: Iterable[int]) -> set[Name]:
         """The values that show one of the objects inside them, and those that show an object with
@@ -212,7 +228,7 @@ class Known:
         what became of them is in no value's state. By the values, each with a look at them."""
 
         gone = {
-            name: self._ids.get(name, set()) - found.met.keys() & self._taken.keys()
+            name: (self._ids.get(name, set()) & self._taken.keys()) - found.ids
             for name, found in looks.items()
         }
         lost = {
@@ -226,21 +242,21 @@ class Known:
         }
         own = codec.Own(names, self.defined)
         return {
-            name: (items, look(items, self._owner(name[0]), own))
+            name: (items, self.aside(name, look(items, self._owner(name[0]), own)))
             for name, items in lost.items()
             if items
         }
 
     def _is_shown(self, ident: int, looks: Mapping[Name, Look]) -> bool:
         """Whether a value shows the object, once they are as these looks found them."""
-        return any(n not in looks or ident in looks[n].met for n in self.shown[ident])
+        return any(n not in looks or ident in looks[n].ids for n in self.shown[ident])
 
     def left_out_of(self, looks: Mapping[Name, Look]) -> dict[int, set[Name]]:
         """The values that were given these states show some objects no more, which another value
         does, or a binding can hold: the values, by the records that these are named by."""
         found: dict[int, set[Name]] = {}
         for name, look_at in looks.items():
-            for ident in self._ids.get(name, set()) - look_at.met.keys():
+            for ident in self._ids.get(name, set()) - look_at.ids:
                 if ident in self._taken or self._is_shown(ident, looks):
                     found.setdefault(self.names[ident][0][0], set()).add(name)
         return found
@@ -249,15 +265,6 @@ class Known:
         """No value shows these objects now, but bindings do: what these hold is held by a binding
         too."""
         self._taken.update(codec.held_in(codec.held_by([*items]), self.names))
-
-    def data_of(self, item: Any) -> dict[str, Any] | None:
-        """The plain data that the object's class leaves out of what it writes. None when a client
-        that it leaves out is another than it was when the object got its name: the data can be
-        about that."""
-        left, was = left_out(item), self._left.get(id(item), {})
-        if any(not is_data(value) and was.get(key) is not value for key, value in left.items()):
-            return None
-        return {key: value for key, value in left.items() if is_data(value)}
 
     # Written ------------------------------------------------------------------------------------
 
@@ -282,7 +289,7 @@ class Known:
         apart += [(name, ("lost", *name), found) for name, (_, found) in lost.items()]
         roots = {id(items) for items, _ in lost.values()}
         new: dict[int, tuple[Reference, Any]] = {}
-        for _, place, found in apart:
+        for place, found in (each for _, *at in apart for each in with_aside(*at)):
             for ident in found.met.keys() - self.names.keys() - found.stops - new.keys() - roots:
                 number, item = found.met[ident]
                 if not is_changeable(type(item)):
@@ -295,7 +302,8 @@ class Known:
                 new[ident] = name or (record, place, number), item
         tables: Tables = {name: [None, None] for name in values}
         for name, place, found in apart:
-            tables[name][place is not name] = self._table(found, new)
+            owner = self._owner(name[0])
+            tables[name][place is not name] = table(found, owner, self.defined, self.names, new)
         self.show({name: looks[name] for name in values}, new)
         self.let_go(item for items, _ in lost.values() for item in items)
         return tables, lost.keys(), new
@@ -303,20 +311,6 @@ class Known:
     def _apart(self, name: Name, value: Any) -> Look:
         """A look at a value that is told from another without one."""
         return taken_apart(value, self._owner(name[0]), codec.Own(defined=self.defined))
-
-    def _table(self, found: Look, new: Named) -> Table:
-        named = list(map(self.names.get, found.met))
-        if None in named:
-            nameless = NAMELESS, None
-            named = [a or new.get(ident, nameless) for ident, a in zip(found.met, named)]
-            if found.stops - self.names.keys() - new.keys():
-                raise Unrecordable("it holds a value of a program that runs inside this one")
-        left = {}
-        for item in _leaving_out(item for _, item in found.met.values()):
-            data = None if id(item) in found.stops else self.data_of(item)
-            if data is not None:
-                left[found.met[id(item)][0]] = data
-        return table(found, map(itemgetter(0), named), left)
 
     # Read -----------------------------------------------------------------------------------------
 
@@ -423,11 +417,9 @@ def _own(look: Look) -> Mapping[int, tuple[int, Any]]:
     }
 
 
-def _leaving_out(items: Iterable[Any]) -> list[Any]:
-    """Those whose classes have a say in what is written of them."""
-    items = list(items)
-    kinds = {kind for kind in set(map(type, items)) if isinstance(kind.__getstate__, FunctionType)}
-    return [item for item in items if type(item) in kinds] if kinds else []
+def with_aside(place: Any, found: Look) -> list[tuple[Any, Look]]:
+    """The look, and the one that goes with it, each with where its new objects are."""
+    return [(place, found), *([(("aside", *place), found.aside)] if found.aside else [])]
 
 
 def _left_out(item: Any) -> dict[str, Any]:

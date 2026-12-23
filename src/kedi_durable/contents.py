@@ -10,6 +10,10 @@ goes by its name. So the number of an object in one attempt finds it in another 
 is in the same state.
 
 A record keeps these bytes, and a resume puts the value together again (:mod:`~kedi_durable.tables`).
+
+A class can leave something out of what it writes of an object. That is no part of the value's
+state, so nothing depends on it; but a resume must not go on with an index that was made before the
+rows in it. A second look finds it (:func:`look_aside`).
 """
 
 from __future__ import annotations
@@ -18,22 +22,27 @@ import gc
 import hashlib
 import io
 import operator
+import weakref
 from collections.abc import Mapping, Sequence, Set
-from dataclasses import dataclass, field
-from functools import cached_property, lru_cache
+from dataclasses import dataclass, field, replace
+from functools import cached_property, lru_cache, partial
 from itertools import compress
+from types import MappingProxyType
 from typing import Any
 
 from kedi.artifacts.models import ArtifactHandle
 from kedi.promise import KediPromise
 
-from .codec import NOTHING, Naming, Own, held_by, in_runs
+from .codec import NOTHING, Naming, Own, Reference, held_by, in_runs
 from .objects import (
     ATOMS,
     Waits,
     can_be_function,
+    comes_in_parts,
     container,
     container_parts,
+    has_a_say,
+    held,
     is_definition,
     is_leaf,
     is_view,
@@ -57,13 +66,25 @@ class Look:
     """One look at a value. ``mark`` tells its state from any other (a digest), or is :data:`SKIP`,
     :data:`OPAQUE` or :data:`BUSY`. ``met``: the objects that can change by their ids, each with its
     number, ``parts``: the own contents of each, by the numbers, and ``stops``: those among them
-    that have a name (``own``), which were not looked into. ``written``: all of it, as bytes."""
+    that have a name (``own``), which were not looked into. ``written``: all of it, as bytes.
+    ``aside``: a look at what the objects hold whose classes have a say in what is written
+    (:func:`look_aside`), which are the ``rows``, by the objects' ids. ``renewed``: such a class
+    leaves out a client that the prelude did not make, and what it writes can tell of that."""
 
     mark: Any
     met: Mapping[int, tuple[int, Any]] = field(default_factory=dict)
     parts: Sequence[Any] = ()
     stops: frozenset[int] = frozenset()
     written: tuple[bytes, bytes] | None = None
+    kinds: Set[type] = frozenset()
+    aside: Look | None = None
+    rows: Mapping[int, tuple[Any, ...]] = field(default_factory=dict)
+    renewed: bool = False
+
+    @property
+    def ids(self) -> Set[int]:
+        """All objects in it."""
+        return self.met.keys() if self.aside is None else self.met.keys() | self.aside.met.keys()
 
     @cached_property
     def objects(self) -> int:
@@ -72,12 +93,24 @@ class Look:
         return hash(tuple(self.met))
 
 
-def look(value: Any, runtime: Any, own: Own = NOTHING, *, into: bool = False) -> Look:
-    """Take a value apart. Never resolves a promise. ``into``: look into the value though it has a
-    name itself."""
+MAIN = -2
+"""In the place of a record in the name of an object: it is in the look that this one goes with, by
+the number that it has there."""
+
+
+def look(
+    value: Any,
+    runtime: Any,
+    own: Own = NOTHING,
+    *,
+    into: Set[int] = frozenset(),
+    main: Mapping[int, tuple[int, Any]] | None = None,
+) -> Look:
+    """Take a value apart. Never resolves a promise. ``into``: look into these objects though they
+    have a name (by their ids). ``main``: the objects of the look that this one goes with."""
     if type(value) in ATOMS:
         return Look(SKIP)
-    walk = _Walk(runtime, own, id(value) if into else None)
+    walk = _Walk(runtime, own, into, main)
     written = None
     try:
         written = walk.written(value)
@@ -86,14 +119,66 @@ def look(value: Any, runtime: Any, own: Own = NOTHING, *, into: bool = False) ->
         mark = BUSY
     except Exception:  # noqa: BLE001 - not picklable, or a pending promise
         mark = OPAQUE
-    return Look(mark, walk.met, walk.parts, frozenset(walk.stops), written)
+    return walk.look(mark, written)
 
 
 def taken_apart(value: Any, runtime: Any, own: Own = NOTHING) -> Look:
     """The same for a record, which must have it: it raises what goes wrong."""
-    walk = _Walk(runtime, own, None)
-    written = walk.written(value)
-    return Look(None, walk.met, walk.parts, frozenset(walk.stops), written)
+    walk = _Walk(runtime, own)
+    return walk.look(None, walk.written(value))
+
+
+def look_aside(
+    found: Look,
+    runtime: Any,
+    own: Own,
+    was: Mapping[int, Mapping[str, Any]] = MappingProxyType({}),
+    into: Set[int] = frozenset(),
+) -> Look:
+    """The look, with another one at what the objects hold whose classes have a say in what is
+    written of them: a row for each (:func:`~kedi_durable.objects.held`). ``was``: what such a
+    class left out of the objects that the prelude made, by their ids."""
+
+    def can_be_written(value: Any) -> bool:
+        ident = id(value)
+        if type(value) in ATOMS or ident in found.met or ident in own.names:
+            return True
+        if _clients.get(ident) is value:
+            return False
+        mark = look(value, runtime, own).mark
+        if mark is BUSY:
+            raise Waits
+        if mark is OPAQUE and type(value).__weakrefoffset__ and type(value) is not KediPromise:
+            _clients[ident] = value
+        return mark is not OPAQUE
+
+    rows: dict[int, tuple[Any, ...]] = {}
+    aside, here = None, found
+    try:
+        while new := [item for item in _with_a_say(here) if id(item) not in rows]:
+            rows |= {
+                id(item): (item, *held(item, was.get(id(item), {}), can_be_written)) for item in new
+            }
+            here = aside = look((*rows.values(),), runtime, own, into=into, main=found.met)
+    except Waits:
+        return replace(found, mark=BUSY)
+    if aside is None:
+        return found
+    if aside.mark is BUSY:
+        return replace(found, mark=BUSY)
+    return replace(found, aside=aside, rows=rows, renewed=any(row[-1] for row in rows.values()))
+
+
+_clients: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
+"""Objects that pickle could not write."""
+
+
+def _with_a_say(found: Look) -> list[Any]:
+    kinds = {kind for kind in found.kinds if has_a_say(kind) and comes_in_parts(kind)}
+    if not kinds:
+        return []
+    items = (item for ident, (_, item) in found.met.items() if ident not in found.stops)
+    return [item for item in items if type(item) in kinds]
 
 
 def snapshot(value: Any, runtime: Any, own: Own = NOTHING) -> Any:
@@ -134,23 +219,29 @@ def fingerprint(snap: Any) -> str | None:
 
 
 class _Walk:
-    """``into``: the object that is looked into though it has a name. ``sorting``: the sets whose
-    items are being put in order, by their ids."""
+    """``into``: the objects that are looked into though they have a name. ``main``: see
+    :func:`look`. ``sorting``: the sets whose items are being put in order, by their ids."""
 
     def __init__(
         self,
         runtime: Any,
         own: Own,
-        into: int | None = None,
+        into: Set[int] = frozenset(),
+        main: Mapping[int, tuple[int, Any]] | None = None,
         sorting: frozenset[int] = frozenset(),
     ) -> None:
         self._runtime = runtime
         self._own = own
         self._into = into
+        self._main = main or {}
         self._sorting = sorting
         self.met: dict[int, tuple[int, Any]] = {}
         self.parts: list[Any] = []
         self.stops: set[int] = set()
+        self.kinds: Set[type] = frozenset()
+
+    def look(self, mark: Any, written: tuple[bytes, bytes] | None) -> Look:
+        return Look(mark, self.met, self.parts, frozenset(self.stops), written, self.kinds)
 
     def written(self, value: Any) -> tuple[bytes, bytes]:
         """The classes of the objects by their numbers, with the names of those that were not
@@ -164,7 +255,8 @@ class _Walk:
                 del fresh[known]
             if not fresh:
                 break
-            stops = fresh.keys() & self._own.names.keys() - {self._into}
+            stops = (fresh.keys() & self._own.names.keys()) - self._into
+            stops |= fresh.keys() & self._main.keys()
             if stops:
                 self.stops |= stops
                 kinds += [None if i in stops else type(item) for i, item in fresh.items()]
@@ -175,11 +267,17 @@ class _Walk:
             parts += taken
             level = changeable(gc.get_referents(*taken))
         numbers = {kind: number for number, kind in enumerate(dict.fromkeys(kinds))}
+        self.kinds = numbers.keys() - {None}
         which = list(map(numbers.__getitem__, kinds))
         stops = self.stops and [ident for ident in met if ident in self.stops]
-        names = in_runs(self._own.names[ident][0] for ident in stops)
+        names = in_runs(map(self._name, stops))
         head = list(numbers), bytes(which) if len(numbers) < 256 else which, names
         return self._pickled(head, {}), self._pickled((parts, value), met)
+
+    def _name(self, ident: int) -> Reference:
+        if ident in self._main:
+            return MAIN, None, self._main[ident][0]
+        return self._own.names[ident][0]
 
     def _pickled(self, value: Any, numbers: dict[int, tuple[int, Any]]) -> bytes:
         buffer = io.BytesIO()
@@ -221,10 +319,9 @@ class _Walk:
                 return sorted(items)
             except TypeError:  # of several types
                 pass
+        walk = partial(_Walk, self._runtime, self._own, self._into, self._main)
         sorting = self._sorting | {id(owner)}
-        return sorted(
-            items, key=lambda item: _Walk(self._runtime, self._own, None, sorting).written(item)
-        )
+        return sorted(items, key=lambda item: walk(sorting).written(item))
 
 
 def changeable(items: list[Any]) -> list[Any]:

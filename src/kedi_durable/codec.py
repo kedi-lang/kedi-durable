@@ -344,16 +344,13 @@ def write(
     runtime: Any,
     defined: Named = NOTHING.defined,
     known: Iterable[tuple[Reference, Any]] = (),
-    met: Mapping[int, tuple[int, Any]] = MappingProxyType({}),
 ) -> bytes:
-    """Pickle ``value``. The ``known`` objects in it are written as their names, and those of a
-    look (``met``), which the record holds beside the value, as their numbers there.
+    """Pickle ``value``. The ``known`` objects in it are written as their names.
 
     Another thread can add to a value while it is written: then it is written again."""
     known = list(known)
     own = Own(defined=defined)
-    items = enumerate((item for _, item in known), len(met))
-    numbers = {**met, **{id(item): (number, item) for number, item in items}}
+    numbers = {id(item): (number, item) for number, (_, item) in enumerate(known)}
     for last in (False, False, True):
         buffer = io.BytesIO()
         pickler = _Pickler(buffer, runtime, own)
@@ -371,7 +368,7 @@ def write(
     if unknown:
         objects = {name: item for name, item in (*defined.values(), *known)}
         with tried(unknown):
-            read(data, runtime, objects.__getitem__, [item for _, item in met.values()])
+            read(data, runtime, objects.__getitem__)
     return data
 
 
@@ -416,12 +413,11 @@ def unrecordable(what: str) -> Iterator[None]:
 # Read --------------------------------------------------------------------------------------------
 
 
-def read(data: bytes, runtime: Any, find: Find, objects: Sequence[Any] = ()) -> Any:
-    """What :func:`write` wrote. ``find`` gives the object of a name, ``objects`` are those that
-    the value has by their numbers."""
+def read(data: bytes, runtime: Any, find: Find) -> Any:
+    """What :func:`write` wrote. ``find`` gives the object of a name."""
     names, written = pickle.loads(data)
     with loading(runtime, find):
-        return load(written, [*objects, *map(find, from_runs(names))])
+        return load(written, [*map(find, from_runs(names))])
 
 
 @contextmanager

@@ -1,0 +1,31 @@
+```
+import time
+class Cache:
+    """Counts how often it is asked, which is no part of its state."""
+    def __init__(self):
+        self.items, self.hits = {"a": 1, "b": 2}, 0
+    def get(self, key):
+        self.hits += 1
+        return self.items[key]
+    def __getstate__(self):
+        return {"items": self.items}
+CACHE = Cache()
+```
+@one(x: str) -> str:
+  > tool:
+      risk: read_only
+  [n: int] = `CACHE.get(x)`
+  [f] << Name a fruit for <x>
+  = <n> <`f[:0]`>
+@two(x: str) -> str:
+  > tool:
+      risk: read_only
+  [n: int] = `CACHE.get(x)`
+  = <n>
+> approval: allow
+> use: one
+> use: two
+[r] << Call one(a) two(b)
+[b] << Name a fruit for Oslo, after <r>
+[c: str] = `str(b)`
+= <`(c, r, CACHE.hits > 1)[1:]`>

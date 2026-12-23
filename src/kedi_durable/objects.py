@@ -37,9 +37,7 @@ from types import (
     MethodType,
     ModuleType,
 )
-from typing import Any
-
-from pydantic import BaseModel
+from typing import Any, NamedTuple
 
 ATOMS = frozenset({str, bytes, int, float, complex, bool, type(None)})
 """Classes whose objects cannot change, and hold no other object. (Those of a subclass can.)"""
@@ -274,27 +272,44 @@ def _attributes(obj: Any) -> dict[str, Any]:
 
 
 def left_out(obj: Any) -> dict[str, Any]:
-    """The attributes that the object's class leaves out of what it writes: a client, a lock, or
-    what it can work out again."""
+    """The attributes that the object's class does not write, or not as they are: a client, a lock,
+    or what it can work out again."""
     if not isinstance(type(obj).__getstate__, FunctionType) or _attributes_are_items(obj):
         return {}
     check_locks(obj)
     state = obj.__getstate__()
-    written: set[Any] = set()
+    written: dict[Any, Any] = {}
     for part in state if isinstance(state, tuple) else (state,):
-        if isinstance(part, dict):
-            written |= part.keys() | (part.get("__dict__") or {}).keys()
-    return {name: value for name, value in _attributes(obj).items() if name not in written}
+        written |= part if isinstance(part, dict) else {}
+    return {
+        name: value
+        for name, value in _attributes(obj).items()
+        if name not in written or written[name] is not value
+    }
 
 
-_PLAIN = {list, dict, tuple, set, frozenset}
+class Held(NamedTuple):
+    """What an object holds, whatever its class writes of it. ``attributes``: a name, its value, a
+    name... ``stays``: the names of what pickle cannot write (a client, a lock), and every attempt
+    makes for itself. (None stands for them in the attributes.) ``made``: such a one is not the one
+    that the prelude made."""
+
+    attributes: tuple[Any, ...]
+    stays: tuple[str, ...]
+    made: bool
 
 
-def is_data(value: Any) -> bool:
-    """Whether the value is text, numbers and plain containers of them: a copy of it serves as
-    well."""
-    found = levels([value], skip=ATOMS.__contains__, held=inside)
-    return all(set(map(type, level.values())) <= _PLAIN for level in found)
+def held(obj: Any, was: Mapping[str, Any], can_be_written: Callable[[Any], bool]) -> Held:
+    """``was``: what the class left out when the prelude had made the object ({} for one that it
+    did not make). When a client is another one now, the numbers and texts that are left out with
+    it stay too, for they tell of it mostly (an id, whether it is connected)."""
+    out = left_out(obj)
+    stays = {name for name, value in out.items() if not can_be_written(value)}
+    made = any(was.get(n) is not out[n] and not isinstance(out[n], _LOCKS) for n in stays)
+    if made:
+        stays |= {name for name, value in out.items() if type(value) in ATOMS}
+    attributes = ((n, None if n in stays else v) for n, v in _attributes(obj).items())
+    return Held(tuple(chain.from_iterable(attributes)), tuple(sorted(stays)), made)
 
 
 def check_locks(obj: Any) -> None:
@@ -336,6 +351,13 @@ def _parts(code: CodeType) -> Iterator[CodeType]:
     for constant in code.co_consts:
         if isinstance(constant, CodeType):
             yield from _parts(constant)
+
+
+_LOCKS = (
+    type(threading.Lock()),
+    type(threading.RLock()),
+    *(threading.Condition, threading.Event, threading.Semaphore),
+)
 
 
 def _is_held(lock: Any) -> bool:
@@ -387,11 +409,18 @@ def is_plain(kind: type) -> bool:
     return is_view(kind) or (parts and kind.__getstate__ is object.__getstate__)
 
 
+_WRITE_ALL = ("dataclasses", "pydantic.")
+"""Libraries whose classes have a say, and write the attributes as they are."""
+
+
 @lru_cache(maxsize=2048)
 def has_a_say(kind: type) -> bool:
     """Whether the class decides what is written of an object's attributes, or takes them back
     itself."""
-    return kind.__getstate__ is not object.__getstate__ or hasattr(kind, "__setstate__")
+    says = [getattr(kind, name, None) for name in ("__getstate__", "__setstate__")]
+    if says == [object.__getstate__, None]:
+        return False
+    return not all(str(getattr(s, "__module__", "")).startswith(_WRITE_ALL) for s in says)
 
 
 def _entries(obj: dict[Any, Any]) -> Any:
@@ -558,16 +587,18 @@ def _load_state(obj: Any, state: Any) -> None:
 # Given contents ----------------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=2048)
-def _only_refers(kind: type) -> bool:
-    return not has_a_say(kind) or getattr(kind, "__setstate__", None) is BaseModel.__setstate__
+def _loads(kind: type, own: Held | None, is_new: bool) -> bool:
+    """Whether the class loads the state of an object that is given contents."""
+    if own is None:
+        return has_a_say(kind)
+    return bool(own.stays) and (own.made or is_new) and hasattr(kind, "__setstate__")
 
 
-def asks_nothing(kind: type, parts: Any) -> bool:
+def asks_nothing(kind: type, parts: Any, own: Held | None, is_new: bool) -> bool:
     """Whether :func:`give` asks nothing of the objects in these parts, so that they can still be
     without their own: no code of a class runs, and no key or item is hashed that is not plain."""
     base = container(kind)
-    if not _only_refers(kind) or base is frozenset:
+    if _loads(kind, own, is_new) or base is frozenset:
         return False
     if base is None:
         return True
@@ -578,10 +609,11 @@ def asks_nothing(kind: type, parts: Any) -> bool:
     return base is not set or ATOMS.issuperset(map(type, parts[2:]))
 
 
-def give(obj: Any, parts: Any, data: dict[str, Any] | None = None) -> None:
+def give(obj: Any, parts: Any, own: Held | None = None, is_new: bool = True) -> None:
     """Give an object that :func:`comes_in_parts` these own contents, as :func:`taker` took them
-    from one like it. It stays the object it is, and what its class leaves out of what it writes
-    stays as it is. ``data``: the plain data among that is known, and is this."""
+    from one like it. It stays the object it is. One whose class has a say loads its state as
+    pickle has it do that; or it is given what it held (``own``), and what pickle could not write
+    of that stays as it is, if the object ``is_new`` as its class makes it."""
     kind = type(obj)
     if kind is list:
         obj[:] = parts
@@ -600,8 +632,10 @@ def give(obj: Any, parts: Any, data: dict[str, Any] | None = None) -> None:
         if attributes is None or attributes == _ITEMS:
             return
         state = _state_in(kind, attributes)
-    if has_a_say(kind):
-        _give_state(obj, state, data)
+    if own is not None:
+        _give_held(obj, state, own, is_new)
+    elif has_a_say(kind):
+        _give_state(obj, state)
     else:
         _give_attributes(obj, state)
 
@@ -627,11 +661,23 @@ def _give_items(obj: Any, items: list[Any], made_with: Any) -> None:
         obj.default_factory = made_with
 
 
-def _give_state(obj: Any, state: Any, data: dict[str, Any] | None) -> None:
+def _give_held(obj: Any, state: Any, own: Held, is_new: bool) -> None:
+    stays = _attributes(obj)
+    if _loads(type(obj), own, is_new):
+        _give_state(obj, state)
+        stays |= _attributes(obj)
+    given = dict(zip(own.attributes[::2], own.attributes[1::2]))
+    for name in own.stays:
+        if name in stays:
+            given[name] = stays[name]
+        else:
+            del given[name]
+    _give_attributes(obj, given)
+
+
+def _give_state(obj: Any, state: Any) -> None:
     """Let the class give the object this state, as if it was new, and then what it leaves out."""
     stays = _stays(obj)
-    if data is not None:
-        stays = {**{name: old for name, old in stays.items() if not is_data(old)}, **data}
     has_variables = hasattr(obj, "__dict__")
     own = vars(obj) if has_variables else {}
     fresh: dict[str, Any] = {}
