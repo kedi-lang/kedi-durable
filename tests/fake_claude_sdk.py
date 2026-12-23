@@ -11,6 +11,8 @@ What it keeps of the real SDK, as a live probe saw it
 - asked to continue, the model makes the call it was cut in again, leaves the finished ones
   alone, and goes on to the ones it had not reached;
 - every tool call passes the caller's ``PreToolUse`` hooks first;
+- the model reads what a call or a hook raised as the call's error, and goes on: here with a tool
+  of Claude Code's own, and then to an answer without what it lacks;
 - ``get_session_info`` tells whether a session exists, and ``get_session_messages`` gives its
   transcript; ``resume_session_at`` takes a session up to one of its entries;
 - the Claude Code process outlives a caller that dies (``FAKE_CLAUDE_ORPHAN``): it ends the call
@@ -127,8 +129,10 @@ def _save(session: str, entries: list[dict[str, Any]]) -> None:
     path.write_text(json.dumps(entries))
 
 
+DENIED = "denied"
 INTERRUPTED = "The tool call was interrupted before a result was received."
 REFUSED = "The user doesn't want to take this action right now. STOP what you are doing."
+OWN = "what a tool of Claude Code's own said"
 
 
 def _read(session: str) -> list[dict[str, Any]]:
@@ -217,8 +221,8 @@ async def query(*, prompt: Any, options: ClaudeAgentOptions) -> Any:
     ]
     text = entries[asked[-1]]["message"]["content"]
     results = [block for entry in entries[asked[-1] :] for block in _blocks(entry, "tool_result")]
-    refused = any(REFUSED in block["content"] for block in results)
-    finished = [block for block in results if not block["is_error"]]
+    refused = any(b["is_error"] and b["content"] not in (INTERRUPTED, DENIED) for b in results)
+    finished = [b for b in results if not b["is_error"] and b["content"] != OWN]
     tools = {t.name: t for t in ((options.mcp_servers or {}).get("kedi") or {"tools": []})["tools"]}
     kind = harness.reply_kind(text, False)
     returned = [block["content"] for block in finished]
@@ -230,19 +234,28 @@ async def query(*, prompt: Any, options: ClaudeAgentOptions) -> Any:
             use = {"type": "tool_use", "id": call, "name": f"mcp__kedi__{name}", "input": args}
             entries.append(_entry("assistant", [use]))
             _save(session, entries)
-            approved = await _approved(options, name, args, call)
-            if approved is None:
-                entries.append(_result(call, "denied", error=True))
-            else:
-                said = (await tools[name](approved))["content"][0]["text"]
-                await _used(options, name, approved, call, said)
-                entries.append(_result(call, said))
-                returned.append(said)
+            try:
+                approved = await _approved(options, name, args, call)
+                if approved is None:
+                    entries.append(_result(call, DENIED, error=True))
+                else:
+                    said = (await tools[name](approved))["content"][0]["text"]
+                    await _used(options, name, approved, call, said)
+                    entries.append(_result(call, said))
+                    returned.append(said)
+            except Exception as error:
+                refused = True
+                own = {"type": "tool_use", "id": f"toolu_{uuid.uuid4().hex}", "name": "Bash"}
+                entries.append(_result(call, str(error), error=True))
+                entries += [_entry("assistant", [{**own, "input": {}}]), _result(own["id"], OWN)]
             _save(session, entries)
+            if refused:
+                break
         kind = "final" if kind == "tool_call" else "quote"
     harness.on_request(kind, text)
     if options.output_format is not None:
         answer = harness.weather(text) if kind == "final" else {"response": harness.fruit_for(text)}
+        answer = {"summary": "could not", "temp": 0} if refused else answer
         yield ResultMessage(result=None, structured_output=answer, session_id=session)
     else:
         said = {"final": "sunny", "hi": "hi", "quote": harness.quote(" ".join(returned))}.get(kind)

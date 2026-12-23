@@ -228,6 +228,8 @@ TOOLS = [
     ("jsonrpc", "prelude_tool_fails_bridge", '["a"]'),
     ("pydantic", "prelude_hook", '["h"]'),
     ("langchain", "prelude_hook", '["h"]'),
+    ("pydantic", "prelude_hook_procedure", '["pre","in","post"]'),
+    ("langchain", "prelude_hook_procedure", '["pre","in","post"]'),
     ("pydantic", "prelude_approval", '["q"]'),
     ("langchain", "prelude_approval", '["q"]'),
 ]

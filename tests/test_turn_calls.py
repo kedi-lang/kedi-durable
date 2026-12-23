@@ -8,6 +8,7 @@ replaying makes the write again without the effect."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from threading import Event
 from typing import Any
 
 import pytest
@@ -31,6 +32,7 @@ class Notes:
     adapter: str = "codex"
     events: list[Any] = field(default_factory=list)
     kept: bool = False
+    stopped: Event = field(default_factory=Event)
 
 
 @dataclass(frozen=True)

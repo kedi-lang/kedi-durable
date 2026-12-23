@@ -17,7 +17,7 @@ import inspect
 import json
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
@@ -96,6 +96,24 @@ def _stopping(run: DurableRun) -> Iterator[None]:
         yield
     except DurableError as error:
         raise run.stop(error) from error.__cause__
+
+
+async def _until_stopped(run: DurableRun, notes: Any, turn: Awaitable[Any]) -> Any:
+    """A harness turn's value. The turn ends where the run stops, with the run's error."""
+    going = asyncio.ensure_future(turn)
+    loop = asyncio.get_running_loop()
+
+    def end() -> None:
+        notes.stopped.set()
+        loop.call_soon_threadsafe(going.cancel)
+
+    with run.turn(end):
+        try:
+            return await going
+        except asyncio.CancelledError:
+            if run.stopped is None or cast(Any, asyncio.current_task()).cancelling():
+                raise
+            raise run.stopped from None
 
 
 @dataclass
@@ -287,6 +305,18 @@ def _langchain_direct_decode(text: str, payload: dict[str, Any]) -> Any:
 
     record = json.loads(text)
     return messages_from_dict([record["raw"]])[0], record["parsed"]
+
+
+def _hook_subject(subject: dict[str, Any]) -> Any:
+    """What a hook event's handlers read. LangChain hands them a tool's result as a message, and
+    gives each message an id: the call of a Kedi procedure, made again on a resume, returns a new
+    one."""
+    messages = sys.modules.get("langchain_core.messages")
+    result = subject.get("result")
+    if messages is not None and isinstance(result, messages.BaseMessage):
+        [message] = canonical_langchain_messages(messages.messages_to_dict([result]))
+        subject = {**subject, "result": message}
+    return to_jsonable_python(subject, fallback=lambda value: type(value).__name__)
 
 
 _MODEL_CODECS: dict[
@@ -708,10 +738,9 @@ class DurableHook:
         site = _site(event.frames)
         call = event.call_id if _call_around(site) is None else None
         site = f"{site}:{event.event}" if call is None else f"{site}:{event.event}:{call}"
-        subject = to_jsonable_python(event.subject, fallback=lambda value: type(value).__name__)
         return run.name(
             "hook",
-            digest_of({"event": event.event, **subject}),
+            digest_of({"event": event.event, **_hook_subject(event.subject)}),
             f"{event.event} hooks",
             site=site,
             code=event.handlers,
@@ -783,11 +812,13 @@ class DurableHook:
             with _restorable(run, unit) as made:
                 try:
                     try:
-                        live.append(await run_turn(interrupted, name, run.work(unit)))
+                        sent = run_turn(interrupted, name, run.work(unit))
+                        live.append(await _until_stopped(run, turn.notes, sent))
                     except _durability()._LostWork:
                         await asyncio.wrap_future(run.works(unit, None))
                         run.interrupted(unit)
-                        live.append(await run_turn(interrupted, name, None))
+                        sent = run_turn(interrupted, name, None)
+                        live.append(await _until_stopped(run, turn.notes, sent))
                     made.extend(_turn_artifacts(live[0]))
                     if turn.notes.kept:
                         for key, record in self._kept_calls(state, None):
@@ -825,7 +856,8 @@ class DurableHook:
             state = self._open_turn(run, unit, turn)
             with _restorable(run, unit) as made:
                 try:
-                    live.append(run_turn(interrupted, _turn_name(run, unit)))
+                    with run.turn(turn.notes.stopped.set):
+                        live.append(run_turn(interrupted, _turn_name(run, unit)))
                     made.extend(_turn_artifacts(live[0]))
                     if turn.notes.kept:
                         for key, record in self._kept_calls(state, None):

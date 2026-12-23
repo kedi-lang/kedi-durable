@@ -216,6 +216,63 @@ def test_what_the_hooks_of_a_turns_calls_wrote_is_there_once(
     assert (again.outcome.get("result"), again.outcome.get("live")) == (result, 0), again.outcome
 
 
+@pytest.mark.parametrize("cut", ["note_b", "codex_between"])
+def test_a_run_that_stops_inside_a_codex_turn_ends_the_turn_there(
+    harness: Harness, cut: str
+) -> None:
+    """Codex made both calls from one script, and a cut one loses what its calls returned: asked to
+    continue, the model makes the finished call again, and the run stops, since it cannot tell
+    whether that is the same call. Live, the model read the error, answered without that call,
+    and the next start took this answer as the turn's. The turn ends where the run stops, so
+    each start stops again, until a lenient one takes the call as the same."""
+    env = {"MODE": "agent", "CODEX_SCRIPT": "1"}
+    assert harness.run("codex", "codex_seen_procedure", CRASH=cut, **env).returncode == 17
+    for phase in ("resume", "second"):
+        stopped = harness.run("codex", "codex_seen_procedure", PHASE=phase, **env)
+        assert "cannot tell which" in stopped.outcome.get("error", ""), stopped.outcome
+        assert len(harness.events(phase, "codex_interrupted")) == 1
+        assert not [e for e in harness.events(phase, "request") if e["reply"] == "final"]
+    lenient = harness.run(
+        "codex", "codex_seen_procedure", PHASE="lenient", DIVERGENCE="lenient", **env
+    )
+    log = [f"{when} {word}" for word in "ab" for when in ("pre", "in", "post")]
+    result = f"{json.dumps(log, separators=(',', ':'))} / fig-Oslo-lenient"
+    assert lenient.outcome.get("result") == result, lenient.outcome
+    assert [e["phase"] for e in harness.effects() if e["tool"] == "a"] == ["run"]
+    again = harness.run("codex", "codex_seen_procedure", PHASE="again", **env)
+    assert (again.outcome.get("result"), again.outcome.get("live")) == (result, 0), again.outcome
+
+
+def test_a_run_that_stops_in_an_approval_of_codexs_own_tool_ends_the_turn_there(
+    harness: Harness,
+) -> None:
+    """The handler changes a value of the prelude, which a turn Codex can go on with does not
+    record. Codex gets no answer to its request: declined, it would end its turn without the
+    command, and the next start would take that for the turn's answer."""
+    for phase in ("run", "resume"):
+        stopped = harness.run("codex", "codex_native", PHASE=phase, MODE="agent")
+        error = stopped.outcome.get("error", "")
+        assert "changed while approval of codex.command_execution" in error, stopped.outcome
+        assert len(harness.events(phase, "codex_interrupted")) == 1
+    assert harness.events(kind="ran") == []
+
+
+@pytest.mark.parametrize("event", ["pre_tool_use", "post_tool_use"])
+def test_a_run_that_stops_inside_a_claude_turn_ends_the_turn_there(
+    harness: Harness, event: str
+) -> None:
+    """Claude would read the error, go on with tools of its own, and answer without the call. The
+    next start goes on from its last result, which would be one of those, and took such an answer
+    as the turn's. Now each start stops: at the hook, or (the call finished before its last hook
+    ran) because Claude makes a finished call again."""
+    changed = f"'LOG' changed while {event} hooks of the claude turn ran"
+    twice = "cannot tell which" if event == "post_tool_use" else changed
+    for phase, reason in (("run", changed), ("resume", twice), ("again", twice)):
+        stopped = harness.run("claude", f"claude_{event}", PHASE=phase)
+        assert reason in stopped.outcome.get("error", ""), stopped.outcome
+        assert not [e for e in harness.events(phase, "request") if e["reply"] == "final"]
+
+
 def test_a_harness_can_be_the_runs_own_agent(harness: Harness) -> None:
     """``kedi PROGRAM --agent claude --durable``: no `> agent:` in the program."""
     env = {"MODE": "agent", "DEFAULT": "claude"}

@@ -8,7 +8,11 @@ the interrupted Codex turns):
 - a thread holds the turns that finished and the one the process died in, with the calls it had
   made; the client names the thread, and the server the turns and the calls;
 - asked to continue, the model makes the call it was cut in again, leaves the finished ones
-  alone, and goes on to the ones it had not reached.
+  alone, and goes on to the ones it had not reached;
+- unless it made them from one script (``CODEX_SCRIPT``): the script ends as "aborted by user",
+  the model never read what its calls returned, and it makes them all again;
+- a call that fails is read by the model, which goes on, and answers without what it lacks;
+- an interrupt ends a turn at once, also one that waits for a call's answer.
 """
 
 from __future__ import annotations
@@ -24,6 +28,12 @@ from queue import SimpleQueue
 from threading import Thread
 from types import SimpleNamespace
 from typing import Any
+
+DECLINED = {"decision": "decline"}
+
+
+class _Interrupted(Exception):
+    """The client ended the turn."""
 
 
 class AppServer:
@@ -50,7 +60,7 @@ class AppServer:
     def _read(self, line: str) -> None:
         message = json.loads(line)
         if "method" not in message:
-            self._answers.pop(message["id"]).set_result(message["result"])
+            self._answers.pop(message["id"]).set_result(message.get("result") or DECLINED)
         elif "id" in message:
             Thread(target=self._handle, args=(message,), daemon=True).start()
 
@@ -59,6 +69,11 @@ class AppServer:
         answer = self._answers[asked] = Future()
         self._send(id=asked, method=method, params=params)
         return answer.result()
+
+    def _interrupt(self) -> None:
+        for answer in self._answers.values():
+            answer.set_exception(_Interrupted())
+        self._answers.clear()
 
     def _handle(self, message: dict[str, Any]) -> None:
         method, params = message["method"], message["params"]
@@ -69,6 +84,8 @@ class AppServer:
             _file(thread).unlink()
         if method == "turn/start":
             return self._turn(message["id"], thread, params)
+        if method == "turn/interrupt":
+            self._interrupt()
         turns = _turns(thread)[::-1] if method == "thread/turns/list" else []
         self._send(id=message["id"], result={"thread": {"id": thread}, "data": turns})
 
@@ -84,21 +101,46 @@ class AppServer:
         _save(thread, turns)
         self._send(id=request, result={"turn": turn})
         harness.log("codex", thread=thread, continued=turn["prompt"] == _CONTINUE)
+        about = {"threadId": thread, "turnId": turn["id"]}
+        try:
+            self._model(params, turns, about)
+        except _Interrupted:
+            harness.log("codex_interrupted")
+        self._send(method="turn/completed", params={"threadId": thread, "turn": turn})
 
+    def _model(
+        self, params: dict[str, Any], turns: list[dict[str, Any]], about: dict[str, str]
+    ) -> None:
+        """The calls the turn's model makes, and its answer."""
+        import harness_tools as harness
+        from kedi.agent_adapter.adapters.codex.adapter import _CONTINUE
+
+        thread, turn, items = about["threadId"], turns[-1], turns[-1]["items"]
         # The turn's own request: the one before the continue messages.
         asked = [i for i, turn in enumerate(turns) if turn["prompt"] != _CONTINUE][-1]
         text = turns[asked]["prompt"]
         finished = [i["said"] for t in turns[asked:] for i in t["items"] if i.get("said")]
-        kind = harness.reply_kind(text, False)
+        if os.environ.get("CODEX_SCRIPT"):
+            finished = []
+        lacks = False
+        for command in text.split()[1:] if text.startswith("Run ") else []:  # Codex's own tool
+            asked_for = {"itemId": str(uuid.uuid4()), "command": command}
+            answer = self._ask("item/commandExecution/requestApproval", **about, **asked_for)
+            if answer != DECLINED:
+                harness.log("ran", command=command)
+        kind = "hi" if text.startswith("Run ") else harness.reply_kind(text, False)
         if kind in ("tool_call", "read"):
             for name, args in harness.tool_calls(text)[len(finished) :]:
                 harness.on_request("tool_call", text)
+                if finished:
+                    harness.crash_at("codex_between")
                 call = f"call_{uuid.uuid4()}"
                 item = {"type": "dynamicToolCall", "id": call, "tool": name, "arguments": args}
                 items.append(item)
                 _save(thread, turns)
                 made = {"callId": call, "tool": name, "arguments": args}
-                answer = self._ask("item/tool/call", threadId=thread, turnId=turn["id"], **made)
+                answer = self._ask("item/tool/call", **about, **made)
+                lacks = lacks or not answer["success"]
                 item["said"] = answer["contentItems"][0]["text"]
                 finished.append(item["said"])
                 _save(thread, turns)
@@ -106,7 +148,7 @@ class AppServer:
         harness.on_request(kind, text)
         if "outputSchema" in params:
             typed = harness.weather(text) if kind == "final" else {"response": "typed"}
-            said = json.dumps(typed)
+            said = json.dumps({"summary": "could not", "temp": 0} if lacks else typed)
         else:
             said = {"final": "sunny", "hi": "hi", "quote": harness.quote(" ".join(finished))}.get(
                 kind
@@ -117,9 +159,7 @@ class AppServer:
         _save(thread, turns)
         if len(turns) == int(os.environ.get("CRASH_AT_TURN", 0)):
             harness.crash_at("codex_answered")
-        about = {"threadId": thread, "turnId": turn["id"]}
         self._send(method="item/completed", params={**about, "item": message})
-        self._send(method="turn/completed", params={"threadId": thread, "turn": turn})
 
 
 def _file(thread: str) -> Path:

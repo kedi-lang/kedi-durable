@@ -679,6 +679,14 @@ SOURCES["prelude_hook"] = (
     "[w: Weather] << Weather in Ankara?\n"
     "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, LOG)[1]`> / <b>\n"
 )
+# Hooks around a Kedi procedure, which runs again on a resume, its steps replaying.
+SOURCES["prelude_hook_procedure"] = (
+    "```\nLOG = []\ndef seen(event):\n    LOG.append(event.event.split('_')[0])\n```\n"
+    "~Weather(summary: str, temp: int)\n@note(x: str) -> str:\n  `LOG.append('in')`\n  = noted\n"
+    "> approval: allow\n> hooks:\n    pre_tool_use: `seen`\n    post_tool_use: `seen`\n> use: note\n"
+    "[w: Weather] << Note the word a\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, LOG)[1]`> / <b>\n"
+)
 # The same for a tool Claude calls: its hooks run inside the turn.
 for _event in ("pre_tool_use", "post_tool_use"):
     SOURCES[f"claude_{_event}"] = (
@@ -867,6 +875,14 @@ SOURCES["codex_seen_procedure_first"] = SOURCES["codex_seen_procedure"].replace(
     "[a] << Say hi\n", ""
 )
 SOURCES["bridge_seen_procedure"] = SOURCES["codex_seen_procedure"].replace("> agent: codex\n", "")
+# Codex runs commands of its own, each approved by a handler that adds to a list of the prelude.
+SOURCES["codex_native"] = (
+    "```\nSEEN = []\ndef approve(request):\n"
+    "    from kedi.agent_adapter.approvals.policy import ApprovalDecision\n"
+    "    SEEN.append(request.arguments['command'])\n    return ApprovalDecision.allow()\n"
+    "```\n> agent: codex\n> history: enabled\n> approval: `approve`\n[z] << Say hi\n"
+    "[a] << Run one two\n[b] << Name a fruit for Oslo, after <a>\n= <`(b, SEEN)[1]`> / <b>\n"
+)
 # Claude's turn makes two long reports, each kept as an artifact; a later turn reads the first.
 SOURCES["claude_artifact"] = (
     "```\nfrom harness_tools import big_lookup\n```\n"

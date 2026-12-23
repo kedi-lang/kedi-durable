@@ -41,8 +41,9 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
@@ -126,6 +127,7 @@ class DurableRun:
     _write_failure: BaseException | None = None
     _queued: Future[None] | None = None  # the last record nothing waits for
     _stopped: DurableError | None = None  # why a strict run stopped; no unit runs after it
+    _turns: list[Callable[[], None]] = field(default_factory=list)  # what ends each open turn
     _parents: set[str] = field(default_factory=set)  # keys of units that have units inside
     _met: set[str] = field(default_factory=set)  # cut calls that met the interrupted-tool policy
     _asked_again: dict[str, RecordedUnit] = field(default_factory=dict)  # approvals, by key
@@ -310,11 +312,12 @@ class DurableRun:
             return None
         if record.digest != unit.digest:
             if self.divergence == "strict":
-                self._stopped = Divergence(
-                    f"{unit.label} differs from the unit this run recorded at the same point "
-                    f"({unit.key}). The program or its inputs changed since the run started."
+                raise self.stop(
+                    Divergence(
+                        f"{unit.label} differs from the unit this run recorded at the same point "
+                        f"({unit.key}). The program or its inputs changed since the run started."
+                    )
                 )
-                raise self._stopped
             self._taint(record)
             return None
         if record.status == "failed" and unit.failed:
@@ -536,11 +539,12 @@ class DurableRun:
         if confirm is None and sys.stdin is not None and sys.stdin.isatty():
             confirm = _ask_on_terminal
         if confirm is None or not confirm(f"{message}; {question}"):
-            self._stopped = UnknownOutcome(
-                f"{message}; its outcome is unknown. Check what it did, then continue the run on "
-                "a terminal, where Kedi asks, or with --interrupted-tools rerun"
+            raise self.stop(
+                UnknownOutcome(
+                    f"{message}; its outcome is unknown. Check what it did, then continue the run "
+                    "on a terminal, where Kedi asks, or with --interrupted-tools rerun"
+                )
             )
-            raise self._stopped
 
     def interrupted(self, unit: Unit) -> None:
         """The policy for a unit that an earlier attempt started and never finished."""
@@ -657,17 +661,33 @@ class DurableRun:
             self._write_failure = error
 
     def stop(self, error: DurableError) -> DurableError:
-        """Stop the run: no unit runs or replays after this one."""
+        """Stop the run: no unit runs or replays after this one, and the open turns end."""
         with self._lock:
             if self._stopped is None:
                 self._stopped = error
+            turns = list(self._turns)
+        for end in turns:
+            end()
         return self._stopped
 
+    @contextmanager
+    def turn(self, end: Callable[[], None]) -> Iterator[None]:
+        """While a harness turn is open. ``end`` ends it when the run stops: a harness that went on
+        would work for nothing, and its model from the error of the call that stopped the run."""
+        with self._lock:
+            self._turns.append(end)
+        try:
+            if self._stopped is not None:
+                end()
+            yield
+        finally:
+            with self._lock:
+                self._turns.remove(end)
+
     def _raise_swallowed_stop(self, unit: Unit) -> None:
-        """A harness turn that ends after the run stopped is not recorded: the stop may have
-        been raised inside one of its calls and handed to the model as the tool's error (a Codex
-        tool callback does that), so its answer is not what the run would have given. Other
-        units that finish then are recorded: they did their work."""
+        """A harness turn that ends after the run stopped, however it does, is not recorded: its
+        answer is not what the run would have given. Other units that finish then are recorded:
+        they did their work."""
         if unit.kind == "turn" and self._stopped is not None:
             raise self._stopped
 
@@ -747,6 +767,7 @@ class DurableRun:
                 if goes_on():
                     self._left_open(unit)
                 elif unit.kind != "model" and error is not self._stopped:
+                    self._raise_swallowed_stop(unit)
                     settled = self._failed(unit, error, failure)
                     if not unit.batched:
                         await asyncio.wrap_future(settled)
@@ -808,6 +829,7 @@ class DurableRun:
                 self._raise_swallowed_stop(unit)
             except Exception as error:
                 if unit.kind != "model" and error is not self._stopped:
+                    self._raise_swallowed_stop(unit)
                     settled = self._failed(unit, error, failure)
                     if not unit.batched:
                         settled.result()
