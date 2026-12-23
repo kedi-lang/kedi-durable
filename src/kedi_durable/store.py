@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 _SCHEMA = """
 CREATE TABLE runs (
@@ -42,7 +42,8 @@ CREATE TABLE runs (
     owner_host TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
-    artifact_lifetime TEXT
+    artifact_lifetime TEXT,
+    edited INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE units (
     run_id TEXT NOT NULL REFERENCES runs(run_id),
@@ -105,6 +106,7 @@ class RunInfo:
     created_at: float
     updated_at: float
     artifact_lifetime: str | None = None  # "keep", seconds, or None: the durable default
+    edited: int = 0  # the last record of the program as it was before its files changed
 
     @property
     def state(self) -> str:
@@ -291,7 +293,8 @@ class Journal:
                     raise RunInUse(f"run {run_id!r} is running in process {before.owner_pid}")
             if before is None:
                 db.execute(
-                    "INSERT INTO runs VALUES (?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?, ?)",
+                    "INSERT INTO runs VALUES "
+                    "(?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?, ?, 0)",
                     (
                         run_id,
                         program,
@@ -330,11 +333,11 @@ class Journal:
 
         return self.submit(op)
 
-    def update_files(self, run_id: str, *, files: str) -> Future[None]:
+    def update_files(self, run_id: str, *, files: str, edited: int) -> Future[None]:
         def op(db: sqlite3.Connection) -> None:
             db.execute(
-                "UPDATE runs SET files = ?, updated_at = ? WHERE run_id = ?",
-                (files, time.time(), run_id),
+                "UPDATE runs SET files = ?, edited = ?, updated_at = ? WHERE run_id = ?",
+                (files, edited, time.time(), run_id),
             )
 
         return self.submit(op)

@@ -1,0 +1,22 @@
+```
+LOG = []
+def note(x):
+    LOG.append('n ' + x)
+def go(f, x):
+    row = {'a': x}
+    LOG.append(row)
+    f(x)
+    row['n'] = 1
+    LOG.append('after')
+    f(x + x)
+    row['m'] = 1
+```
+@mark(x: str) -> Any:
+  `note(x)`
+  [f] << Name a fruit for <x>
+  = `(f, 0)[1]`
+@work(x: str) -> str:
+  `go(mark, x)`
+  [b] << Name a fruit for <x>
+  = <`(b, LOG)[1:]`>
+= <work(q)>

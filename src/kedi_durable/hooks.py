@@ -19,7 +19,7 @@ import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 from pydantic import TypeAdapter
@@ -31,7 +31,14 @@ from . import bindings, codec
 from .engine import DurableRun, ReplayedFailure, current_unit
 from .errors import Divergence, DurableError
 from .known import Answer
-from .naming import call_path, canonical_langchain_messages, canonical_pydantic_messages, digest_of
+from .naming import (
+    INSIDE,
+    around,
+    call_path,
+    canonical_langchain_messages,
+    canonical_pydantic_messages,
+    digest_of,
+)
 from .reach import Line
 from .window import Window, open_windows
 from .writes import Writes
@@ -145,12 +152,11 @@ def _turn_name(run: DurableRun, unit: Any) -> str:
 
 def _calls_of(run: DurableRun, turn: Any) -> list[tuple[str, Any]]:
     """The calls an earlier attempt recorded inside ``turn``, in the order they were recorded."""
-    prefix = f"tool:{turn.key}>"
     return sorted(
         (
             (key, record)
             for key, record in list(run.recorded.items())  # other threads record meanwhile
-            if key.startswith(prefix) and ">" not in key[len(prefix) :]
+            if record.kind == "tool" and around(key)[-1:] == [turn.key]
         ),
         key=lambda item: item[1].seq,
     )
@@ -539,6 +545,7 @@ class DurableHook:
 
     def assigned(self, owner: Any, name: str) -> None:
         """Kedi assigned a binding of ``owner`` another value."""
+        bindings.assigned(owner, name)
         for window in open_windows():
             window.assigned(owner, name)
 
@@ -703,7 +710,8 @@ class DurableHook:
         about = _call_around(site)
         if about is None and call.call_id is not None:
             outer = current_unit()
-            about = f"tool:{f'{outer.key}>' if outer is not None else ''}{site}:{call.call_id}"
+            around_it = f"{outer.key}{INSIDE}" if outer is not None else ""
+            about = f"tool:{around_it}{site}:{call.call_id}"
             site = f"{site}:{call.call_id}"
         subject = {
             "tool": call.tool,
@@ -1051,7 +1059,7 @@ class DurableHook:
             )
         arguments = to_jsonable_python(call.arguments)
         digest = digest_of({"tool": call.tool, "args": arguments})
-        prefix = f"tool:{state.unit.key}>{digest[:16]}#"
+        prefix = f"tool:{state.unit.key}{INSIDE}{digest[:16]}#"
         label = f"{call.adapter} turn's {_tool_label(call.tool, arguments)}"
         with state.lock:
             unreached = [
@@ -1202,14 +1210,26 @@ class DurableHook:
             batched=True,
         )
         runtime = python.runtime
-        line = Line(runtime, python.names(), bindings.settled_inputs(python))
-        unit = replace(unit, code=line)
-        record = run.recorded.get(unit.key)
-        replay = None
-        if record is not None and record.payload is not None:
-            # Before the preludes' values get the states that came after it.
-            replay = bindings.Replay(python, record, run.preludes.own())
-            unit = replace(unit, given=replay.given)
+        inputs = bindings.settled_inputs(python)
+        did: list[dict[str, Any]] = []
+
+        def comes(waited: bool) -> None:
+            """Its turn has come: the bindings, and the preludes' values, are as those before it
+            left them."""
+            names = bindings.settled_inputs(python) if waited else inputs
+            unit.code = Line(runtime, python.names(), names)
+            record = run.recorded.get(unit.key)
+            if record is not None and record.payload is not None:
+                replay = bindings.Replay(python, record, run.preludes.own())
+
+                def again() -> None:
+                    with self._writes.line(open_windows(), replay):
+                        replay.check(run, unit.label)
+                        did.append(replay.apply(run))
+
+                unit.given, unit.again = replay.given, again
+
+        unit.comes = comes
         live: list[Any] = []
         watched: list[bindings.Watch] = []
 
@@ -1247,13 +1267,9 @@ class DurableHook:
             failed = ended
         if live:
             return live[0]
-        program = cast("bindings.Replay", replay)
-        with self._writes.line(open_windows(), program):
-            program.check(run, unit.label)
-            did = program.apply(run)
         if failed is not None:
-            raise did["error"] or failed from None
-        return did["result"]
+            raise did[0]["error"] or failed from None
+        return did[0]["result"]
 
 
 def _tool_record(outcome: _Outcome, attempts: int) -> dict[str, Any]:

@@ -221,7 +221,10 @@ refused, so use a new journal file.
   - A prelude value that holds another one still holds that object after a resume, and so does a
     binding that is one (`` [log: Any] = `LOG` ``) or a method of one (`` `STORE.note` ``). One
     that nothing can change (a run's id, a date) keeps the first attempt's value in a binding.
-    An object inside a prelude value is another matter: see *An object in two places* below.
+  - The same goes for an object inside a prelude value. A row in a list and in an index of it
+    (`USERS` and `BY_NAME`), a row that a line took into a binding, and one that a line put there
+    from a binding are one object after a resume, and a change through one shows in the other. The
+    cases in which that cannot be are below (*An object in two places*).
   - A name that is given another function, class or module of the program (`PICK = fast`, a
     module imported on first use) stands for that one after a resume. A function the program
     makes while it runs (a lambda) has no name to be found by, and stops the run.
@@ -337,7 +340,7 @@ An example. The artifact is made at 10:00 and the power goes at 10:20.
 - **A unit differs from the recorded one** at the same point, for example a request whose output
   class the prelude changed: the strict run stops with `Divergence`, and no other unit runs or
   replays after it. When lenient, the unit runs live, and so does every unit recorded after it,
-  since it may have been built from it.
+  since it may have been built from it. Their records are deleted.
   - A request is the same request only when it is written for the same model with the same
     settings: an answer one model gave is not replayed for a request another model would get.
   - A request a `> fallback:` model served is recorded as written for the first model, and
@@ -394,28 +397,28 @@ Refused when it happens:
 
 Known gaps:
 - **Decision models** (`decide`): their requests are refused.
-- **Tool calls at the same time:** two calls of a tool that is a Kedi procedure, made by one
-  model response, run together. If both write one value, a resume may replay the writes in
-  another order, and then stops with `Divergence`.
-- **An object in two places** can come apart on a resume, with no error. A record holds a value
-  with what is inside it, and only a prelude value goes by a name, so an object inside two values
-  that different units recorded, or that the prelude made and a line then took, is two objects
-  after a resume. A later change through one does not reach the other:
-
-  ```
-  [rows: Any] = `[{"n": 0}, {"n": 0}]`
-  [first: Any] = `rows[0]`
-  [answer] << ...
-  `(answer, first.update(n=1))`
-  = <`rows`>
-  ```
-
-  After a crash at the request, this gives `[{"n": 0}, {"n": 0}]`. The same for a list and an
-  index of its items (`USERS` and `BY_NAME`), an object that knows the one that holds it, a bound
-  method (`` [add: Any] = `rows.append` ``), and an item handed to a Kedi procedure. It stays one
-  object when both names stand for the whole value and one was assigned from the other, or the
-  same line changed it in place. To be safe, change a value through the one name that holds it
-  (`` `rows[0].update(n=1)` ``), or keep keys in place of objects (`BY_NAME = {"ann": 0}`).
+- **Python at the same time:** two calls of a tool that is a Kedi procedure, made by one model
+  response, run together, and so do two requests that do not need each other. A resume does what
+  their Python did in the order that it ended in. It stops with `Divergence` where that is not
+  enough:
+  - A line that ended while another was at work on the same value found half of that one's work
+    there. (Text that the other one had put there by then is no problem, an object that it went
+    on to change is, and so is a list in a binding that both append to.)
+  - A line that failed after it had changed a value, which another line changed later. It runs
+    again, and unless it does the same again, the later line's work does not fit any more.
+  - A harness (Codex, Claude, a bridge) made such calls at the same time and they wrote one value
+    in turns: a finished turn replays its calls one after another.
+- **A finished tool call with a failed request in it:** a tool that is a Kedi procedure can answer
+  its model without a request it made (`[note] << ...` that only a later line uses). If that
+  request fails, the program does in its end, and every resume stops with `ReplayedFailure`.
+- **An object in two places** is one object after a resume, or the run stops:
+  - An approval or a hook's handler, or a tool, that puts what a binding holds into a prelude value
+    stops the first attempt. A Python line of the program can do it.
+  - An object that cannot get its recorded contents in place (an iterator), and that something
+    else holds, stops the resume.
+  - Not told: a tuple or a `frozenset` can be another one after a resume, with the same objects in
+    it. An object that only a function's default or closure still holds keeps what it was made
+    with.
 - **Secrets:** the journal holds what units recorded, in the clear: a model's answers, tool
   results, and the values Python computed, a directive's value included (a computed
   `extra_headers` with a key in it). So only you can open it: a run closes the journal, SQLite's

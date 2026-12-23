@@ -44,6 +44,7 @@ kedi = { path = "..", editable = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["waits_in_vain: a unit goes on without one it waited for"]
 
 [tool.ruff]
 line-length = 100

@@ -132,7 +132,7 @@ def test_a_call_that_waits_for_an_approval_is_not_started(
         approved = run.name("tool", "d2", "tool t()", call_id="c1")  # its approval edited it
         assert run.run(approved, lambda: "ok") == "ok"
         assert {k: r.status for k, r in journal.units("r").items()} == {
-            "wait:tool:s:c1": "done",
+            "wait:s:c1": "done",
             "tool:s:c1": "done",
         }
     assert run.counts.replayed == 1 and run.counts.live == 0
@@ -253,6 +253,24 @@ def test_a_lenient_run_does_not_replay_what_was_recorded_after_a_changed_unit(
     assert (resumed.counts.replayed, resumed.counts.live) == (1, 2)
 
 
+def test_what_a_lenient_run_did_not_come_to_again_is_no_part_of_the_run(journal: Journal) -> None:
+    """It was cut after the changed unit. The next attempt does not find the old answer of the
+    one that follows."""
+
+    def ask(run: DurableRun, site: str, digest: str, answer: str) -> str:
+        unit = run.name("model", digest, f"request {site}", site=site)
+        return run.run(unit, lambda: answer)
+
+    first = make_run(journal)
+    assert [ask(first, site, "d", f"old {site}") for site in "abc"] == ["old a", "old b", "old c"]
+    cut = make_run(journal, divergence="lenient")
+    assert [ask(cut, "a", "d", "?"), ask(cut, "b", "changed", "new b")] == ["old a", "new b"]
+    assert list(journal.units("r")) == ["model:a#0", "model:b#0"]
+    last = make_run(journal)
+    assert [ask(last, "a", "d", "?"), ask(last, "b", "changed", "?")] == ["old a", "new b"]
+    assert ask(last, "c", "d", "new c") == "new c"
+
+
 def test_a_strict_divergence_stops_every_later_unit(journal: Journal) -> None:
     first = make_run(journal)
     first.run(first.name("model", "d1", "request a", site="a"), lambda: "a")
@@ -295,6 +313,19 @@ def test_a_unit_the_run_stopped_in_is_not_recorded_however_its_code_goes_on(
     line, outer, other = (run.name("python", "d", site, site=site) for site in ("a", "b", "c"))
     assert run.run(other, beside) == "its work"
     assert list(journal.units("r")) == [other.key]
+
+
+def test_an_error_as_a_unit_is_done_again_stops_the_run(journal: Journal) -> None:
+    """A ``LookupError`` of a tool's code is for its model to read. One of what gives the program
+    its values back (a class's own code, say) would pass for that."""
+    first = make_run(journal)
+    first.run(first.name("python", "d", "Python at line 1"), lambda: "value")
+    resumed = make_run(journal)
+    line = resumed.name("python", "d", "Python at line 1")
+    line.again = lambda: {}["gone"]
+    with pytest.raises(DurableError, match="done again from its record: KeyError") as stopped:
+        resumed.run(line, lambda: "other")
+    assert resumed.stopped is stopped.value and type(stopped.value.__cause__) is KeyError
 
 
 def test_python_records_reach_the_disk_before_the_next_request_is_sent(journal: Journal) -> None:
@@ -409,7 +440,7 @@ def test_a_unit_inside_another_is_named_under_it(journal: Journal) -> None:
         return b"done"
 
     run.run(run.name("tool", "dt", "tool t()", call_id="c1", site="s", reentrant=True), tool)
-    assert inner == ["python:tool:s:c1>p#0"]
+    assert inner == ["python:tool:s:c1>>p#0"]
 
 
 def test_a_finished_tool_with_units_inside_runs_again_and_they_replay(journal: Journal) -> None:

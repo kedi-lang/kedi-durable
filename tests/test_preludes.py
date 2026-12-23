@@ -179,6 +179,65 @@ def test_a_replay_does_not_undo_what_a_unit_is_doing(journal: dict[str, Recorded
     assert in_turn.log == ["b", "a"]
 
 
+def failed_before_another(journal: dict[str, RecordedUnit]) -> None:
+    """``b`` put a list into the log and failed, and ``a``'s record holds that."""
+    first = Attempt(journal)
+    first.begins("b", "add")
+    first.space["add"](["b"])
+    first.ends("b", status="failed")
+    first.runs("a", "add", "a")
+
+
+@pytest.mark.parametrize("again", [[["b"], "more"], [["c"]], []])
+def test_a_failed_unit_that_does_something_else_is_not_undone(
+    journal: dict[str, RecordedUnit], again: list[Any]
+) -> None:
+    """The state ``a`` left, which comes after it, holds what it did the first time."""
+    failed_before_another(journal)
+    now = Attempt(journal)
+    now.begins("b", "add")
+    for item in again:
+        now.space["add"](item)
+    with pytest.raises(Divergence, match="b changed .* what a did to it .* is not back yet"):
+        now.ends("b")
+
+
+def test_a_failed_unit_that_does_the_same_again(journal: dict[str, RecordedUnit]) -> None:
+    failed_before_another(journal)
+    for ended in ("failed", "done"):  # once more, then without the error
+        now = Attempt(journal)
+        now.begins("b", "add")
+        now.space["add"](["b"])
+        now.ends("b", status=ended)
+        now.replays("a")
+        assert now.log == [["b"], "a"]
+    after = Attempt(journal)
+    after.replays("b", "a")
+    assert after.log == [["b"], "a"]
+
+
+def test_what_a_failed_unit_made_again_and_a_binding_holds(
+    journal: dict[str, RecordedUnit],
+) -> None:
+    """``a``'s state has the list that ``b`` made the first time: a change of the one that the
+    binding holds would not show there."""
+    failed_before_another(journal)
+    now = Attempt(journal)
+    now.begins("b", "add")
+    row = ["b"]
+    now.space["add"](row)
+    now.ends("b", answer=row)
+    apart = "b ran again, and what it put into the prelude's 'LOG' is held by something else too"
+    with pytest.raises(Divergence, match=apart):
+        now.replays("a")
+    after = Attempt(journal)
+    after.replays("b")
+    answer = codec.loads(journal["b"].payload, after.runtime, after.preludes.find)
+    assert answer == row and answer is after.log[0]
+    with pytest.raises(Divergence, match=apart):
+        after.replays("a")
+
+
 def test_a_recorded_value_finds_the_object_it_held(journal: dict[str, RecordedUnit]) -> None:
     """An answer recorded after ``a`` holds the list ``a`` made, which ``b`` replaced since."""
     first = Attempt(journal)

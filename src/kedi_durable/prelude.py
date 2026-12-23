@@ -25,9 +25,15 @@ be there twice: a strict run stops. (A unit around the one that ended is told ap
 due only where that comes to it again.) Before a unit runs, the values it can reach get the states
 of the units that ran beside it, whose replays may come later and would undo what it does.
 
+**A unit inside another** (a line of a procedure that a line calls, a hook in a tool's call) finds
+the values as the outer one has made them so far, which is in no record. So its own record says
+what it found there: it can change that back, and the outer one can go on to change an object
+that it put there. If the outer one is cut and runs again, the objects that it puts there then are
+those that the record names.
+
 **A unit that runs again** (it was cut or it failed, or its approval is asked again) must find the
 work of the units before it, and none of its own. One that had ended takes its old place in the
-order: what was recorded after it holds its work already.
+order, if it leaves the values as it did then: what was recorded after it holds its work already.
 
 Not seen: a value pickle cannot write from the start (a connection, a lock), and what
 :mod:`~kedi_durable.reach` misses, when another unit runs at that moment.
@@ -35,11 +41,12 @@ Not seen: a value pickle cannot write from the start (a connection, a lock), and
 
 from __future__ import annotations
 
+import hashlib
 import pickle
 import threading
 from bisect import bisect_right
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator, Mapping, Set
+from dataclasses import dataclass, field
 from math import inf
 from operator import attrgetter
 from typing import Any
@@ -50,7 +57,7 @@ from .errors import Unrecordable
 from .known import Answer, Known, can_be_named, give_all
 from .naming import around, within
 from .objects import ATOMS, fill, is_definition, is_view, writes_itself
-from .reach import GONE, Name, Values
+from .reach import GONE, Line, Name, Values
 from .store import RecordedUnit
 
 
@@ -64,6 +71,10 @@ class _Held:
     live: bool = False  # units of this attempt recorded a change since
     first: Any = None  # its mark, as the prelude left it in this attempt
     pinned: bool = False  # this attempt recorded it as the prelude left it
+    objects: int | None = None  # see `Look.objects`. None: they are others at every look
+
+    def seen(self, found: Look) -> None:
+        self.mark, self.objects = found.mark, found.objects
 
 
 @dataclass(eq=False)
@@ -82,10 +93,21 @@ class _State:
     stands: bool  # its unit replays; otherwise this attempt runs it again
 
 
+@dataclass(frozen=True)
+class _Found:
+    """A value that the units around one had changed when it began. It can change that back, and
+    ``fresh`` are the objects that they put there, by their ids: no record names one yet, and what
+    runs around the unit can go on to change it."""
+
+    mark: bytes | None
+    fresh: Mapping[int, tuple[int, Any]]
+
+
 @dataclass
 class _Running:
     code: Any  # () for a unit with no code of its own (a Kedi procedure), None when not known
     reached: set[Name]  # when it began: it can drop the name it changed a value by
+    found: dict[Name, _Found] = field(default_factory=dict)  # changed by the units around it
     cancelled: bool = False  # it left no record of what it did
 
 
@@ -123,9 +145,12 @@ class Preludes:
         self._left_by: dict[str, set[Name]] = {}  # of the units not reached yet
         self._inside: dict[str, set[str]] = {}  # those units, by what they ran inside of
         self._named_in: dict[str, set[Name]] = {}  # the values whose states name a unit
-        # Of a unit that ended, and may run again:
-        self._ended: dict[str, int] = {}  # where it is in the order
-        self._changed_before: dict[str, list[Name]] = {}  # what it had changed
+        # What each found there, of the units around it, with the names of those objects:
+        self._found: dict[str, dict[Name, tuple[bytes | None, dict[int, codec.Reference]]]] = {}
+        # Of a unit that ended, and may run again: where it is in the order, and what it changed
+        # (the mark it left each value with).
+        self._ended: dict[str, int] = {}
+        self._changed_before: dict[str, dict[Name, bytes | None]] = {}
         self._load(asked_again)
 
     def started(self, runtime: Any, *, nested: bool = False) -> None:
@@ -151,7 +176,7 @@ class Preludes:
             tops = self._tops()
             looks = {name: self._look_at(name, tops) for name in now}
             for name, found in looks.items():
-                self._held[name].mark = found.mark
+                self._held[name].seen(found)
                 if name in new:
                     self._held[name].first = found.mark
             if not nested:
@@ -208,17 +233,27 @@ class Preludes:
         with self.lock:
             return self._known.loaded(reference)
 
-    def _changes(self, names: Iterable[Name]) -> dict[Name, Look]:
-        """Looks at the values that are not as the records hold them."""
+    def _changes(self, names: Iterable[Name], also: Set[Name] = frozenset()) -> dict[Name, Look]:
+        """Looks at the values that are not as the records hold them (and those in ``also``)."""
         tops = self._tops()
         changed = {}
         for name in names:
             held, value = self._as_held(name), self._value(name)
             if id(value) not in self._restoring:
                 found = self._look_at(name, tops)
-                if _differs(held.value, held.mark, value, found.mark):
+                differs = _differs(held.value, held.mark, value, found.mark)
+                if differs or name in also or self._has_others(name, found, tops):
                     changed[name] = found
         return changed
+
+    def _has_others(self, name: Name, found: Look, tops: codec.Own) -> bool:
+        """Whether a value that holds what it held has another object in the place of one."""
+        held = self._as_held(name)
+        if held.objects in (None, found.objects) or not isinstance(found.mark, bytes):
+            return False
+        if self._look_at(name, tops).objects != found.objects:
+            held.objects = None  # a class in it makes new ones when it is written
+        return held.objects is not None
 
     def _holders(self, changed: Iterable[Name]) -> list[Name]:
         """The values that hold an object which became a value of its own, or is none any more, by
@@ -254,7 +289,7 @@ class Preludes:
                 )
             reached = self._now.reach(code)
             self._catch_up(key, reached)
-            self._running[key] = _Running(code, reached)
+            self._running[key] = _Running(code, reached, self._finds(key, reached))
 
     def step(self, turn: str, code: tuple[Any, ...]) -> None:
         """A step of a harness's own runs the program's ``code`` inside ``turn``: what it changes
@@ -265,6 +300,11 @@ class Preludes:
             running.code = (*running.code, *code)
             running.reached |= self._now.reach(running.code)
             self._catch_up(turn, running.reached)
+            running.found |= self._finds(turn, running.reached)
+
+    def place(self, key: str) -> int | None:
+        """Where the unit ended in the order. None if it did not."""
+        return self._ended.get(key)
 
     def ends(self, key: str) -> None:
         """The unit ended, and has no record: it was cancelled, or the run stopped."""
@@ -332,6 +372,19 @@ class Preludes:
             if running.code != () and within(key, other)
         }
 
+    def _finds(self, key: str, reached: Set[Name]) -> dict[Name, _Found]:
+        """What the units around ``key`` changed of the values, and no record holds yet."""
+        around = self._around(key)
+        if not around:
+            return {}
+        looks = self._changes(reached.intersection(set().union(*around.values())))
+        # An interrupted turn goes on, and does not do again what its steps did.
+        again = not any(outer.startswith("turn:") for outer in around)
+        return {
+            name: _Found(_lasting(found.mark), self._known.fresh(found) if again else {})
+            for name, found in looks.items()
+        }
+
     # A unit that ends -------------------------------------------------------------------------
 
     def leaves(
@@ -349,15 +402,20 @@ class Preludes:
         before = self._known.names
         held = {} if answer is None else self._known.taken(answer)
         reached = self._reach(ran)
-        looks = self._changes(reached if unit.kind == "python" else self._now.names)
+        looks = self._changes(reached if unit.kind == "python" else self._now.names, ran.found)
         said = self._said_of(unit, reached, looks)
         for name in self._known.values_of(held) - said.keys():
             if self._is_unrecorded(name):
                 said[name] = "pinned", (), ()
+        place = self._place(unit, [name for name, (how, *_) in said.items() if how != "pinned"])
         did = None
         if said:
-            did, new = self._written(unit, record, said, looks, answer)
+            did, new = self._written(unit, record, said, looks, answer, place, ran.found)
             before = {**before, **new}
+        elif unit.kind == "python" and (
+            unit.key in self._ended or (not done and answer is not None and answer.changes)
+        ):  # what comes after a line that changed a binding has its work too
+            did = pickle.dumps((self._ended.get(unit.key), {}, {}, {}))
         self._check_bindings(unit, record)
         if answer is not None:
             payload = answer.written(self._known, record, before)
@@ -435,9 +493,10 @@ class Preludes:
         said: _Changes,
         looks: Mapping[Name, Look],
         answer: Answer | None,
+        place: int | None,
+        begun: Mapping[Name, _Found],
     ) -> tuple[bytes, codec.Named]:
         changed = [name for name, (how, *_) in said.items() if how != "pinned"]
-        place = self._place(unit, changed)
         moved = any(said[name][0] in ("assigned", "deleted") for name in changed)
         for name in said:
             held, value = self._as_held(name), self._value(name)
@@ -451,18 +510,29 @@ class Preludes:
         found = {n: looks[n] if n in looks and not moved else self._look_at(n, tops) for n in said}
         for name in said:
             self._check_recordable(unit, name, found[name])  # another unit can have changed it
-            self._held[name].mark = found[name].mark
+            self._held[name].seen(found[name])
         values = {name: self._value(name) for name in said}
+        fresh = {
+            ident: ((record, name, number), item)
+            for name, it in begun.items()
+            for ident, (number, item) in it.fresh.items()
+        }
         with codec.unrecordable(f"{unit.label} (in the prelude)"):
-            dumped, losers, new = self._known.write(record, values, found, answer)
-        self._changed_before[unit.key] = changed
+            dumped, losers, new = self._known.write(record, values, found, answer, fresh)
         if place is not None:
             self._ended[unit.key] = place
         else:
             self._ended.pop(unit.key, None)
         marks = {name: _lasting(found[name].mark) for name in said}
+        self._changed_before[unit.key] = {name: marks[name] for name in changed}
         whole = {name: (*did, marks[name], name in losers) for name, did in said.items()}
-        return pickle.dumps((place, whole, dumped)), new
+        names = {**fresh, **self._known.names}
+        begun = {
+            name: (it.mark, {number: names[ident][0] for ident, (number, _) in it.fresh.items()})
+            for name, it in begun.items()
+            if it.fresh
+        }
+        return pickle.dumps((place, whole, dumped, begun)), {**fresh, **new}
 
     def recorded(self, key: str, seq: int) -> None:
         """The record of what the unit left is the ``seq``-th."""
@@ -470,13 +540,20 @@ class Preludes:
         self._known.recorded(key, seq)
 
     def began(self, key: str) -> bytes | None:
-        """For the record that a unit starts: if it had ended before, where, and what it had
-        changed. The records after that one hold its work."""
-        said = {name: ("begun", (), (), None, False) for name in self._changed_before.get(key, ())}
-        return pickle.dumps((self._ended[key], said, {})) if said else None
+        """For the record that a unit starts: if it had ended before, where, and how it had left
+        what it changed. The records after that one hold its work."""
+        if key not in self._ended:
+            return None
+        before = self._changed_before.get(key, {})
+        said = {name: ("begun", (), (), mark, False) for name, mark in before.items()}
+        return pickle.dumps((self._ended[key], said, {}, {}))
 
-    def _place(self, unit: Any, names: Iterable[Name]) -> int | None:
-        """Where the states ``unit`` leaves come in the order (None: last, by its record)."""
+    def _place(self, unit: Any, changed: Iterable[Name]) -> int | None:
+        """Where the states ``unit`` leaves come in the order (None: last, by its record). One that
+        ended before and runs again has its old place, if it did the same again: what was recorded
+        after that holds its work."""
+        before = self._changed_before.get(unit.key, {})
+        names = {*changed, *before}
         after = [
             (state.order, name)
             for name in names
@@ -485,10 +562,12 @@ class Preludes:
         ]
         if not after:
             return None
-        ended = self._ended.get(unit.key, 0)
-        if ended < min(after)[0] and all(self._order(name) < ended for name in names):
-            return ended  # it ended there before, and what was recorded after it holds its work
-        name = min(after)[1]
+        first, name = min(after)
+        ended, tops = self._ended.get(unit.key, 0), self._tops()
+        if ended < first and all(self._order(other) < ended for other in names):
+            left = {name: _lasting(self._look_at(name, tops).mark) for _, name in after}
+            if all(mark is not None and mark == before.get(name) for name, mark in left.items()):
+                return ended
         self._conflict(
             f"{unit.label} changed {self._said(name)}, and what "
             f"{self._label(next(self._waiting(name)).unit)} did to it in an earlier attempt is not "
@@ -502,7 +581,7 @@ class Preludes:
         """The unit replays: the values get the states that it and the units inside it left.
         ``given``: the objects it was given that have a name, as this attempt has them."""
         with self.lock:
-            for name, item in given:
+            for name, item in (*self._found_again(key), *given):
                 if not self._known.is_given(name, item):
                     self._conflict(
                         f"{self._label(key)} put a value of the program into one of a prelude, "
@@ -535,6 +614,35 @@ class Preludes:
             for unit in units:
                 self._known.forget(unit)
 
+    def _found_again(self, key: str) -> Iterator[tuple[codec.Reference, Any]]:
+        """The objects that the units around ``key``, which run again, put into the values before
+        it came: they are those that its record found there."""
+        around = self._around(key)
+        begun = self._found.pop(key, {}) if around else {}
+        if begun:
+            self._look()
+        for name, (mark, names) in begun.items():
+            found = self._look_at(name, self._tops())
+            fresh = self._known.fresh(found)
+            if _lasting(found.mark) != mark and self._are_bound(fresh, around):
+                self._conflict(
+                    f"{self._said(name)} holds an object of the program's bindings, and not what "
+                    f"it held when {self._label(key)} came to it in an earlier attempt: which "
+                    "object the record means cannot be told"
+                )
+                continue
+            for number, item in fresh.values():
+                if number in names:
+                    yield names[number], item
+
+    def _are_bound(self, objects: Mapping[int, Any], units: Iterable[str]) -> bool:
+        """Whether a binding that one of these units was given holds one of the objects."""
+        codes = [self._running[unit].code for unit in units]
+        held = [
+            value for code in codes if isinstance(code, Line) for value in code.bindings.values()
+        ]
+        return bool(codec.held_in(held, objects))
+
     def _passed(self, until: float, names: Iterable[Name] | None = None) -> dict[Name, _State]:
         """The last states before ``until`` that these values (or all) were not given yet. Units
         that ran at the same time may replay in any order, and values that hold an object together
@@ -549,7 +657,7 @@ class Preludes:
 
     def _is_as_made(self, name: Name, state: _State) -> bool:
         """Whether the state is only what the prelude made of the value, in this attempt too."""
-        return state.how == "pinned" and state.mark == self._as_held(name).first
+        return state.how == "pinned" and state.mark == _lasting(self._as_held(name).first)
 
     def _catch_up(self, key: str, reached: Iterable[Name]) -> None:
         """Give the values that a unit can reach the states of the units that ran beside it."""
@@ -642,11 +750,20 @@ class Preludes:
         tops, looks = self._tops(), {}
         for name, state in due.items():
             looks[name] = self._look_at(name, tops)
-            self._held[name].mark = looks[name].mark
+            self._held[name].seen(looks[name])
             if not self._is_back(name, state.mark, looks[name], tops):
                 self._conflict(
                     f"{self._said(name)} is not as {self._label(state.unit)} left it, once it was "
                     "given that state"
+                )
+        for record, holders in self._known.left_out_of(looks).items():
+            unit = self._known.unit(record)
+            if self._ended.get(unit, record) != record:  # the states are of its earlier objects
+                self._conflict(
+                    f"{self._label(unit)} ran again, and what it put into "
+                    f"{self._said(min(holders))} is held by something else too: the records after "
+                    "it have the object of its earlier run there, and the two would not be one "
+                    "object any more"
                 )
         self._known.show(looks, names)
         shown = self._known.shown
@@ -674,7 +791,7 @@ class Preludes:
                 )
 
     def _is_back(self, name: Name, recorded: bytes | None, now: Look, tops: codec.Own) -> bool:
-        if recorded is None or now.mark == recorded:
+        if recorded is None or _lasting(now.mark) == recorded:
             return True
         if self._look_at(name, tops).mark != now.mark:
             return True  # its class writes it otherwise every time
@@ -684,8 +801,10 @@ class Preludes:
 
     def _load(self, asked_again: Callable[[str], bool]) -> None:
         for key, unit in self._recorded.items():
-            place, said, _ = pickle.loads(unit.prelude) if unit.prelude else (None, {}, {})
-            if place is not None or unit.status != "started":
+            left = pickle.loads(unit.prelude) if unit.prelude else (None, {}, {}, {})
+            place, said, _, self._found[key] = left
+            # A unit that failed and had changed nothing has no place: no record holds its work.
+            if unit.status == "done" or unit.prelude is not None:
                 self._ended[key] = unit.seq if place is None else place
             if not said:
                 continue
@@ -711,11 +830,12 @@ class Preludes:
     def _undo(self, key: str) -> list[tuple[Name, _State]]:
         """The values do not get the states the unit left them in: it runs again, or is no part
         of the run any more."""
+        self._found.pop(key, None)
         undone = [(name, self._state(name, key)) for name in self._left_by.pop(key, ())]
         for name, state in undone:
             self._states[name].remove(state)
         if undone:
-            self._changed_before[key] = [name for name, _ in undone]
+            self._changed_before[key] = {name: state.mark for name, state in undone}
         return undone
 
     def void(self, keys: Iterable[str]) -> None:
@@ -804,7 +924,9 @@ def _is_named(value: Any) -> bool:
 
 
 def _lasting(mark: Any) -> bytes | None:
-    """A mark that tells the state in another process too."""
+    """A mark that tells the state in another process too. None: there is none (a function)."""
+    if type(mark) is tuple and mark[0] in ATOMS:
+        return hashlib.sha256(repr(mark).encode()).digest()
     return mark if isinstance(mark, bytes) else None
 
 

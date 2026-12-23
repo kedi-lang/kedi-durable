@@ -1,6 +1,7 @@
 """A JSON-RPC bridge with a tool of its own, for the crash tests: Kedi runs the program's hooks
 and approvals for it inside the turn. Its model is the prompt: "Run one two" runs the tool on
 "one", then on "two"; "... twice" makes both calls at the same time; "Name a fruit" names one.
+"Call a(1) b(2)" calls the program's tools at the same time.
 
     python native_bridge.py <events file>
 
@@ -11,6 +12,7 @@ as it names the turn.
 
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -63,8 +65,25 @@ def own_tool(params: dict, call_id: str, word: str) -> None:
         ask_kedi("hook/invoke", {**hook, "event": "post_tool_use", "result": word})
 
 
+def kedi_tool(params: dict, call_id: str, name: str, value: str) -> None:
+    schema = next(tool["inputSchema"] for tool in params["tools"] if tool["name"] == name)
+    call = {"runId": params["runId"], "callId": call_id, "name": name}
+    ask_kedi("tool/call", {**call, "arguments": {next(iter(schema["properties"])): value}})
+
+
 def run(request_id: int, params: dict) -> None:
     prompt = params["user"]
+    if made := re.findall(r"(\w+)\((\w+)\)", prompt):
+        calls = [
+            threading.Thread(target=kedi_tool, args=(params, f"k{i}", *call))
+            for i, call in enumerate(made)
+        ]
+        for call in calls:
+            call.start()
+        for call in calls:
+            call.join()
+        send({"id": request_id, "result": {"text": "fig"}})
+        return
     log("request", reply="fruit" if "fruit" in prompt else "run")
     if "fruit" in prompt:
         cut_power("fruit")

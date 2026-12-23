@@ -18,7 +18,7 @@ import io
 import operator
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from itertools import compress
 from typing import Any
 
@@ -51,6 +51,12 @@ class Look:
     met: Mapping[int, tuple[int, Any]] = field(default_factory=dict)
     parts: Sequence[Any] = ()
     stops: frozenset[int] = frozenset()
+
+    @cached_property
+    def objects(self) -> int:
+        """Tells one look from another in this process that found the same contents in other
+        objects (an empty list in place of another one)."""
+        return hash(tuple(self.met))
 
 
 def look(value: Any, runtime: Any, own: Own = NOTHING, *, into: bool = False) -> Look:

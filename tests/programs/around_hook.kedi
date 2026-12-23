@@ -1,0 +1,25 @@
+```
+import kedi
+LOG = []
+def note(x):
+    LOG.append('n ' + x)
+@kedi.tool(risk="read_only")
+def fetch(x: str) -> str:
+    row = {'a': x}
+    LOG.append(row)
+    return 'got ' + x
+def last():
+    LOG[0]['z'] = 1
+```
+@seen(event: Any) -> Any:
+  `note('hook')`
+  [f] << Name a fruit for the hook
+  = `(f, None)[1]`
+> hooks:
+    post_tool_use: `seen`
+> use: `fetch`
+[r] << Call fetch(1)
+[b] << Name a fruit for Oslo, after <r>
+`(b, last())`
+[c] << Name a fruit for Rome
+= <`(c, LOG)[1]`>

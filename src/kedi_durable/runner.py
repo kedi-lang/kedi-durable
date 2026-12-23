@@ -166,7 +166,7 @@ def _open(
     confirm: Callable[[str], bool] | None,
 ) -> tuple[DurableRun, bool]:
     """Claim the run in the journal, with what it recorded; and whether it is resumed."""
-    policy = interrupted_tools or "rerun"
+    policy, edited = interrupted_tools or "rerun", 0
     before, recorded = store.claim_run(
         run_id,
         program=str(path),
@@ -184,8 +184,11 @@ def _open(
                 run_id, status=before.status, result=before.result, error=before.error
             ).result()
             raise
+        edited = before.edited
         if json.loads(before.files) != files:
-            store.update_files(run_id, files=json.dumps(files, sort_keys=True)).result()
+            edited = max((unit.seq for unit in recorded.values()), default=0)
+            now = json.dumps(files, sort_keys=True)
+            store.update_files(run_id, files=now, edited=edited).result()
         if interrupted_tools is None:
             policy = cast(InterruptedTools, before.policy)
         elif policy != before.policy:
@@ -199,6 +202,7 @@ def _open(
         run_id,
         recorded,
         lambda: "",  # sites come from the trace frames Kedi hands the hook
+        edited=edited,
         interrupted_tools=policy,
         divergence=divergence,
         confirm=confirm,

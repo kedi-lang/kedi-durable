@@ -102,6 +102,13 @@ class Line:
     def bindings(self) -> dict[str, Any]:
         return dict(self.held)
 
+    def assign(self, watch: bindings.Watch, **values: Any) -> None:
+        """The line's code assigns these, and Kedi tells of each."""
+        with watch.running():
+            for name, value in values.items():
+                self.held[name] = value
+                bindings.assigned(self.held, name)
+
     def rebind(self, rebound: dict[str, Any], changed: dict[str, Any]) -> None:
         self.held.update({**rebound, **changed})
 
@@ -128,7 +135,7 @@ def test_a_record_keeps_assignments_changes_and_shared_objects() -> None:
     line = program()
     watch = bindings.Watch(line)
     line.held["out"].append("b")  # in place: the code named "out"
-    line.held.update(y=2, b=line.held["keep"], z=["new"])  # and it ran `b = keep`
+    line.assign(watch, y=2, b=line.held["keep"], z=["new"])  # and it ran `b = keep`
     record = recorded(watch.record("a line", line.held["keep"]))
     again = program()
     out, keep = again.held["out"], again.held["keep"]
@@ -140,6 +147,22 @@ def test_a_record_keeps_assignments_changes_and_shared_objects() -> None:
         strayed.held.update(other)
         with pytest.raises(Divergence, match="is not in the state it"):
             replayed(strayed, record)
+
+
+def test_what_runs_beside_a_line_can_assign_and_declare_bindings() -> None:
+    """Their own records have that. The line's says what the line assigned, and code inside it."""
+    line = Line({"mine": 0, "inner": 0, "theirs": 0}, "mine")
+    outer = bindings.Watch(line)
+    line.held.update(theirs=1, new="declared")
+    line.assign(outer, mine=1)
+    with outer.running():
+        inside = bindings.Watch(line)
+    line.assign(inside, inner=1)
+    assert inside.record("a line", None).value["rebound"] == {"inner": 1}
+    record = recorded(outer.record("a line", None))
+    again = Line({"mine": 0, "inner": 0, "theirs": 5}, "mine")
+    replayed(again, record)
+    assert again.held == {"mine": 1, "inner": 1, "theirs": 5}
 
 
 def test_every_object_that_a_line_changes_stays_the_object_it_is() -> None:
@@ -198,7 +221,7 @@ def test_an_answer_changed_in_place_is_recorded_and_changed_again() -> None:
     watch = bindings.Watch(line)
     answer = codec.settled(line.held["w"])
     answer["temp"] = 22
-    line.held["same"] = answer  # and it ran `same = w`
+    line.assign(watch, same=answer)  # and it ran `same = w`
     record = recorded(watch.record("a line", answer))
     # On a resume the answer is there again, as the model gave it.
     resumed = Line({"w": answered({"temp": 21}), "same": None}, "w")
@@ -349,6 +372,7 @@ def test_an_assignment_replayed_over_another_value_stops_the_run(tmp_path: Any) 
     """Two units assign one variable. Replayed in another order, the later one's value would be
     overwritten by the earlier one's with no error: each assignment replays only over the value
     it was made over."""
+    from kedi_durable.bindings import assigned
     from kedi_durable.engine import Divergence, DurableRun
     from kedi_durable.store import Journal
 
@@ -362,7 +386,9 @@ def test_an_assignment_replayed_over_another_value_stops_the_run(tmp_path: Any) 
         bindings: dict[str, Any] = {"n": 0, "out": ["a"]}
 
         def assign() -> None:
-            bindings.update(n=1, out=["a", "b"])
+            for name, value in {"n": 1, "out": ["a", "b"]}.items():
+                bindings[name] = value
+                assigned(bindings, name)
 
         hook.python(FakePython(bindings, "n = n + 1; out = out + ['b']", first), assign)
         first.ended()

@@ -21,7 +21,17 @@ import pytest
 from pydantic import BaseModel
 
 from kedi_durable import codec
-from kedi_durable.objects import Waits, fill, is_changeable, is_data, left_out, taker
+from kedi_durable.objects import (
+    Waits,
+    comes_in_parts,
+    fill,
+    give,
+    is_changeable,
+    is_data,
+    left_out,
+    made_empty,
+    taker,
+)
 
 
 def runtime(**names: Any) -> SimpleNamespace:
@@ -143,6 +153,19 @@ def test_an_object_gets_other_contents_and_stays_the_object(case: str) -> None:
     change(changed)
     assert fill(target, copied(changed)), case
     assert shows(target) == shows(changed) and shows(target) != shows(make())
+
+
+@pytest.mark.parametrize("case", [c for c in CHANGES if comes_in_parts(type(CHANGES[c][0]()))])
+def test_an_object_that_comes_in_parts_gets_those_of_another(case: str) -> None:
+    """Also one that was made without contents: a record holds what is in an object that this
+    attempt does not have."""
+    make, change, shows = CHANGES[case]
+    changed = make()
+    change(changed)
+    parts = taker(type(changed))(changed)
+    for target in (make(), made_empty(type(changed))):
+        assert give(target, parts)
+        assert shows(target) == shows(changed)
 
 
 def test_what_else_holds_a_part_of_an_object_sees_its_new_contents() -> None:

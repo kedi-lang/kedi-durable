@@ -75,23 +75,21 @@ def call_path(frames: Iterable[Any]) -> str:
     return ">".join(parts)
 
 
+INSIDE = ">>"
+"""A unit inside another is keyed "<kind>:<the other's key>>><its own call path>". (A call path is
+written with a single ``>``.)"""
+
+
 def within(key: str, outer: str) -> bool:
-    """Whether the unit ``key`` ran inside the unit ``outer``, at any depth: a unit inside another
-    is keyed "<kind>:<outer key>><its own call path>"."""
-    return f":{outer}>" in key
-
-
-_KINDS = frozenset({"approval", "hook", "model", "python", "tool", "turn"})
-"""The kinds of units."""
+    """Whether the unit ``key`` runs inside the unit ``outer``, at any depth."""
+    return f":{outer}{INSIDE}" in key
 
 
 def around(key: str) -> list[str]:
-    """The keys of the units that ``key`` can have run inside of, the outermost first: those that
-    :func:`within` finds, if they are units. (A call path is written with the same ``>``.) A key
-    begins with the kinds of all of them."""
-    found: list[list[str]] = []
-    kind, _, site = key.partition(":")
-    while kind in _KINDS:
-        found.append([site[:index] for index, char in enumerate(site) if char == ">"])
-        kind, _, site = site.partition(":")
-    return [outer for level in reversed(found) for outer in level]
+    """The keys of the units that ``key`` runs inside of, the outermost first."""
+    first, *rest = key.split(INSIDE)
+    *kinds, first = first.split(":", len(rest) + 1)  # its own, and theirs from the innermost on
+    sites = [first, *rest]
+    return [
+        f"{':'.join(kinds[-count:])}:{INSIDE.join(sites[:count])}" for count in range(1, len(sites))
+    ]

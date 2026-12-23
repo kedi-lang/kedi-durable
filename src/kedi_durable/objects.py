@@ -510,9 +510,10 @@ def _give_attributes(obj: Any, attributes: dict[str, Any]) -> None:
 @lru_cache(maxsize=2048)
 def comes_in_parts(kind: type) -> bool:
     """Whether an object of the class can be made without contents, and be given its own ones then
-    (:func:`give`): a list, or what is no more than its attributes."""
+    (:func:`give`): a list, or what is no more than its attributes. (The size of a deque is as it
+    was made with.)"""
     base = container(kind)
-    return _is_its_attributes(kind) if base is None else base is not frozenset
+    return _is_its_attributes(kind) if base is None else base not in (frozenset, deque)
 
 
 def made_empty(kind: type) -> Any:
@@ -589,8 +590,9 @@ def fill(target: Any, value: Any, data: dict[str, Any] | None = None) -> bool:
 
 def _fill_attributes(target: Any, value: Any, data: dict[str, Any] | None) -> None:
     now, stays = _attributes(value), _attributes(target)
-    with suppress(Waits):
-        stays = left_out(target)
+    if stays:  # (one that was just made has none, and its class may not write it yet)
+        with suppress(Waits):
+            stays = left_out(target)
     if data is not None:
         stays = {**{name: old for name, old in stays.items() if not is_data(old)}, **data}
     _give_attributes(target, {**stays, **now})

@@ -8,7 +8,9 @@ object has a name (:data:`~kedi_durable.codec.Reference`), and a record holds th
 - what the prelude made: the value, and the object's number in it as the prelude left it;
 - what a unit added: the record of the unit, and its number there;
 - what a Python line was given and put into a value: the line's record, the binding, and its
-  number in what that held as the line started.
+  number in what that held as the line started;
+- what a unit found in a value, put there by one that still runs around it: the unit's record, the
+  value, and the object's number in what that held as the unit began.
 
 A record of a value holds the own contents of every object in it that has a name, and in full what
 is new. A resume gives these contents to the objects it has.
@@ -51,6 +53,11 @@ class Answer:
     runtime: Any
     what: str
 
+    @property
+    def changes(self) -> bool:
+        """Whether the unit changed a binding of the program."""
+        return False
+
     def named(self, record: int, ident: int) -> Reference | None:
         """The name of an object that the unit was given, in that record."""
         return None
@@ -60,6 +67,7 @@ class Answer:
         since."""
         with codec.unrecordable(self.what):
             held = codec.held_in([self.value], known.names, before)
+            known.takes(held)
             names = [known.names.get(ident) or before[ident] for ident in held]
             return codec.write(self.value, self.runtime, known.defined, names).data
 
@@ -168,6 +176,10 @@ class Known:
         """The values are as these looks found them."""
         self.shows({name: _own(found) for name, found in looks.items()}, names)
 
+    def fresh(self, found: Look) -> dict[int, tuple[int, Any]]:
+        """The objects of a look that have no name yet, each with its number."""
+        return {ident: at for ident, at in _own(found).items() if ident not in self.names}
+
     def values_of(self, objects: Iterable[int]) -> set[Name]:
         """The values that show one of the objects inside them, and those that show an object with
         one of these: a resume has all of them from the records, or none."""
@@ -185,35 +197,52 @@ class Known:
         return found
 
     def taken(self, answer: Answer) -> dict[int, Any]:
-        """The objects that a unit's answer holds: a binding can hold them from here on."""
+        """The objects that a unit's answer holds."""
         held = codec.held_in([answer.value], self.names)
-        self._taken.update(held)
+        self.takes(held)
         return held
+
+    def takes(self, held: Mapping[int, Any]) -> None:
+        """A binding can hold these objects from here on."""
+        self._taken.update((ident, held[ident]) for ident in held.keys() & self.names.keys())
 
     def _lost(self, looks: Mapping[Name, Look]) -> dict[Name, tuple[list[Any], Look]]:
         """The objects that a value showed, and no value shows now, though a binding can hold them:
         what became of them is in no value's state. By the values, each with a look at them."""
-
-        def is_shown(ident: int) -> bool:
-            return any(n not in looks or ident in looks[n].met for n in self.shown[ident])
 
         gone = {
             name: self._ids.get(name, set()) - found.met.keys() & self._taken.keys()
             for name, found in looks.items()
         }
         lost = {
-            name: [self._taken[ident] for ident in idents if not is_shown(ident)]
+            name: [self._taken[ident] for ident in idents if not self._is_shown(ident, looks)]
             for name, idents in gone.items()
         }
         if not any(lost.values()):
             return {}
-        names = {ident: named for ident, named in self.names.items() if is_shown(ident)}
+        names = {
+            ident: named for ident, named in self.names.items() if self._is_shown(ident, looks)
+        }
         own = codec.Own(names, self.defined)
         return {
             name: (items, look(items, self._owner(name[0]), own))
             for name, items in lost.items()
             if items
         }
+
+    def _is_shown(self, ident: int, looks: Mapping[Name, Look]) -> bool:
+        """Whether a value shows the object, once they are as these looks found them."""
+        return any(n not in looks or ident in looks[n].met for n in self.shown[ident])
+
+    def left_out_of(self, looks: Mapping[Name, Look]) -> dict[int, set[Name]]:
+        """The values that were given these states show some objects no more, which another value
+        does, or a binding can hold: the values, by the records that these are named by."""
+        found: dict[int, set[Name]] = {}
+        for name, look_at in looks.items():
+            for ident in self._ids.get(name, set()) - look_at.met.keys():
+                if ident in self._taken or self._is_shown(ident, looks):
+                    found.setdefault(self.names[ident][0][0], set()).add(name)
+        return found
 
     def let_go(self, items: Iterable[Any]) -> None:
         """No value shows these objects now, but bindings do: what these hold is held by a binding
@@ -237,9 +266,11 @@ class Known:
         values: Mapping[Name, Any],
         looks: Mapping[Name, Look],
         answer: Answer | None,
+        fresh: Named,
     ) -> tuple[dict[str, tuple[bytes, list[int]]], Set[Name], Named]:
         """The states of the values for the record that comes next, those of one module in one
         pickle: an object that two of them hold stays one. Its new objects have their names then.
+        ``fresh``: those that were there when the unit began, with the names that they get.
         Also: which values lost an object (see :meth:`_lost`), and these names."""
         dumped, lost = {}, self._lost(looks)
         new: dict[int, tuple[Reference, Any]] = {}
@@ -248,7 +279,8 @@ class Known:
             found = self.names.get(ident) or new.get(ident)
             if found is not None:
                 return found[0]
-            return None if answer is None else answer.named(record, ident)
+            given = None if answer is None else answer.named(record, ident)
+            return fresh[ident][0] if given is None and ident in fresh else given
 
         for module in dict.fromkeys(module for module, _ in values):
             mine = {name[1]: name for name in values if name[0] == module}

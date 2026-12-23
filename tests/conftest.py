@@ -4,11 +4,14 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from kedi_durable import order
 
 HARNESS = Path(__file__).with_name("harness_program.py")
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -41,6 +44,7 @@ class Harness:
             timeout=120,
             stdin=subprocess.DEVNULL,
         )
+        assert "going on without it" not in proc.stderr  # (see `nothing_waits_in_vain`)
         outcome: dict[str, Any] = {}
         for line in proc.stdout.splitlines():
             if line.startswith("OUTCOME "):
@@ -68,3 +72,18 @@ class Harness:
 @pytest.fixture
 def harness(tmp_path: Path) -> Harness:
     return Harness(tmp_path / "state")
+
+
+@pytest.fixture(autouse=True)
+def nothing_waits_in_vain(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    """A unit goes on without those it waits for after some seconds, which only a program that goes
+    another way than it did may need."""
+    if "waits_in_vain" in request.keywords:
+        yield
+        return
+    missed: list[tuple[str, str]] = []
+    monkeypatch.setattr(order, "_warn", lambda *labels: missed.append(labels))
+    yield
+    assert not missed

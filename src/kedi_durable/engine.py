@@ -23,6 +23,8 @@ unit runs, the run looks it up by its key:
   replayed only when the unit around it is, and otherwise runs live.
 - **What a unit did to the values of the preludes** is part of its record, and done again when it
   replays (:class:`~kedi_durable.prelude.Preludes`).
+- **The units replay in the order they ended in,** also those of flows that ran at the same time,
+  and what never ended runs after them (:class:`~kedi_durable.order.Order`).
 - **A harness turn** is a unit, and each Kedi tool it calls is a unit inside it, named by its
   tool and arguments and their occurrence in the turn: a turn's calls are recorded as they
   finish, so a turn that dies keeps the calls it finished.
@@ -46,6 +48,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import wraps
 from typing import Any, Literal, cast
 
 from .errors import (
@@ -56,7 +59,8 @@ from .errors import (
     UnknownOutcome,
 )
 from .known import Answer
-from .naming import around, within
+from .naming import INSIDE, around, within
+from .order import Order
 from .prelude import Preludes
 from .store import Journal, RecordedUnit
 
@@ -82,7 +86,26 @@ class ReplayedFailure(Exception):
         self.payload = payload
 
 
-@dataclass(frozen=True)
+def _own_work(method: Callable[..., Any]) -> Callable[..., Any]:
+    """What goes wrong as a unit is recorded, or done again from its record, stops the run. Told
+    to a tool's model, the error would pass for the tool's, and the run go on without the unit."""
+
+    @wraps(method)
+    def guarded(self: DurableRun, unit: Unit, *args: Any) -> Any:
+        try:
+            return method(self, unit, *args)
+        except ReplayedFailure:
+            raise
+        except DurableError as error:
+            raise self.stop(error) from error.__cause__
+        except Exception as error:
+            message = f"{unit.label} cannot be recorded, or done again from its record: {error!r}"
+            raise self.stop(DurableError(message)) from error
+
+    return guarded
+
+
+@dataclass(eq=False)
 class Unit:
     kind: str  # "model", "tool", "python", "approval", "hook" or "turn"
     key: str
@@ -99,6 +122,9 @@ class Unit:
     site: str | None = None  # a turn's call: the statement of its turn, where it is approved
     code: Any = None  # the program's code that runs, if known (reach.Values.reach); () for none
     given: tuple[Any, ...] = ()  # what a line that replays put into the preludes (bindings.Replay)
+    # A line's: its turn has come (it had to wait for that); what a replay does to the bindings.
+    comes: Callable[[bool], None] = lambda waited: None
+    again: Callable[[], None] = lambda: None
     windows: list[Any] = field(default_factory=list)  # over the bindings its record leaves out
 
 
@@ -117,6 +143,7 @@ class DurableRun:
     run_id: str
     recorded: dict[str, RecordedUnit]
     path: Callable[[], str]
+    edited: int = 0  # the last record of the program as it was before its files changed
     interrupted_tools: InterruptedTools = "rerun"
     divergence: DivergenceMode = "strict"
     confirm: Callable[[str], bool] | None = None
@@ -126,7 +153,7 @@ class DurableRun:
     _settled_keys: set[str] = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _seq: int = 0
-    _live_from: int | None = None  # lenient: records from this seq on are not replayed
+    _first: int = 0  # the first record of this attempt
     _queued: Future[None] | None = None  # the last record nothing waits for
     _stopped: DurableError | None = None  # why the run stopped; no unit runs after it
     _stopped_in: set[str] = field(default_factory=set)  # the units whose code was told of that
@@ -138,11 +165,12 @@ class DurableRun:
     artifacts: Any = None  # the run's artifact inventories (inventories.Inventories), if any
 
     def __post_init__(self) -> None:
-        self._seq = max((unit.seq for unit in self.recorded.values()), default=0) + 1
+        self._seq = self._first = max((u.seq for u in self.recorded.values()), default=0) + 1
         self._parents.update(k for key in self.recorded for k in around(key) if k in self.recorded)
         self.preludes = Preludes(
             self.recorded, asked_again=self._asks_again, conflict=self._conflict
         )
+        self.order = Order(self.recorded, self.preludes.place, self.edited)
 
     # Naming ----------------------------------------------------------------------------------
 
@@ -192,7 +220,7 @@ class DurableRun:
                         "again; make the tool a Kedi procedure, or keep Kedi calls out of it."
                     )
                 )
-            site = f"{parent.key}>{site}"
+            site = f"{parent.key}{INSIDE}{site}"
             with self._lock:
                 self._parents.add(parent.key)
         if effectful is None:
@@ -308,6 +336,7 @@ class DurableRun:
             named = self.journal.put_unit(self.run_id, unit.key, record)
         await self._akept(named)
 
+    @_own_work
     def _before(self, unit: Unit) -> RecordedUnit | None:
         """The recorded payload to replay, or None to run the unit live (after any warnings)."""
         # Units that run in parallel with the one that stopped the run, or were built from it
@@ -325,7 +354,7 @@ class DurableRun:
                         f"({unit.key}). The program or its inputs changed since the run started."
                     )
                 )
-            self._taint(record)
+            self._taint(unit, record)
             return None
         if record.status == "failed" and unit.failed:
             return _REENTER if unit.reentrant and unit.key in self._parents else record
@@ -344,8 +373,6 @@ class DurableRun:
         if record.status == "failed":
             self._ends_replay(unit, record.payload)
             return None
-        if self._live_from is not None and record.seq > self._live_from:
-            return None  # it may have been built from a unit that ran live in this attempt
         if unit.reentrant and unit.key in self._parents:
             return _REENTER
         if unit.about is not None and self._runs_again(unit, unit.about):
@@ -359,12 +386,18 @@ class DurableRun:
             return None
         return record
 
-    def _taint(self, record: RecordedUnit) -> None:
-        """Lenient: what was recorded after this unit may have been built from it."""
+    def _taint(self, unit: Unit, changed: RecordedUnit) -> None:
+        """Lenient: the unit runs live though it has a record. What was recorded after that one may
+        have been built from it, so what this attempt did not come to yet is no part of the run
+        any more."""
+        self.preludes.void_from(changed.seq)
         with self._lock:
-            if self._live_from is None or record.seq < self._live_from:
-                self._live_from = record.seq
-        self.preludes.void_from(record.seq)
+            after = [
+                key
+                for key, record in self.recorded.items()
+                if changed.seq <= record.seq < self._first and key not in self._settled_keys
+            ]
+        self._forgotten(unit, after)
 
     def _conflict(self, message: str) -> None:
         """A value of a prelude cannot be what the records and this attempt both say."""
@@ -401,7 +434,7 @@ class DurableRun:
         call = self.recorded[about]
         if within(unit.key, about):
             return True
-        if _replaying.get() and self.divergence == "strict":
+        if self._only_replays():
             return False  # the call itself ends the replay
         if call.status == "started":
             self.interrupted(Unit("tool", about, call.digest, call.label, True, risk=unit.risk))
@@ -411,17 +444,13 @@ class DurableRun:
         """The call needs an approval, and has not begun: the run records that instead of its
         start, so a resume lets it ask first, whatever became of it."""
         self.preludes.gives_way(unit.key)
-        wait = replace(unit, kind="wait", key=f"wait:{unit.key}")
+        wait = replace(unit, kind="wait", key=_wait_of(unit))
         self._forgotten(wait, [unit.key])
         return self._record(wait, "done", None)
 
     def _waited(self, unit: Unit) -> bool:
-        record = self.recorded.get(f"wait:{unit.key}")
-        return (
-            record is not None
-            and record.digest == unit.digest
-            and (self._live_from is None or record.seq <= self._live_from)
-        )
+        record = self.recorded.get(_wait_of(unit))
+        return record is not None and record.digest == unit.digest
 
     async def _ask_first(self, unit: Unit, call: Callable[[], Awaitable[Any]]) -> Any:
         """Let a call that needs an approval say so. It is no unit yet: what decides it (its
@@ -447,7 +476,7 @@ class DurableRun:
                 file=sys.stderr,
                 flush=True,
             )
-        self._taint(self.recorded[f"wait:{unit.key}"])
+        self._taint(unit, self.recorded[_wait_of(unit)])
         await self._akept(self._record(unit, "done", payload))
         self.counts.live += 1
         return payload
@@ -492,18 +521,26 @@ class DurableRun:
             for key in keys:
                 self.recorded.pop(key, None)
             self._void.setdefault(unit.key, []).extend(keys)
+        self.order.drop(keys)
+
+    def _only_replays(self) -> bool:
+        """Whether this is inside a finished call that runs again to replay, where nothing runs for
+        real. (A lenient run may have changed since, and runs what is new live.)"""
+        return _replaying.get() and self.divergence == "strict"
 
     def _ends_replay(self, unit: Unit, payload: str | bytes | None) -> None:
-        """A finished call that replays ran no further than its finished units (a lenient run
-        may have changed since, and runs what is new live)."""
-        if _replaying.get() and self.divergence == "strict":
+        """A finished call that replays ran no further than its finished units."""
+        if self._only_replays():
             self.preludes.restore(unit.key, unit.given)
+            if payload is not None:
+                unit.again()
             raise ReplayedFailure(
                 f"{unit.label} did not finish when the call around it ran, and a replay runs "
                 "nothing for real",
                 payload,
             )
 
+    @_own_work
     def _reentered(self, unit: Unit) -> None:
         """After a finished call replayed: every Python unit it recorded must have replayed, or
         what one of them wrote is missing from the program."""
@@ -512,16 +549,10 @@ class DurableRun:
         self.preludes.restore(unit.key)
         if self.divergence != "strict":
             return
-        prefix = f"{unit.key}>"
         for key, record in list(self.recorded.items()):
-            kind, site = key.split(":", 1)
-            if kind != "python" or record.status != "done" or key in self._settled_keys:
+            if record.kind != "python" or record.status != "done" or key in self._settled_keys:
                 continue
-            if site.startswith(prefix) and not any(
-                char == ">" and site[:index] in self.recorded
-                for index, char in enumerate(site)
-                if index >= len(prefix)
-            ):
+            if [outer for outer in around(key) if outer in self.recorded][-1:] == [unit.key]:
                 raise self.stop(
                     Divergence(
                         f"{unit.label} replayed without reaching {record.label}, which ran in it "
@@ -578,32 +609,33 @@ class DurableRun:
             print(f"kedi-durable: warning: {message}; {again}", file=sys.stderr, flush=True)
         self.counts.rerun_interrupted += 1
 
+    @_own_work
     def _begins(self, unit: Unit) -> None:
         """The unit's own code runs from here on. (A model request has none.)"""
         if unit.kind != "model":
             self.preludes.begins(unit.key, unit.code)
 
+    @_own_work
     def _replayed(self, unit: Unit) -> None:
         """The unit's record answers for it. A turn's own is done after its calls'."""
         if unit.kind != "turn":
             self.preludes.restore(unit.key, unit.given)
+        unit.again()
         self.counts.replayed += 1
 
+    @_own_work
     def _record(
         self, unit: Unit, status: str, payload: str | bytes | Answer | None
     ) -> Future[None]:
         with self.preludes.lock:  # what the unit did to the values, and its place in the order
             did, stale = None, []
             if unit.kind not in ("model", "wait"):
-                try:
-                    if status == "started":
-                        did = self.preludes.began(unit.key)
-                    else:
-                        did, payload, stale = self.preludes.leaves(
-                            unit, payload, record=self._seq, done=status == "done"
-                        )
-                except DurableError as error:
-                    raise self.stop(error) from error.__cause__
+                if status == "started":
+                    did = self.preludes.began(unit.key)
+                else:
+                    did, payload, stale = self.preludes.leaves(
+                        unit, payload, record=self._seq, done=status == "done"
+                    )
             nothing = status == "failed" and payload is None and did is None
             if nothing and unit.effectful:
                 stale = [unit.key]  # its start
@@ -690,6 +722,7 @@ class DurableRun:
             if inside is not None:
                 self._stopped_in.add(inside.key)
             turns = list(self._turns)
+        self.order.stop()
         for end in turns:
             end()
         return self._stopped
@@ -749,10 +782,14 @@ class DurableRun:
         """Run or replay ``unit``. ``waits``: the errors by which a call says, before it does
         anything, that it needs an approval first. ``goes_on``: whether the work of a turn that
         failed goes on outside Kedi, so the next attempt can follow it."""
+        if waits and self._waited(unit):
+            try:
+                return await self._ask_first(unit, call)
+            finally:
+                self._settled(unit, failed=True)
         failed = True
         try:
-            if waits and self._waited(unit):
-                return await self._ask_first(unit, call)
+            await self.order.acomes(unit, live=not self._only_replays())
             replay = self._before(unit)
             if replay is _REENTER:
                 token, replays = _current_unit.set(unit), _replaying.set(True)
@@ -811,6 +848,7 @@ class DurableRun:
             return payload
         finally:
             self.preludes.ends(unit.key)
+            self.order.ended(unit.key)
             self._settled(unit, failed=failed)
 
     def run(
@@ -822,6 +860,7 @@ class DurableRun:
     ) -> Any:
         failed = True
         try:
+            unit.comes(self.order.comes(unit, live=not self._only_replays()))
             replay = self._before(unit)
             if replay is _REENTER:
                 token, replays = _current_unit.set(unit), _replaying.set(True)
@@ -871,7 +910,13 @@ class DurableRun:
             return payload
         finally:
             self.preludes.ends(unit.key)
+            self.order.ended(unit.key)
             self._settled(unit, failed=failed)
+
+
+def _wait_of(call: Unit) -> str:
+    """The key of the record that a call which needs an approval has not begun."""
+    return f"wait:{call.key.partition(':')[2]}"
 
 
 def _only_failed(record: RecordedUnit) -> bool:

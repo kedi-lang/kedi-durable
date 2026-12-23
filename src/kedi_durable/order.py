@@ -1,0 +1,231 @@
+"""The order in which an attempt comes to the units that earlier ones recorded.
+
+The tool calls of one answer run at the same time, and so do requests that do not need each other.
+What one of them does to a value of the program, the others find there. An attempt comes to the
+units in an order of its own: a call that slept for a second takes no time when it replays. A
+Python line replays with the objects that this attempt has, so what it did to them must be there
+when a unit that came after it goes on. (Everything else replays from its record alone.) So each
+unit waits for the lines before it:
+
+- one that ended in an earlier attempt, for those that ended before it (also where it runs again,
+  because its approval is asked again, or it failed after it had changed something: the records
+  after it hold what it did);
+- one that did not, for all that ended: it goes on where they left the program.
+
+It waits only for lines that this attempt comes to by itself. Those inside another line, a hook or
+an approval come with that one, or never, if it ended: it replays as a whole. Those inside a
+harness turn come after it, one call after another, and nothing waits for them.
+
+To wait is safe, as every line had all it needed when it ended: the units before it. If a program
+goes another way than it did, lines it recorded can stay away. So when nothing but such waits has
+been going on for some seconds, a unit goes on without them, as if there were no order: what each
+unit finds is checked in any case.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import threading
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import Future, wait
+from dataclasses import dataclass, field
+from math import inf
+from typing import Any
+
+from .naming import around
+from .store import RecordedUnit
+
+LIMIT = 5.0
+"""How many seconds a unit waits while all that goes on in the program is waits."""
+
+
+@dataclass(eq=False)
+class _Waiter:
+    key: str
+    label: str
+    until: float
+    scopes: tuple[str, ...]
+    around: frozenset[str]  # it, and the units it runs inside of: they wait with it
+    come: Future[None] = field(default_factory=Future)
+
+
+class Order:
+    """``place``: where a unit ended in the order (None: it did not). ``edited``: the last record
+    of the program as it was before an edit. What was recorded until then can have no place in the
+    program now, so nothing waits for it."""
+
+    def __init__(
+        self,
+        recorded: Mapping[str, RecordedUnit],
+        place: Callable[[str], int | None],
+        edited: int = 0,
+    ) -> None:
+        self._recorded = recorded
+        self._lock = threading.Lock()
+        self._places: dict[str, int] = {}  # of the units that ended and did not come yet
+        self._due: set[str] = set()  # the lines among them that come by themselves
+        # Those by what they come with: the program (""), or a line, a hook or an approval that
+        # runs again. The next one is the last.
+        self._scopes: dict[str, list[str]] = {}
+        self._inside: dict[str, list[str]] = {}  # and by all that they ran inside of
+        self._here: set[str] = set()  # the units that run, or replay, now
+        self._waiting: list[_Waiter] = []
+        for key, unit in recorded.items():
+            at, scope = place(key), self._comes_with(key)
+            if at is None:
+                continue
+            self._places[key] = at if unit.seq > edited else 0
+            if unit.kind != "python" or unit.seq <= edited or scope is None:
+                continue
+            self._due.add(key)
+            self._scopes.setdefault(scope, []).append(key)
+            for outer in around(key):
+                self._inside.setdefault(outer, []).append(key)
+        for keys in self._scopes.values():
+            keys.sort(key=self._places.__getitem__, reverse=True)
+
+    def _comes_with(self, key: str) -> str | None:
+        scope, replays = "", False
+        for outer in around(key):
+            record = self._recorded.get(outer)
+            ended = record is not None and record.status == "done"
+            kind = outer.partition(":")[0]
+            if kind == "tool":  # a Kedi procedure: it runs again also when it replays
+                replays = replays or ended
+            elif kind == "turn" or ended or replays:
+                return None
+            else:
+                scope = outer
+        return scope
+
+    # A unit's turn ------------------------------------------------------------------------------
+
+    def comes(self, unit: Any, *, live: bool = True) -> bool:
+        """Wait for the unit's turn. Returns whether it had to. ``live``: whether it can run. One
+        that did not finish in a call that only replays fails there again, and does nothing."""
+        waiter = self._arrives(unit, live)
+        if waiter is None:
+            return False
+        try:
+            # On an event loop it cannot: what comes before the unit may need the loop to go on.
+            while not _on_a_loop() and not wait([waiter.come], LIMIT).done:
+                self._goes_without(waiter)
+        finally:
+            self._goes_on(waiter)
+        return True
+
+    async def acomes(self, unit: Any, *, live: bool = True) -> None:
+        waiter = self._arrives(unit, live)
+        if waiter is None:
+            return
+        come = asyncio.wrap_future(waiter.come)
+        try:
+            while not (await asyncio.wait([come], timeout=LIMIT))[0]:
+                self._goes_without(waiter)
+        finally:
+            self._goes_on(waiter)
+
+    def ended(self, key: str) -> None:
+        """The unit replayed, or ran. What it did not come to inside it does not come any more."""
+        if self._due:
+            with self._lock:
+                self._here.discard(key)
+                self._drop([key, *self._inside.pop(key, ())])
+
+    def drop(self, keys: Iterable[str]) -> None:
+        """These units are no part of the run any more."""
+        if self._due:
+            with self._lock:
+                self._drop(keys)
+
+    def stop(self) -> None:
+        """The run stopped, and what waits is to be told of it."""
+        with self._lock:
+            self._drop(list(self._due))
+
+    def _arrives(self, unit: Any, live: bool) -> _Waiter | None:
+        """What waits for the unit's turn, or None if that has come."""
+        if not self._due:
+            return None
+        with self._lock:
+            # A request and a turn do nothing to the program; all that a procedure does is units.
+            if unit.kind not in ("model", "turn") and not unit.reentrant:
+                outer = around(unit.key)
+                # What runs in a unit that has a place belongs there. An approval comes before
+                # its call, also if it was asked again when a part of that had run.
+                places = [self._places.get(unit.key, inf if live else 0)]
+                places += [self._places.get(key, inf) for key in outer]
+                places += [self._places.get(key, inf) for key in self._inside.get(unit.about, ())]
+                scopes = ("", *(key for key in outer if key in self._scopes))
+                mine = frozenset((unit.key, *outer))
+                waiter = _Waiter(unit.key, unit.label, min(places), scopes, mine)
+                if not self._is_next(waiter):
+                    self._waiting.append(waiter)
+                    return waiter
+            self._here.add(unit.key)
+            return None
+
+    def _before(self, waiter: _Waiter) -> Iterator[str]:
+        """The lines to come before the waiter."""
+        for scope in waiter.scopes:
+            keys = self._scopes.get(scope, [])
+            while keys and keys[-1] not in self._due:
+                keys.pop()
+            for key in reversed(keys):
+                if key not in self._due:
+                    continue
+                if self._places[key] >= waiter.until:
+                    break
+                if key not in waiter.around:
+                    yield key
+
+    def _is_next(self, waiter: _Waiter) -> bool:
+        return next(self._before(waiter), None) is None
+
+    def _drop(self, keys: Iterable[str]) -> None:
+        for key in keys:
+            self._due.discard(key)
+            self._places.pop(key, None)
+        for waiter in [waiter for waiter in self._waiting if self._is_next(waiter)]:
+            waiter.come.set_result(None)
+            self._came(waiter)
+
+    def _came(self, waiter: _Waiter) -> None:
+        self._waiting.remove(waiter)
+        self._here.add(waiter.key)
+
+    def _goes_on(self, waiter: _Waiter) -> None:
+        with self._lock:
+            if waiter in self._waiting:
+                self._came(waiter)
+
+    def _goes_without(self, waiter: _Waiter) -> None:
+        """If nothing goes on in the program but waits, the lines before this unit that are not
+        among them do not come any more."""
+        with self._lock:
+            wait_too = {key for other in self._waiting for key in other.around}
+            if not self._here <= wait_too:
+                return
+            gone = [key for key in self._before(waiter) if key not in wait_too]
+            labels = [self._recorded[key].label for key in gone[:1]]
+            self._drop(gone)
+        for label in labels:
+            _warn(waiter.label, label)
+
+
+def _warn(waiter: str, missed: str) -> None:
+    print(
+        f"kedi-durable: warning: {waiter} waited for {missed}, which ended before it in an earlier "
+        "attempt, and this one has not come to that; going on without it",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _on_a_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True

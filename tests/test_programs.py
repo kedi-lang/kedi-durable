@@ -6,21 +6,31 @@ there: which objects are one, what a unit inside another did, how a class writes
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 from kedi import app
+from kedi.agent_adapter.adapters.jsonrpc import JsonRpcAdapter
+from kedi.agent_adapter.adapters.langchain.adapter import LangChainAdapter
 from kedi.agent_adapter.adapters.pydantic.adapter import PydanticAdapter
 from kedi.errors import KediExecutionError
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 import kedi_durable
 
 PROGRAMS = sorted((Path(__file__).parent / "programs").glob("*.kedi"))
+PARALLEL = [path for path in PROGRAMS if path.stem.startswith("tools_")]
+"""Those whose model calls two tools at the same time."""
 
 
 class Cut(BaseException):
@@ -30,41 +40,74 @@ class Cut(BaseException):
 class Script:
     """Answers the requests, and cuts the run at the ``cut``-th."""
 
+    cuts_with: type[BaseException] = Cut
+
     def __init__(self) -> None:
         self.asked = self.cut = 0
 
-    def __call__(self, messages: list[Any], info: AgentInfo) -> ModelResponse:
+    def calls(self, prompt: str, tools: Mapping[str, Any]) -> list[tuple[str, dict[str, str]]]:
+        """A request comes. The calls that the model makes for the prompt, with the schemas of
+        what the tools take."""
         self.asked += 1
         if self.asked == self.cut:
-            raise Cut
+            raise self.cuts_with
+        calls = re.findall(r"(\w+)\((\w+)\)", prompt)
+        if "Weather in" in prompt:
+            calls = [("lookup", "Ankara")]
+        return [(name, {next(iter(tools[name]["properties"])): x}) for name, x in calls]
+
+    def __call__(self, messages: list[Any], info: AgentInfo) -> ModelResponse:
         last = max(
             i for i, m in enumerate(messages) if any(p.part_kind == "user-prompt" for p in m.parts)
         )
         prompt = " ".join(str(p.content) for p in messages[last].parts if "prompt" in p.part_kind)
         called = any(p.part_kind == "tool-return" for m in messages[last:] for p in m.parts)
-        calls = re.findall(r"(\w+)\((\w+)\)", prompt)
-        if "Weather in" in prompt:
-            calls = [("lookup", "Ankara")]
-        if calls and not called:
-            parameters = {tool.name: tool.parameters_json_schema for tool in info.function_tools}
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(name, {next(iter(parameters[name]["properties"])): x})
-                    for name, x in calls
-                ]
-            )
+        tools = {tool.name: tool.parameters_json_schema for tool in info.function_tools}
+        calls = self.calls("" if called else prompt, tools)
+        if calls:
+            return ModelResponse(parts=[ToolCallPart(name, args) for name, args in calls])
         if info.output_tools:
             weather = {"summary": "sunny", "temp": 21}
             return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, weather)])
         return ModelResponse(parts=[TextPart("fig")])
 
 
+class LangChainScript(BaseChatModel):
+    """The same script as a model of LangChain."""
+
+    script: Any
+    tools: dict[str, Any] = {}
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted"
+
+    def bind_tools(self, tools: Any, **_: Any) -> LangChainScript:
+        bound = [convert_to_openai_tool(tool)["function"] for tool in tools]
+        schemas = {tool["name"]: tool["parameters"] for tool in bound}
+        return LangChainScript(script=self.script, tools=schemas)
+
+    def _generate(self, messages: Any, *_: Any, **__: Any) -> ChatResult:
+        last = max(i for i, m in enumerate(messages) if isinstance(m, HumanMessage))
+        called = any(isinstance(m, ToolMessage) for m in messages[last:])
+        calls = self.script.calls("" if called else str(messages[last].content), self.tools)
+        made = [
+            {"name": name, "args": args, "id": f"{self.script.asked}-{n}"}
+            for n, (name, args) in enumerate(calls)
+        ]
+        reply = AIMessage("" if made else "fig", tool_calls=made)
+        return ChatResult(generations=[ChatGeneration(message=reply)])
+
+
 @pytest.fixture
 def script(monkeypatch: pytest.MonkeyPatch) -> Script:
     script = Script()
-    adapter = PydanticAdapter(FunctionModel(script), name="scripted")
-    monkeypatch.setattr(app, "_build_runtime_adapter", lambda *_, **__: adapter)
+    answers_with(monkeypatch, PydanticAdapter(FunctionModel(script), name="scripted"))
     return script
+
+
+def answers_with(monkeypatch: pytest.MonkeyPatch, adapter: Any) -> None:
+    monkeypatch.setattr(app, "_build_runtime_adapter", lambda *_, **__: adapter)
 
 
 def durable(program: Path, folder: Path, script: Script) -> Callable[..., str]:
@@ -77,18 +120,20 @@ def durable(program: Path, folder: Path, script: Script) -> Callable[..., str]:
         journal = folder / "journal.sqlite"
         try:
             return str(kedi_durable.run(program, run_id=run_id, journal=journal, mode=mode).result)
-        except Cut:
+        except (Cut, KediExecutionError) as error:
+            if script.cuts_with.__name__ not in repr(error) + str(error):
+                raise
             return "cut"
 
     return run
 
 
-def same_as_plain(program: Path, folder: Path, script: Script) -> None:
+def same_as_plain(program: Path, folder: Path, script: Script, *, last_only: bool = False) -> None:
     run = durable(program, folder, script)
     expected = run()
     requests = script.asked
     assert requests and [run("whole"), run("whole")] == [expected] * 2
-    for cut in range(1, requests + 1):
+    for cut in range(requests if last_only else 1, requests + 1):
         found = [run(f"cut-{cut}", cut), run(f"cut-{cut}"), run(f"cut-{cut}")]
         assert found == ["cut", expected, expected], f"cut at request {cut}"
 
@@ -100,6 +145,96 @@ def test_a_program_gives_what_it_gives_in_plain_kedi(
     if "numpy" in program.read_text():
         pytest.importorskip("numpy")
     same_as_plain(program, tmp_path, script)
+
+
+@pytest.mark.parametrize("program", PARALLEL, ids=[path.stem for path in PARALLEL])
+def test_tools_that_run_at_the_same_time_replay_through_langchain_too(
+    program: Path, tmp_path: Path, script: Script, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if "Weather]" in program.read_text():
+        pytest.skip("the script gives typed answers on Pydantic AI")
+    script.cuts_with = ConnectionError  # LangChain takes a BaseException for an answer
+    answers_with(monkeypatch, LangChainAdapter(LangChainScript(script=script)))
+    same_as_plain(program, tmp_path, script, last_only=True)
+
+
+@pytest.mark.parametrize("program", PARALLEL, ids=[path.stem for path in PARALLEL])
+def test_tools_of_a_harness_that_run_at_the_same_time_replay_right_or_not_at_all(
+    program: Path, tmp_path: Path, script: Script, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finished turn replays its calls one after another. Where they wrote one value in turns, a
+    resume stops."""
+    if "Weather]" in program.read_text():
+        pytest.skip("the bridge gives no typed answers")
+    bridge = [sys.executable, str(Path(__file__).with_name("native_bridge.py"))]
+    answers_with(monkeypatch, JsonRpcAdapter([*bridge, str(tmp_path / "events.jsonl")]))
+    run = durable(program, tmp_path, script)
+    expected = run()
+    assert run("whole") == expected
+    try:
+        assert run("whole") == expected
+    except KediExecutionError as error:
+        assert "Divergence" in str(error)
+
+
+MANY = """```
+import time
+LOG = []
+def wait(x):
+    time.sleep(0.01 * (int(x) %% 5))
+```
+@fetch(x: str) -> str:
+  > tool:
+      risk: read_only
+  `wait(x)`
+  `LOG.append(x)`
+  = done <x>
+> approval: allow
+> use: fetch
+[r] << Call %s
+[b] << Name a fruit for Oslo, after <r>
+= <`(b, LOG)[1]`>
+"""
+
+
+def test_more_calls_at_once_than_there_are_threads(tmp_path: Path, script: Script) -> None:
+    """Units that wait for their turn hold the threads that others need for theirs."""
+    program = tmp_path / "many.kedi"
+    program.write_text(MANY % " ".join(f"fetch({n * 7 % 40})" for n in range(40)))
+    run = durable(program, tmp_path, script)
+    first = run("whole")
+    assert run("whole") == first and len(json.loads(first)) == 40
+
+
+PICKS = """```
+import os
+LOG = []
+```
+@mark(x: str) -> Any:
+  `LOG.append(x)`
+  [f] << Name a fruit for <x>
+  = `(f, 0)[1]`
+[rows: Any] = `[{'n': 0}, {'n': 1}]`
+`(LOG.append(rows[int(os.environ['PICKED'])]), mark('x'), rows[0].update(z=1))`
+= <`LOG`>
+"""
+
+
+def test_a_line_that_runs_again_and_puts_another_row_into_a_value(
+    tmp_path: Path, script: Script, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The line inside it finished, and its record has the first row there: the second one must not
+    get what that held."""
+    program = tmp_path / "picks.kedi"
+    program.write_text(PICKS)
+    run = durable(program, tmp_path, script)
+    monkeypatch.setenv("PICKED", "0")
+    assert run("r", 1) == "cut"
+    monkeypatch.setenv("PICKED", "1")
+    with pytest.raises(KediExecutionError, match="which object the record means cannot be told"):
+        run("r")
+    monkeypatch.setenv("PICKED", "0")
+    assert run("r") == '[{"n":0,"z":1},"x"]'
 
 
 KEEPER = """```

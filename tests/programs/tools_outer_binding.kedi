@@ -1,0 +1,21 @@
+```
+import time
+LOG = []
+OUT = []
+def wait(x):
+    time.sleep(0.2 * int(x))
+def pop():
+    return LOG.pop(0) if LOG else {}
+```
+@fetch(x: str) -> str:
+  > tool:
+      risk: read_only
+  `wait(x)`
+  `results.append(x)`
+  = done <x>
+[results: Any] = `[]`
+> approval: allow
+> use: fetch
+[r] << Call fetch(3) fetch(1)
+[b] << Name a fruit for Oslo, after <r>
+= <`(b, results)[1:]`> / <b>

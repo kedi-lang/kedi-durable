@@ -56,6 +56,13 @@ def _wait(values: Iterable[Any]) -> None:
                 pass
 
 
+def assigned(owner: Mapping[str, Any], name: str) -> None:
+    """A binding of ``owner`` was assigned a value, by the line that runs here, if one does."""
+    line = _running.get()
+    if line is not None:
+        line.assigns(owner, name)
+
+
 def _is_given(reference: Reference, record: int) -> bool:
     return reference[0] == record and isinstance(reference[1], tuple) and len(reference[1]) == 1
 
@@ -72,6 +79,10 @@ class _LineAnswer(Answer):
     changed: tuple[Any, ...] = ()
     whole: tuple[Any, ...] = ()
     assigned: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def changes(self) -> bool:
+        return bool(self.changed or self.whole or self.value["rebound"])
 
     def named(self, record: int, ident: int) -> Reference | None:
         for met, place in self._places():
@@ -101,6 +112,7 @@ class _LineAnswer(Answer):
             mine = [found.met for found in self.looks.values()]
             roots = [self.value, *codec.held_by(self.whole)]
             held = codec.held_in(roots, names, before, self.others, *mine)
+            known.takes(held)
             for item in (*self.changed, *self.whole):
                 held.pop(id(item), None)
             theirs = [*map(named, self.changed), *map(named, held.values())]
@@ -146,6 +158,7 @@ class Watch:
             self._meet(name)
         self._named = dict(self._looks)
         self._ends: dict[int, Look] = {}
+        self._owners: dict[str, list[Mapping[str, Any]]] = {}  # of what the line assigned
         self._outer = _running.get()
         self._tell_outer()
 
@@ -168,6 +181,23 @@ class Watch:
                 self._meet(self._others[id(value)])
         if self._outer is not None:
             self._outer.meets(values)
+
+    def assigns(self, owner: Mapping[str, Any], name: str) -> None:
+        self._owners.setdefault(name, []).append(owner)
+        if self._outer is not None:
+            self._outer.assigns(owner, name)
+
+    def _rebound(self) -> dict[str, Any]:
+        """The bindings that the line, or code that it called, assigned another object. (What runs
+        beside it can assign some, or declare them.)"""
+        if not self._owners:
+            return {}
+        return {
+            name: codec.settled(value)
+            for name, value in self._python.bindings().items()
+            if any(dict.get(owner, name) is value for owner in self._owners.get(name, ()))
+            and (name not in self._before or self._before[name] is not value)
+        }
 
     def found(self) -> dict[Target, tuple[Any, Any]]:
         """The objects the line names, each with its mark, as they were."""
@@ -198,11 +228,7 @@ class Watch:
         """What the line did to the bindings, and what it returned: the bindings it ``rebound`` to
         another object, and the own contents (``parts``) of the objects it changed in place. What
         lines inside it (Python in a procedure it called) did is there too."""
-        rebound = {
-            name: codec.settled(value)
-            for name, value in self._python.bindings().items()
-            if name not in self._before or self._before[name] is not value
-        }
+        rebound = self._rebound()
         changed = self._changed()
         in_parts = {ident: item for ident, item in changed.items() if comes_in_parts(type(item[0]))}
         value = {
