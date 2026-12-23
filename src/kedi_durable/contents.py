@@ -24,7 +24,7 @@ from kedi.artifacts.models import ArtifactHandle
 from kedi.promise import KediPromise
 
 from .codec import NOTHING, Naming, Own, held_by
-from .objects import ATOMS, METHODS, Waits, is_definition, is_leaf, is_view, taker
+from .objects import ATOMS, Waits, can_be_function, is_definition, is_leaf, is_view, taker
 
 SKIP = object()
 """A snapshot of a value whose identity tells whether it changed (an immutable value)."""
@@ -163,11 +163,11 @@ def _changeable(items: list[Any]) -> list[Any]:
             break
         if leaves:
             items = list(compress(items, map(operator.not_, _are_of(items, leaves))))
+        if any(map(can_be_function, kinds - leaves)):
+            items = [item for item in items if not is_definition(item)]
         views = {kind for kind in kinds - leaves if is_view(kind) or kind is KediPromise}
         if not views:
             return found + items
-        if not views.isdisjoint(METHODS):
-            items = [item for item in items if not is_definition(item)]
         found += compress(items, map(operator.not_, _are_of(items, views)))
         items = held_by(list(compress(items, _are_of(items, views))))
     return found

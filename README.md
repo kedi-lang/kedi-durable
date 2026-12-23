@@ -448,10 +448,11 @@ Known gaps:
   `random` too, whose functions (`random.choice`) share one generator: after `random.seed(42)` in
   the prelude, a resume draws the first numbers again. A generator the prelude makes
   (`DICE = random.Random(42)`) goes on where it was.
-- **Cost:** a Python line, a tool, a hook's handlers and an approval handler read the prelude's
-  values their code reaches, before and after they run; all but a line also read the values the
-  program binds. For a table of 200,000 numbers that takes about 30 ms each time, for one of
-  200,000 small lists about 350 ms, and for small values less than a millisecond.
+- **Cost:** a Python line looks at the values its code reaches, and a tool, a hook's handlers and an
+  approval handler at all that the program binds and its prelude holds. A line that reads a table
+  of 200,000 numbers takes about 13 ms more for it, with a table of 20,000 rows of five values about
+  45 ms, and with one of 200,000 small lists about 350 ms. With small values a line takes a third of a
+  millisecond in all.
 - **What a harness keeps in its own process** is gone after a resume: Codex's `exec` cells can
   `store` a value for a later cell, and a live check saw Codex miss it. The thread, the Kedi
   tools' records and the artifacts are there.

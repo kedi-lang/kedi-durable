@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import random
@@ -14,13 +15,14 @@ from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from kedi.promise import KediPromise
 
 from kedi_durable import codec
 from kedi_durable.contents import BUSY, OPAQUE, SKIP, contents, mark, snapshot, state
-from kedi_durable.objects import fill
+from kedi_durable.objects import fill, is_definition
 
 
 def runtime(**names: Any) -> SimpleNamespace:
@@ -144,6 +146,23 @@ def test_what_a_library_keeps_to_itself_is_not_the_values() -> None:
     before = contents([own.choice, own.random], runtime())
     own.random()
     assert contents([own.choice, own.random], runtime()) != before
+
+
+def test_a_change_shows_beside_a_function_of_a_librarys_own_kind() -> None:
+    """numpy's functions are objects of classes that no module has by their names."""
+    numpy = pytest.importorskip("numpy")
+    value: dict[str, Any] = {"total": numpy.sum, "add": numpy.add, "split": urlsplit, "runs": []}
+    before = contents(value, runtime())
+    assert isinstance(before, bytes)
+    value["runs"].append(1)
+    after = contents(value, runtime())
+    assert after != before
+    value["total"] = numpy.mean
+    assert contents(value, runtime()) not in (before, after)
+    assert codec.loads(codec.dumps(value, runtime(), what="x"), runtime()) == value
+    assert all(map(is_definition, (numpy.sum, numpy.add, numpy.random.default_rng, urlsplit)))
+    partial = functools.partial(numpy.sum, axis=0)
+    assert not any(map(is_definition, (partial, functools.cache(lambda: 1), [].append)))
 
 
 STATES = """

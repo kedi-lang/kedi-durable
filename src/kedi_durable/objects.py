@@ -87,11 +87,37 @@ def is_installed(origin: str | None) -> bool:
 
 
 def is_definition(value: Any) -> bool:
-    """Whether the value is a class, a function or a module, also one written in C, or what a
-    library hands out as a function (see :func:`library_of`)."""
-    if not isinstance(value, METHODS):
-        return isinstance(value, DEFINITIONS)
-    return _is_written_in_c(value) or library_of(value) is not None
+    """Whether the value is a class, a function or a module. A function can be written in C, be of
+    a library's own kind (numpy's are), or be what a library hands out as one
+    (:func:`library_of`)."""
+    if isinstance(value, METHODS):
+        return _is_written_in_c(value) or library_of(value) is not None
+    if isinstance(value, DEFINITIONS):
+        return True
+    return can_be_function(type(value)) and _goes_by_its_name(value) and importable(value)
+
+
+@lru_cache(maxsize=2048)
+def can_be_function(kind: type) -> bool:
+    """Whether an object of the class can be a function, though it is not what ``def`` makes."""
+    if kind in METHODS:
+        return True
+    own = container(kind) is None and not _is_its_attributes(kind) and not writes_itself(kind)
+    return own and hasattr(kind, "__call__") and not issubclass(kind, DEFINITIONS)
+
+
+def _goes_by_its_name(obj: Any) -> bool:
+    """Whether pickle writes no more of it than a name."""
+    try:
+        return isinstance(_reduce(obj), str)
+    except Exception:  # noqa: BLE001 - pickle cannot write it at all
+        return False
+
+
+def _reduce(obj: Any) -> Any:
+    """What pickle asks an object for."""
+    reduce = copyreg.dispatch_table.get(type(obj))
+    return reduce(obj) if reduce is not None else obj.__reduce_ex__(4)
 
 
 def _is_written_in_c(function: Any) -> bool:
@@ -376,8 +402,7 @@ def _container_parts(obj: Any) -> tuple[Any, Any, Any]:
 def _reduced(obj: Any) -> tuple[Any, ...]:
     """What pickle writes: what makes the object, from what, its state, its items, its pairs."""
     check_locks(obj)
-    reduce = copyreg.dispatch_table.get(type(obj))
-    found = reduce(obj) if reduce is not None else obj.__reduce_ex__(4)
+    found = _reduce(obj)
     if isinstance(found, str):  # its module holds it by that name
         return found, (), None, None, None
     make, args, state, items, pairs = (*found, None, None, None)[:5]
