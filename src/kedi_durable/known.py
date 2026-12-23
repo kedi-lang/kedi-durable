@@ -12,37 +12,36 @@ object has a name (:data:`~kedi_durable.codec.Reference`), and a record holds th
 - what a unit found in a value, put there by one that still runs around it: the unit's record, the
   value, and the object's number in what that held as the unit began.
 
-A record of a value holds the own contents of every object in it that has a name, and in full what
-is new. A resume gives these contents to the objects it has.
+- what a value lost: the unit's record, the value, and the object's number in what that lost.
+
+A record of a value holds the own contents of every object in it (:mod:`~kedi_durable.tables`). A
+resume gives these contents to the objects it has, and makes those that it does not have.
 """
 
 from __future__ import annotations
 
 import pickle
-from collections.abc import Callable, Iterable, Mapping, Sequence, Set
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping, Set
+from dataclasses import dataclass
+from operator import itemgetter
 from types import FunctionType
 from typing import Any, cast
 
 from . import codec
 from .codec import Named, Reference
-from .contents import Look, look
+from .contents import Look, look, taken_apart
 from .errors import Unrecordable
 from .objects import (
     ATOMS,
     Waits,
-    comes_in_parts,
-    fill,
-    fits,
-    give,
     is_changeable,
     is_data,
     is_definition,
     left_out,
-    made_empty,
 )
 from .reach import GONE, Name
 from .store import RecordedUnit
+from .tables import NAMELESS, Assembly, Table, table
 
 
 @dataclass(frozen=True)
@@ -69,20 +68,23 @@ class Answer:
             held = codec.held_in([self.value], known.names, before)
             known.takes(held)
             names = [known.names.get(ident) or before[ident] for ident in held]
-            return codec.write(self.value, self.runtime, known.defined, names).data
+            return codec.write(self.value, self.runtime, known.defined, names)
+
+
+Tables = dict[Name, list["Table | None"]]
+"""What a record holds of each value: its state (None: the value is gone), and what it lost."""
 
 
 @dataclass(frozen=True)
-class States:
-    """What a record holds of the values of one module, once it is read. ``given``: the objects
-    that get contents, each with these (or with a copy of the object, that has them)."""
+class Given:
+    """What values were given. ``tops``: what each name stands for, ``names``: those of the objects
+    that got contents, ``lost``: the ones that no value shows, and ``replaced``: the objects of this
+    attempt that others took the place of."""
 
-    tops: dict[str, Any]  # what each name stands for
-    given: list[tuple[Any, Any]]
-    data: dict[int, dict[str, Any]]  # what the class of one leaves out (see `Known.data_of`)
-    shows: dict[str, Iterable[int]]  # which of the given ones each value shows
-    lost: dict[str, Iterable[int]]  # and which it showed before, and no value does now
+    tops: dict[Name, Any]
     names: Named
+    lost: list[Any]
+    replaced: list[Any]
 
 
 class Known:
@@ -102,8 +104,7 @@ class Known:
         self._objects: dict[Reference, Any] = {}
         self._made: dict[Name, Any] = {}  # the values as the preludes made them
         self._first: dict[Name, list[tuple[int, Any]]] = {}  # and what was in them
-        self._loaded: dict[str, dict[str, States]] = {}
-        self._replaced: dict[int, Any] = {}
+        self._looked_into: set[str] = set()  # see `look_up`
 
     def recorded(self, key: str, seq: int) -> None:
         self._units[seq] = key
@@ -267,123 +268,123 @@ class Known:
         looks: Mapping[Name, Look],
         answer: Answer | None,
         fresh: Named,
-    ) -> tuple[dict[str, tuple[bytes, list[int]]], Set[Name], Named]:
-        """The states of the values for the record that comes next, those of one module in one
-        pickle: an object that two of them hold stays one. Its new objects have their names then.
-        ``fresh``: those that were there when the unit began, with the names that they get.
-        Also: which values lost an object (see :meth:`_lost`), and these names."""
-        dumped, lost = {}, self._lost(looks)
+    ) -> tuple[Tables, Set[Name], Named]:
+        """The states of the values for the record that comes next: for each a table, and one of what
+        it lost (see :meth:`_lost`). Their new objects have their names then. ``fresh``: those that
+        were there when the unit began, with the names that they get. Also: which values lost an
+        object, and the new names."""
+        lost = self._lost(looks)
+        apart = [
+            (name, name, looks[name] if looks[name].written else self._apart(name, value))
+            for name, value in values.items()
+            if value is not GONE
+        ]
+        apart += [(name, ("lost", *name), found) for name, (_, found) in lost.items()]
+        roots = {id(items) for items, _ in lost.values()}
         new: dict[int, tuple[Reference, Any]] = {}
-
-        def named(ident: int) -> Reference | None:
-            found = self.names.get(ident) or new.get(ident)
-            if found is not None:
-                return found[0]
-            given = None if answer is None else answer.named(record, ident)
-            return fresh[ident][0] if given is None and ident in fresh else given
-
-        for module in dict.fromkeys(module for module, _ in values):
-            mine = {name[1]: name for name in values if name[0] == module}
-            table = _Table(named)
-            shows = {key: table.add(looks[name].met, looks[name]) for key, name in mine.items()}
-            loses = {}
-            for key, name in mine.items():
-                if name in lost:
-                    items, found = lost[name]
-                    inside = {i: at for i, at in found.met.items() if at[1] is not items}
-                    loses[key] = table.add(inside, found)
-            given = [item for _, item in (*table.in_parts.values(), *table.whole.values())]
-            leaving = {id(item) for item in _leaving_out(given)}
-            value = {
-                "tops": {key: values[n] for key, n in mine.items() if values[n] is not GONE},
-                "parts": table.parts,
-                "data": {
-                    position: data
-                    for position, item in enumerate(given)
-                    if id(item) in leaving and (data := self.data_of(item)) is not None
-                },
-                "shows": {key: table.positions(idents) for key, idents in shows.items()},
-                "lost": {key: table.positions(idents) for key, idents in loses.items()},
-            }
-            written = codec.write(
-                value,
-                self._owner(module),
-                self.defined,
-                known=[*table.in_parts.values(), *table.only_mentioned()],
-                whole=table.whole.values(),
-                kinds=[type(item) for _, item in table.in_parts.values()],
-            )
-            numbers = written.numbers() if table.new else {}
-            added = {i: item for i, item in table.new.items() if i in numbers}
-            new |= {i: ((record, module, numbers[i][0]), item) for i, item in added.items()}
-            of_bindings = {i: named for i, named in table.named.items() if i not in self.names}
-            self._taken.update((ident, item) for ident, (_, item) in of_bindings.items())
-            new |= of_bindings
-            dumped[module] = written.data, [numbers[ident][0] for ident in added]
+        for _, place, found in apart:
+            for ident in found.met.keys() - self.names.keys() - found.stops - new.keys() - roots:
+                number, item = found.met[ident]
+                if not is_changeable(type(item)):
+                    continue
+                name = None if answer is None else answer.named(record, ident)
+                if name is None and ident in fresh:
+                    name = fresh[ident][0]
+                if name is not None:
+                    self._taken[ident] = item
+                new[ident] = name or (record, place, number), item
+        tables: Tables = {name: [None, None] for name in values}
+        for name, place, found in apart:
+            tables[name][place is not name] = self._table(found, new)
         self.show({name: looks[name] for name in values}, new)
         self.let_go(item for items, _ in lost.values() for item in items)
-        return dumped, lost.keys(), new
+        return tables, lost.keys(), new
+
+    def _apart(self, name: Name, value: Any) -> Look:
+        """A look at a value that is told from another without one."""
+        return taken_apart(value, self._owner(name[0]), codec.Own(defined=self.defined))
+
+    def _table(self, found: Look, new: Named) -> Table:
+        named = list(map(self.names.get, found.met))
+        if None in named:
+            nameless = NAMELESS, None
+            named = [a or new.get(ident, nameless) for ident, a in zip(found.met, named)]
+            if found.stops - self.names.keys() - new.keys():
+                raise Unrecordable("it holds a value of a program that runs inside this one")
+        left = {}
+        for item in _leaving_out(item for _, item in found.met.values()):
+            data = None if id(item) in found.stops else self.data_of(item)
+            if data is not None:
+                left[found.met[id(item)][0]] = data
+        return table(found, map(itemgetter(0), named), left)
 
     # Read -----------------------------------------------------------------------------------------
 
-    def read(self, key: str) -> dict[str, States]:
-        """What the unit's record holds of the values. Its new objects are made once."""
-        if key not in self._loaded:
-            self._loaded[key] = {}
-            record = self._recorded[key]
-            dumped = pickle.loads(cast("bytes", record.prelude))[2]
-            for module, (data, new) in dumped.items():
-                self._loaded[key][module] = self._read(record.seq, module, data, new)
-        return self._loaded[key]
+    def _tables(self, key: str) -> Tables:
+        return pickle.loads(cast("bytes", self._recorded[key].prelude))[2]
 
-    def _read(self, record: int, module: str, data: bytes, new: list[int]) -> States:
-        was = codec.read(data, self._owner(module), self._known, self._like)
-        added = [((record, module, number), was.numbers[number]) for number in new]
-        self._objects.update(added)
-        parts = was.value["parts"]
-        given = [item for _, item in (*was.known[: len(parts)], *was.whole)]
-        every = range(len(given))
-
-        def at(positions: dict[str, Sequence[int] | None]) -> dict[str, Iterable[int]]:
-            return {key: every if some is None else some for key, some in positions.items()}
-
-        return States(
-            was.value["tops"],
-            list(zip(given, [*parts, *was.copies])),
-            was.value["data"],
-            at(was.value["shows"]),
-            at(was.value["lost"]),
-            {id(item): (name, item) for name, item in (*was.known, *was.whole, *added)},
-        )
-
-    def forget(self, key: str) -> None:
-        """The run came past the unit, and what its record made has its names."""
-        if key in self._loaded:
-            self._loaded[key] = {}
+    def give(self, steps: Iterable[tuple[str, Name, bool]]) -> Given:
+        """Give the values what the records of units hold of them, in this order: (the unit, the
+        value, whether it gets its state from there, and not only what it lost)."""
+        assembly = Assembly(self._there, self.look_up, self._objects)
+        read: dict[str, Tables] = {}
+        whose: list[tuple[Name, bool]] = []
+        tops: dict[Name, Any] = {}
+        for key, name, is_state in steps:
+            if key not in read:
+                read[key] = self._tables(key)
+            state, lost = read[key][name]
+            if is_state:
+                tops[name] = GONE
+            for found, it_lost in ((lost, True), (state if is_state else None, False)):
+                if found is not None:
+                    assembly.add(found, self._owner(name[0]))
+                    whose.append((name, it_lost))
+        no_more = []
+        for (name, it_lost), (value, _) in zip(whose, assembly.put_together()):
+            if it_lost:
+                no_more += value
+            else:
+                tops[name] = value
+        return Given(tops, assembly.names, no_more, [old for old, _ in assembly.replaced])
 
     def look_up(self, reference: Reference) -> Any:
         """The object of a name, or GONE."""
-        found = self._objects.get(reference, GONE)
-        if found is not GONE:
-            return found
-        record, place, number = reference
-        if record == 0:
-            inside = self._first.get(place)
-            if inside is None:
-                found = self._made.get(place, GONE)
-            elif number < len(inside):
-                found = inside[number][1]
-        elif (key := self._units.get(record)) in self._recorded and key not in self._loaded:
+        found = self._there(reference)
+        key = self._units.get(reference[0])
+        if found is GONE and key in self._recorded and key not in self._looked_into:
             unit = self._recorded[cast("str", key)]
-            if unit.seq == record and unit.prelude is not None:
-                self.read(cast("str", key))
-            found = self._objects.get(reference, GONE)
+            if unit.seq == reference[0] and unit.prelude is not None:
+                self._looked_into.add(cast("str", key))
+                self._make(cast("str", key))
+                found = self._there(reference)
+        return found
+
+    def _there(self, reference: Reference) -> Any:
+        """The same, of what this attempt has."""
+        found = self._objects.get(reference, GONE)
+        if found is not GONE or reference[0] != 0:
+            return found
+        _, place, number = reference
+        inside = self._first.get(place)
+        if inside is None:
+            found = self._made.get(place, GONE)
+        elif number < len(inside):
+            found = inside[number][1]
         if found is not GONE:
             self._objects[reference] = found
         return found
 
+    def _make(self, key: str) -> None:
+        """Make the objects of a record that this attempt does not have, as they were then."""
+        assembly = Assembly(self._there, self.look_up, self._objects)
+        for name, tables in self._tables(key).items():
+            for found in filter(None, tables):
+                assembly.add(found, self._owner(name[0]), only_new=True)
+        assembly.put_together()
+
     def find(self, reference: Reference) -> Any:
-        """The same, for an answer: a binding holds the object from here on."""
+        """The object of a name, for an answer: a binding holds it from here on."""
         found = self.look_up(reference)
         if found is not GONE:
             self._taken[id(found)] = found
@@ -399,109 +400,14 @@ class Known:
         self._taken[id(item)] = item
         return self._objects.setdefault(reference, item) is item
 
-    def _known(self, reference: Reference, kind: type | None) -> Any:
-        """The object of a name in a value's state. ``kind``: its class, where the state holds its
-        contents too, so one that this attempt does not have can be made."""
-        found = self.look_up(reference)
-        if kind is None and found is GONE:
-            raise Unrecordable(f"a recorded value holds an object that is not there {reference}")
-        if kind is None or type(found) is kind:
-            return found
-        made = self._objects[reference] = made_empty(kind)
-        return made
-
-    def _like(self, reference: Reference, copy: Any) -> Any:
-        """The same for an object of a class that makes its objects itself. One that cannot get the
-        contents of the ``copy`` gives way to that."""
-        found = self.look_up(reference)
-        if found is not GONE and fits(found, copy):
-            return found
-        if found is not GONE:
-            self._replaced[id(found)] = found
-        self._objects[reference] = copy
-        return copy
-
-    def replaced(self) -> dict[int, Any]:
-        """The objects of this attempt that copies took the place of, since this was asked."""
-        found, self._replaced = self._replaced, {}
-        return found
-
     def is_taken(self, item: Any) -> bool:
         return id(item) in self._taken
-
-
-@dataclass
-class _Table:
-    """The objects in a record of values that go by their names (``name_of``: by an id)."""
-
-    name_of: Callable[[int], Reference | None]
-    in_parts: dict[int, tuple[Reference, Any]] = field(default_factory=dict)
-    whole: dict[int, tuple[Reference, Any]] = field(default_factory=dict)
-    mentions: dict[int, tuple[Reference, Any]] = field(default_factory=dict)
-    new: dict[int, Any] = field(default_factory=dict)
-    parts: list[Any] = field(default_factory=list)
-
-    @property
-    def named(self) -> Named:
-        return {**self.in_parts, **self.whole}
-
-    def add(self, met: Mapping[int, tuple[int, Any]], look: Look) -> list[int]:
-        """These objects of a look. Returns those that get contents, by their ids."""
-        given = []
-        kinds = {type(item) for _, item in met.values()}
-        parted = {kind: comes_in_parts(kind) for kind in kinds if is_changeable(kind)}
-        for ident, (number, item) in met.items():
-            if type(item) not in parted:
-                continue
-            name = self.name_of(ident)
-            if name is None:
-                self.new[ident] = item
-            elif ident in look.stops:
-                self.mentions[ident] = name, item
-            else:
-                given.append(ident)
-                if ident in self.in_parts or ident in self.whole:
-                    continue
-                if parted[type(item)]:
-                    self.in_parts[ident] = name, item
-                    self.parts.append(look.parts[number])
-                else:
-                    self.whole[ident] = name, item
-        return given
-
-    def only_mentioned(self) -> list[tuple[Reference, Any]]:
-        """Values that others hold, and that have no state in the record."""
-        named = self.named
-        return [mention for ident, mention in self.mentions.items() if ident not in named]
-
-    def positions(self, idents: list[int]) -> Sequence[int] | None:
-        """Where these are among the given ones. None for all of them."""
-        if len(idents) == len(self.in_parts) + len(self.whole):
-            return None
-        at = {ident: number for number, ident in enumerate((*self.in_parts, *self.whole))}
-        return [at[ident] for ident in idents]
 
 
 def can_be_named(value: Any) -> bool:
     """Whether it matters which object a value of a prelude is, and it has no name of its own."""
     fixed = type(value) in ATOMS or is_definition(value)
     return not fixed and is_changeable(type(value))
-
-
-def give_all(given: Iterable[tuple[Any, Any, dict[str, Any] | None]]) -> list[Any]:
-    """Give each object its contents (its parts, or a copy that has them), and the plain data that
-    its class leaves out. Returns those that cannot get them."""
-    first, late = [], []
-    for each in given:
-        # What finds its items by their hashes comes last: a hash can depend on what these hold.
-        (late if isinstance(each[0], (dict, set)) else first).append(each)
-    return [item for item, own, data in (*first, *late) if not _gets(item, own, data)]
-
-
-def _gets(item: Any, own: Any, data: dict[str, Any] | None) -> bool:
-    if comes_in_parts(type(item)):
-        return give(item, own, data)
-    return fill(item, own, data)
 
 
 def _own(look: Look) -> Mapping[int, tuple[int, Any]]:

@@ -319,67 +319,14 @@ def settle(values: Iterable[Any]) -> None:
 # Written -----------------------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class Written:
-    """A record's bytes, and the pickler that wrote them."""
-
-    data: bytes
-    pickler: pickle.Pickler
-
-    def numbers(self) -> dict[int, tuple[int, Any]]:
-        """Every object in the record by its id, with its number there."""
-        return self.pickler.memo.copy()  # type: ignore[attr-defined]
+Runs = list[tuple[int, Any, Any]]
+"""Names: those that follow each other in one place together, with their numbers."""
 
 
-def write(
-    value: Any,
-    runtime: Any,
-    defined: Named = NOTHING.defined,
-    known: Iterable[tuple[Reference, Any]] = (),
-    whole: Iterable[tuple[Reference, Any]] = (),
-    kinds: Sequence[type] = (),
-) -> Written:
-    """Pickle ``value``. The ``known`` objects in it are written as their names. So are those of
-    ``whole``, which are written themselves too: for a reader that has to make one, or that gives
-    the object it has the contents of that. ``kinds``: the classes of the known ones, for a reader
-    that has to make one of these.
-
-    Another thread can add to a value while it is written: then it is written again."""
-    known, whole = list(known), list(whole)
-    own = Own(defined=defined)
-    for last in (False, False, True):
-        buffer = io.BytesIO()
-        pickler = _Pickler(buffer, runtime, own)
-        pickler.memo = {id(item): (number, item) for number, (_, item) in enumerate(known)}
-        try:
-            pickler.dump([item for _, item in whole])
-            copies = buffer.tell()
-            pickler.dump(value)
-            break
-        except RuntimeError as error:
-            if last or "changed size" not in str(error):
-                raise
-    written = buffer.getvalue()
-    numbers = pickler.memo.copy() if whole else {}
-    at = [numbers[id(item)][0] for _, item in whole]
-    of_kinds = io.BytesIO()
-    table = {kind: number for number, kind in enumerate(dict.fromkeys(kinds))}
-    _Pickler(of_kinds, runtime, own).dump(list(table))
-    names = _in_runs([reference for reference, _ in (*known, *whole)])
-    which = [table[kind] for kind in kinds]
-    parts = names, of_kinds.getvalue(), which, at, written[:copies], written[copies:]
-    data = pickle.dumps(parts, protocol=pickle.HIGHEST_PROTOCOL)
-    unknown = {kind for kind in pickler.made_by if kind not in _loads_its_own}
-    if unknown:
-        _load_once(data, runtime, own, [*known, *whole], unknown)
-    return Written(data, pickler)
-
-
-def _in_runs(references: list[Reference]) -> list[tuple[int, Any, Any]]:
-    """The names, those that follow each other in one place together, with their numbers."""
+def in_runs(names: Iterable[Reference]) -> Runs:
     return [
         (record, place, _counted([number for _, _, number in run]))
-        for (record, place), run in groupby(references, itemgetter(0, 1))
+        for (record, place), run in groupby(names, itemgetter(0, 1))
     ]
 
 
@@ -388,21 +335,59 @@ def _counted(numbers: list[int]) -> Any:
     return count if list(count) == numbers else numbers
 
 
-_loads_its_own: weakref.WeakSet[type] = weakref.WeakSet()
+def from_runs(runs: Runs) -> list[Reference]:
+    return [(record, place, number) for record, place, numbers in runs for number in numbers]
+
+
+def write(
+    value: Any,
+    runtime: Any,
+    defined: Named = NOTHING.defined,
+    known: Iterable[tuple[Reference, Any]] = (),
+    met: Mapping[int, tuple[int, Any]] = MappingProxyType({}),
+) -> bytes:
+    """Pickle ``value``. The ``known`` objects in it are written as their names, and those of a
+    look (``met``), which the record holds beside the value, as their numbers there.
+
+    Another thread can add to a value while it is written: then it is written again."""
+    known = list(known)
+    own = Own(defined=defined)
+    items = enumerate((item for _, item in known), len(met))
+    numbers = {**met, **{id(item): (number, item) for number, item in items}}
+    for last in (False, False, True):
+        buffer = io.BytesIO()
+        pickler = _Pickler(buffer, runtime, own)
+        pickler.memo = numbers
+        try:
+            pickler.dump(value)
+            break
+        except RuntimeError as error:
+            if last or "changed size" not in str(error):
+                raise
+    data = pickle.dumps(
+        (in_runs(name for name, _ in known), buffer.getvalue()), protocol=pickle.HIGHEST_PROTOCOL
+    )
+    unknown = {kind for kind in pickler.made_by if kind not in loads_its_own}
+    if unknown:
+        objects = {name: item for name, item in (*defined.values(), *known)}
+        with tried(unknown):
+            read(data, runtime, objects.__getitem__, [item for _, item in met.values()])
+    return data
+
+
+loads_its_own: weakref.WeakSet[type] = weakref.WeakSet()
 """Classes that have a say in how their objects are loaded, and that did load one."""
 
 
-def _load_once(
-    data: bytes, runtime: Any, own: Own, named: list[tuple[Reference, Any]], kinds: set[type]
-) -> None:
-    """A resume is too late to find that a class cannot load what it wrote."""
-    objects = {name: item for name, item in (*own.defined.values(), *named)}
+@contextmanager
+def tried(kinds: set[type]) -> Iterator[None]:
+    """Load objects of these classes back: a resume is too late to find that one cannot."""
     try:
-        read(data, runtime, lambda name, _: objects[name])
+        yield
     except Exception as error:
         names = ", ".join(sorted(kind.__qualname__ for kind in kinds))
         raise Unrecordable(f"pickle writes {names}, and cannot load it again: {error}") from error
-    _loads_its_own.update(kinds)
+    loads_its_own.update(kinds)
 
 
 def dumps(value: Any, runtime: Any, *, what: str, own: Own = NOTHING) -> bytes:
@@ -410,7 +395,7 @@ def dumps(value: Any, runtime: Any, *, what: str, own: Own = NOTHING) -> bytes:
     with unrecordable(what):
         settle([value])
         known = held_in([value], own.names)
-        return write(value, runtime, own.defined, map(own.names.__getitem__, known)).data
+        return write(value, runtime, own.defined, map(own.names.__getitem__, known))
 
 
 @contextmanager
@@ -431,54 +416,35 @@ def unrecordable(what: str) -> Iterator[None]:
 # Read --------------------------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class Read:
-    """What a record holds. ``known`` and ``whole``: the objects of the names :func:`write` was
-    given, ``copies``: those of ``whole`` as they were written. ``numbers``: every object by its
-    number in the record."""
-
-    value: Any
-    known: list[tuple[Reference, Any]]
-    whole: list[tuple[Reference, Any]]
-    copies: list[Any]
-    numbers: Mapping[int, Any]
+def read(data: bytes, runtime: Any, find: Find, objects: Sequence[Any] = ()) -> Any:
+    """What :func:`write` wrote. ``find`` gives the object of a name, ``objects`` are those that
+    the value has by their numbers."""
+    names, written = pickle.loads(data)
+    with loading(runtime, find):
+        return load(written, [*objects, *map(find, from_runs(names))])
 
 
-def read(
-    data: bytes,
-    runtime: Any,
-    find: Callable[[Reference, type | None], Any],
-    like: Callable[[Reference, Any], Any] | None = None,
-) -> Read:
-    """What :func:`write` wrote. ``find`` gives the object of a name: it is told the class too,
-    where the writer gave that. ``like`` gives one of ``whole``: it is told the copy. (None: the
-    same as ``find``.)"""
-    runs, of_kinds, which, at, copied, written = pickle.loads(data)
-    names = [(record, place, number) for record, place, numbers in runs for number in numbers]
-    split = len(names) - len(at)
-    objects: list[Any] = []
-    token = _loading.set((runtime, lambda name: find(name, None)))
+@contextmanager
+def loading(runtime: Any, find: Find) -> Iterator[None]:
+    """What is loaded here is for this program, and ``find`` gives the object of a name."""
+    token = _loading.set((runtime, find))
     try:
-        kinds: list[type | None] = list(map(pickle.loads(of_kinds).__getitem__, which))
-        objects += map(find, names[:split], kinds + [None] * (split - len(kinds)))
-        whole = [(place, split + number) for number, place in enumerate(at)]
-        stream = _placed(enumerate(range(split))), copied, _placed(whole), written
-        unpickler = _Unpickler(io.BytesIO(b"".join(stream)), objects)
-        unpickler.load()
-        copies = unpickler.load()
-        objects += map(like or (lambda name, _: find(name, None)), names[split:], copies)
-        unpickler.load()
-        value = unpickler.load()
+        yield
     finally:
         _loading.reset(token)
-    named = list(zip(names, objects))
-    return Read(value, named[:split], named[split:], copies, unpickler.memo.copy())
+
+
+def load(data: bytes, objects: Sequence[Any] = ()) -> Any:
+    """Load a pickle in which these objects are numbers."""
+    unpickler = _Unpickler(io.BytesIO(_placed(len(objects)) + data), objects)
+    unpickler.load()
+    return unpickler.load()
 
 
 class _Unpickler(pickle.Unpickler):
     """Loads a journal this program wrote (see the module docstring)."""
 
-    def __init__(self, file: io.BytesIO, objects: list[Any]) -> None:
+    def __init__(self, file: io.BytesIO, objects: Sequence[Any]) -> None:
         super().__init__(file)
         self._objects = objects
 
@@ -486,12 +452,18 @@ class _Unpickler(pickle.Unpickler):
         return self._objects[pid]
 
 
-def _placed(numbers: Iterable[tuple[int, int]]) -> bytes:
-    """A pickle that puts objects of the reader's (by their index) at numbers of its memo."""
-    code = struct.Struct("<ciccIc")
-    index, get, put, drop = pickle.BININT, pickle.BINPERSID, pickle.LONG_BINPUT, pickle.POP
-    each = [code.pack(index, theirs, get, put, number, drop) for number, theirs in numbers]
-    return b"".join((pickle.PROTO + b"\x05", *each, pickle.NONE + pickle.STOP))
+_PLACE = struct.Struct("<ciccIc")
+_places = b""
+
+
+def _placed(count: int) -> bytes:
+    """A pickle that puts the objects of the reader's at these first numbers of its memo."""
+    global _places
+    if len(_places) < count * _PLACE.size:
+        index, get, put, drop = pickle.BININT, pickle.BINPERSID, pickle.LONG_BINPUT, pickle.POP
+        _places = b"".join(_PLACE.pack(index, n, get, put, n, drop) for n in range(2 * count))
+    places = _places[: count * _PLACE.size]
+    return b"".join((pickle.PROTO + b"\x05", places, pickle.NONE + pickle.STOP))
 
 
 def _nowhere(reference: Reference) -> Any:
@@ -500,4 +472,4 @@ def _nowhere(reference: Reference) -> Any:
 
 def loads(data: bytes, runtime: Any, find: Find = _nowhere) -> Any:
     """The value :func:`dumps` wrote. ``find`` gives the object of a name in it."""
-    return read(data, runtime, lambda name, _: find(name)).value
+    return read(data, runtime, find)

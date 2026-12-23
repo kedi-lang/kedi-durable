@@ -24,12 +24,14 @@ from kedi.promise import KediPromise, force
 
 from . import codec, contents
 from .codec import Named, Reference
-from .contents import Look, look
+from .contents import Look, look, taken_apart
 from .engine import DurableRun
 from .errors import Divergence, Unrecordable
-from .known import Answer, Known, can_be_named, give_all
-from .objects import ATOMS, comes_in_parts, fits, holds_the_same, is_changeable, taker
+from .known import Answer, Known, can_be_named
+from .objects import ATOMS, holds_the_same, is_changeable, taker
+from .reach import GONE
 from .store import RecordedUnit
+from .tables import NAMELESS, Assembly, table
 from .writes import Target
 
 _running: ContextVar[Watch | None] = ContextVar("kedi_durable_line", default=None)
@@ -77,12 +79,11 @@ class _LineAnswer(Answer):
     looks: Mapping[str, Look] = field(default_factory=dict)
     others: Mapping[int, str] = field(default_factory=dict)
     changed: tuple[Any, ...] = ()
-    whole: tuple[Any, ...] = ()
     assigned: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def changes(self) -> bool:
-        return bool(self.changed or self.whole or self.value["rebound"])
+        return bool(self.changed or self.value["rebound"])
 
     def named(self, record: int, ident: int) -> Reference | None:
         for met, place in self._places():
@@ -95,11 +96,11 @@ class _LineAnswer(Answer):
 
     def written(self, known: Known, record: int, before: Named) -> bytes:
         """The fingerprints of what the bindings must hold when this is done again, the objects of
-        theirs that the preludes' values have now, and the rest."""
+        theirs that the preludes' values have now, a table of the objects that the line changed,
+        and the rest."""
         names, places = known.names, self._places()
 
-        def named(item: Any) -> tuple[Reference, Any]:
-            ident = id(item)
+        def named(ident: int, item: Any) -> tuple[Reference, Any]:
             found = names.get(ident) or before.get(ident)
             if found is not None:
                 return found
@@ -110,21 +111,27 @@ class _LineAnswer(Answer):
 
         with codec.unrecordable(self.what):
             mine = [found.met for found in self.looks.values()]
-            roots = [self.value, *codec.held_by(self.whole)]
+            roots = [self.value, *codec.held_by(self.changed)]
             held = codec.held_in(roots, names, before, self.others, *mine)
             known.takes(held)
-            for item in (*self.changed, *self.whole):
-                held.pop(id(item), None)
-            theirs = [*map(named, self.changed), *map(named, held.values())]
-            whole = [*map(named, self.whole)]
-            data = codec.write(self.value, self.runtime, known.defined, theirs, whole).data
+            held |= {id(item): item for item in self.changed}
+            theirs = {ident: named(ident, item) for ident, item in held.items()}
+            changed, met = None, {}
+            if self.changed:
+                stops = theirs.keys() - set(map(id, self.changed))
+                own = codec.Own({ident: theirs[ident] for ident in stops}, known.defined)
+                apart = taken_apart([*self.changed], self.runtime, own)
+                met = apart.met
+                changed = table(apart, (theirs.get(i, (NAMELESS,))[0] for i in met))
+            others = [each for ident, each in theirs.items() if ident not in met]
+            data = codec.write(self.value, self.runtime, known.defined, others, met)
         kept = [
             (names[ident][0], binding, found.met[ident][0])
             for binding, found in self.looks.items()
             for ident in found.met.keys() & names.keys()
             if ident not in found.stops
         ]
-        used = {name[1] for name, _ in (*theirs, *whole) if name[0] == record}
+        used = {name[1] for name, _ in theirs.values() if name[0] == record}
         used = {place[0] for place in used if type(place) is tuple and len(place) == 1}
         used |= {binding for _, binding, _ in kept}
         marks = {
@@ -134,7 +141,7 @@ class _LineAnswer(Answer):
             **{name: (mark, "changed") for name, mark in marks.items() if mark is not None},
             **{name: (mark, "assigned") for name, mark in self.assigned.items()},
         }
-        return pickle.dumps((found, kept, data))
+        return pickle.dumps((found, kept, changed, data))
 
 
 class Watch:
@@ -226,27 +233,19 @@ class Watch:
 
     def record(self, what: str, result: Any, **more: Any) -> Answer:
         """What the line did to the bindings, and what it returned: the bindings it ``rebound`` to
-        another object, and the own contents (``parts``) of the objects it changed in place. What
-        lines inside it (Python in a procedure it called) did is there too."""
-        rebound = self._rebound()
-        changed = self._changed()
-        in_parts = {ident: item for ident, item in changed.items() if comes_in_parts(type(item[0]))}
-        value = {
-            "rebound": rebound,
-            "parts": [parts for _, parts in in_parts.values()],
-            "result": result,
-            **more,
-        }
+        another object, and the objects it changed in place. What lines inside it (Python in a
+        procedure it called) did is there too."""
+        rebound, changed = self._rebound(), self._changed()
+        value = {"rebound": rebound, "result": result, **more}
         with codec.unrecordable(what):
-            codec.settle([value])
+            codec.settle([value, *changed])
         return _LineAnswer(
             value,
             self._runtime,
             what,
             dict(self._looks),
             self._others,
-            tuple(item for item, _ in in_parts.values()),
-            tuple(item for ident, (item, _) in changed.items() if ident not in in_parts),
+            tuple(changed),
             self._assigned(rebound.keys() & self._before.keys()),
         )
 
@@ -262,10 +261,10 @@ class Watch:
         }
         return {name: mark for name, mark in marks.items() if mark is not None}
 
-    def _changed(self) -> dict[int, tuple[Any, Any]]:
-        """The objects the line was given that hold something else now, by their ids, each with its
-        own contents: also those that no binding holds any more."""
-        changed: dict[int, tuple[Any, Any]] = {}
+    def _changed(self) -> list[Any]:
+        """The objects the line was given that hold something else now: also those that no binding
+        holds any more."""
+        changed: dict[int, Any] = {}
         for name, was in self._looks.items():
             now = self._end(self._held[name])
             if isinstance(was.mark, bytes) and was.mark == now.mark and [*was.met] == [*now.met]:
@@ -276,8 +275,8 @@ class Watch:
                 here = ident in now.met and ident not in now.stops
                 parts = now.parts[now.met[ident][0]] if here else taker(type(item))(item)
                 if not holds_the_same(type(item), was.parts[number], parts):
-                    changed[ident] = item, parts
-        return changed
+                    changed[ident] = item
+        return [*changed.values()]
 
 
 class Replay:
@@ -289,7 +288,9 @@ class Replay:
         self._runtime = python.runtime
         self._own = own
         self._seq = record.seq
-        self._found, kept, self._data = pickle.loads(record.payload)  # type: ignore[arg-type]
+        self._found, kept, self._changed, self._data = pickle.loads(
+            record.payload  # type: ignore[arg-type]
+        )
         raw = python.bindings()
         _wait(raw[name] for name in self._found.keys() & raw.keys())  # that had come by then
         self._held = {name: codec.settled(value) for name, value in raw.items()}
@@ -299,7 +300,6 @@ class Replay:
             if name in self._held and type(self._held[name]) not in ATOMS
         }
         self._inside: dict[str, list[Any]] = {}  # the objects of each, by their numbers
-        self._replaced: list[tuple[Any, Any]] = []
         self.given: tuple[tuple[Reference, Any], ...] = ()
         if self._strayed() is None:
             self.given = tuple((name, self._object(*where)) for name, *where in kept)
@@ -357,32 +357,30 @@ class Replay:
     def apply(self, run: DurableRun) -> dict[str, Any]:
         """Make the writes. Returns the record: the line's ``result``, or its ``error``."""
 
-        def find(reference: Reference, _: type | None = None) -> Any:
+        def find(reference: Reference) -> Any:
             if _is_given(reference, self._seq):
                 return self._object(*reference[1], reference[2])
             return run.preludes.find(reference)
 
-        def like(reference: Reference, copy: Any) -> Any:
+        def there(reference: Reference) -> Any:
             found = find(reference)
-            if fits(found, copy):
-                return found
-            self._replaced.append((found, copy))
-            return copy
+            return GONE if found is None else found
 
-        record = codec.read(self._data, self._runtime, find, like)
-        value = record.value
-        changed = [item for _, item in (*record.known[: len(value["parts"])], *record.whole)]
-        refused = give_all(
-            (item, own, None) for item, own in zip(changed, [*value["parts"], *record.copies])
-        )
-        self._python.rebind(value["rebound"], self._gives_way(run, refused))
+        assembly = Assembly(there, find, {})
+        objects: list[Any] = []
+        if self._changed is not None:
+            assembly.add(self._changed, self._runtime)
+            ((_, objects),) = assembly.put_together()
+        value = codec.read(self._data, self._runtime, find, objects)
+        self._python.rebind(value["rebound"], self._gives_way(run, assembly.replaced))
         return value
 
-    def _gives_way(self, run: DurableRun, refused: list[Any]) -> dict[str, Any]:
+    def _gives_way(self, run: DurableRun, replaced: list[tuple[Any, Any]]) -> dict[str, Any]:
         """The bindings of what cannot change in place (an iterator), each with the object that
         takes its place."""
         rebound: dict[str, Any] = {}
-        for old, copy in self._replaced:
+        refused = []
+        for old, copy in replaced:
             names = [name for name, value in self._held.items() if value is old]
             others = [value for value in self._held.values() if value is not old]
             if not names or codec.held_in(others, {id(old): old}):

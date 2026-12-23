@@ -21,6 +21,8 @@ import pytest
 from pydantic import BaseModel
 
 from kedi_durable import codec
+from kedi_durable.contents import look, taken_apart
+from kedi_durable.errors import Unrecordable
 from kedi_durable.objects import (
     Waits,
     comes_in_parts,
@@ -32,6 +34,8 @@ from kedi_durable.objects import (
     made_empty,
     taker,
 )
+from kedi_durable.reach import GONE
+from kedi_durable.tables import NAMELESS, Assembly, table
 
 
 def runtime(**names: Any) -> SimpleNamespace:
@@ -58,6 +62,19 @@ class Words(list):  # type: ignore[type-arg]
 
 class Text(str):
     pass
+
+
+class Named:
+    """Told by its name, as a key too."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Named) and self.name == other.name
+
+    def __hash__(self) -> int:
+        return hash(self.name)
 
 
 class Row(namedtuple("Row", "log seen")):
@@ -99,6 +116,25 @@ def copied(value: Any) -> Any:
     return codec.loads(codec.dumps(value, runtime(), what="x"), runtime())
 
 
+def resumed(target: Any, make: Callable[[], Any], change: Callable[[Any], object]) -> Any:
+    """What stands in the place of ``target``, made by ``make`` as a prelude would, after a resume
+    of a run that made one too and changed it."""
+    first = make()
+    names = {ident: number for ident, (number, _) in look(first, runtime()).met.items()}
+    change(first)
+    apart = taken_apart(first, runtime())
+    here = [item for _, item in look(target, runtime()).met.values()]
+
+    def there(name: codec.Reference) -> Any:
+        return here[name[2]]
+
+    assembly = Assembly(there, there, {})
+    mine = ((0, "v", names[ident]) if ident in names else NAMELESS for ident in apart.met)
+    assembly.add(table(apart, mine), runtime())
+    ((value, _),) = assembly.put_together()
+    return value
+
+
 CHANGES: dict[str, tuple[Callable[[], Any], Callable[[Any], object], Callable[[Any], object]]] = {
     # An object, what code does to it, and what it shows.
     "list": (lambda: [1], lambda o: o.append(2), list),
@@ -125,6 +161,16 @@ CHANGES: dict[str, tuple[Callable[[], Any], Callable[[Any], object], Callable[[A
     "model": (lambda: Model(n=1), lambda o: o.items.append(3), lambda o: o.model_dump()),
     "namespace": (lambda: SimpleNamespace(n=1), lambda o: vars(o).update(m=2), vars),
     "text with attributes": (lambda: Text("a"), lambda o: setattr(o, "seen", 1), vars),
+    "deque of another size": (
+        lambda: deque([1]),
+        lambda o: deque.__init__(o, [1, 2], 5),
+        lambda o: (list(o), o.maxlen),
+    ),
+    "keys told by what they hold": (
+        lambda: {Named("a"): 1},
+        lambda o: o.update({Named("b"): o.pop(Named("a")), (Named("c"),): 2}),
+        lambda o: [Named("b") in o, o.get((Named("c"),)), len(o)],
+    ),
     "tuple": (lambda: ([], {}), lambda o: o[0].append(1), list),
     "named tuple": (
         lambda: Row([], {}),
@@ -150,9 +196,13 @@ CHANGES: dict[str, tuple[Callable[[], Any], Callable[[Any], object], Callable[[A
 def test_an_object_gets_other_contents_and_stays_the_object(case: str) -> None:
     make, change, shows = CHANGES[case]
     target, changed = make(), make()
+    held = codec.held_by([target])
     change(changed)
-    assert fill(target, copied(changed)), case
-    assert shows(target) == shows(changed) and shows(target) != shows(make())
+    value = resumed(target, make, change)
+    assert value is target or type(target) in (tuple, type([].append)), case
+    assert shows(value) == shows(changed) and shows(value) != shows(make())
+    same = {id(item) for item in held if is_changeable(type(item))}
+    assert same <= set(map(id, codec.held_by([value]))) or case in ("dict", "namespace"), case
 
 
 @pytest.mark.parametrize("case", [c for c in CHANGES if comes_in_parts(type(CHANGES[c][0]()))])
@@ -164,7 +214,7 @@ def test_an_object_that_comes_in_parts_gets_those_of_another(case: str) -> None:
     change(changed)
     parts = taker(type(changed))(changed)
     for target in (make(), made_empty(type(changed))):
-        assert give(target, parts)
+        give(target, parts)
         assert shows(target) == shows(changed)
 
 
@@ -172,27 +222,30 @@ def test_what_else_holds_a_part_of_an_object_sees_its_new_contents() -> None:
     """The view and the array that others are made of were replaced, and the others kept the old
     one."""
     numpy = pytest.importorskip("numpy")
-    settings, changed = {"n": 0}, {"n": 1}
+    settings = {"n": 0}
     shown = MappingProxyType(settings)
-    assert fill(shown, MappingProxyType(changed)) and settings == {"n": 1}
+    again = resumed(shown, lambda: MappingProxyType({"n": 0}), lambda o: change_in(o, n=1))
+    assert again == shown == settings == {"n": 1}
     grid = numpy.zeros((2, 2), int)
     row = grid[0]
     assert fill(row, copied(numpy.array([1, 2]))) and grid.tolist() == [[1, 2], [0, 0]]
-    held: list[int] = []
-    assert fill((held, 1), ([5], 1)) and held == [5]
+
+
+def change_in(shown: Any, **items: Any) -> None:
+    (mapping,) = codec.held_by([shown])
+    mapping.update(items)
 
 
 def test_an_object_that_cannot_get_the_contents_is_told() -> None:
     numpy = pytest.importorskip("numpy")
     for target, value in (
-        *((None, [1]), ([1], (1,)), ((1,), (2,)), ((1,), (1, 2)), ("a", "b")),
         *((frozenset({1}), frozenset({2})), (ValueError("a"), ValueError()), (Plain(), Client())),
-        *((deque([1], 2), deque([1], 3)), (array("i", [1]), array("d", [1]))),
-        *((numpy.zeros(2), numpy.zeros(3)), ([].append, [].pop), (Text("a"), Text("b"))),
+        *((array("i", [1]), array("d", [1])), (numpy.zeros(2), numpy.zeros(3))),
+        *((Text("a"), Text("b")), ([].append, [].append)),
     ):
         assert not fill(target, value), (target, value)
-    same = object()
-    assert fill(same, same) and fill(frozenset({1}), frozenset({1})) and fill("a", "a")
+    shared: list[int] = []
+    assert fill(partial(print, shared), partial(print, shared))
 
 
 def test_which_object_a_value_is_matters_when_code_can_change_it() -> None:
@@ -250,18 +303,25 @@ def test_what_a_class_leaves_out_stays_and_the_data_among_it_is_as_recorded() ->
     asked.asked.append("a")
     assert set(left_out(client)) == {"connection", "count"} and left_out(Plain()) == {}
     assert left_out(Model(n=1)) == {}
-    assert fill(client, copied(asked)) and client.connection is connection
-    assert client.count == 0  # nothing is known of it
-    assert fill(client, copied(asked), {}) and client.connection is connection
+
+    def give_that_of(obj: Any, other: Any, data: dict[str, Any] | None = None) -> None:
+        give(obj, taker(type(other))(other), data)
+
+    give_that_of(client, asked)
+    assert client.connection is connection and client.count == 0  # nothing is known of it
+    give_that_of(client, asked, {})
+    assert client.connection is connection
     assert client.count == 1  # it had none then: the class works it out again
-    assert fill(client, copied(asked), {"count": 7}) and client.count == 7
+    give_that_of(client, asked, {"count": 7})
+    assert client.count == 7
     slotted, other = SlottedClient(), SlottedClient()
     slotted.asked, slotted.connection, other.asked = 1, connection, 2
-    assert fill(slotted, copied(other))
+    give_that_of(slotted, other)
     assert (slotted.asked, slotted.connection) == (2, connection)
-    packed, lock = Packed(1), None
+    packed = Packed(1)
     lock = packed.lock
-    assert fill(packed, copied(Packed(1, 2))) and packed.rows == [1, 2] and packed.lock is lock
+    give_that_of(packed, Packed(1, 2))
+    assert packed.rows == [1, 2] and packed.lock is lock
 
 
 def test_plain_data() -> None:

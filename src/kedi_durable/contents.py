@@ -8,6 +8,8 @@ The same state gives the same bytes in every process: the objects are numbered a
 the items of a set are put in an order that is not the hash seed's, and what the program defines
 goes by its name. So the number of an object in one attempt finds it in another too, where the value
 is in the same state.
+
+A record keeps these bytes, and a resume puts the value together again (:mod:`~kedi_durable.tables`).
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ import gc
 import hashlib
 import io
 import operator
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from itertools import compress
@@ -25,8 +27,18 @@ from typing import Any
 from kedi.artifacts.models import ArtifactHandle
 from kedi.promise import KediPromise
 
-from .codec import NOTHING, Naming, Own, held_by
-from .objects import ATOMS, Waits, can_be_function, is_definition, is_leaf, is_view, taker
+from .codec import NOTHING, Naming, Own, held_by, in_runs
+from .objects import (
+    ATOMS,
+    Waits,
+    can_be_function,
+    container,
+    container_parts,
+    is_definition,
+    is_leaf,
+    is_view,
+    take_all,
+)
 
 SKIP = object()
 """The mark of a value whose identity tells whether it changed (an immutable value)."""
@@ -45,12 +57,13 @@ class Look:
     """One look at a value. ``mark`` tells its state from any other (a digest), or is :data:`SKIP`,
     :data:`OPAQUE` or :data:`BUSY`. ``met``: the objects that can change by their ids, each with its
     number, ``parts``: the own contents of each, by the numbers, and ``stops``: those among them
-    that have a name (``own``), which were not looked into."""
+    that have a name (``own``), which were not looked into. ``written``: all of it, as bytes."""
 
     mark: Any
     met: Mapping[int, tuple[int, Any]] = field(default_factory=dict)
     parts: Sequence[Any] = ()
     stops: frozenset[int] = frozenset()
+    written: tuple[bytes, bytes] | None = None
 
     @cached_property
     def objects(self) -> int:
@@ -65,13 +78,22 @@ def look(value: Any, runtime: Any, own: Own = NOTHING, *, into: bool = False) ->
     if type(value) in ATOMS:
         return Look(SKIP)
     walk = _Walk(runtime, own, id(value) if into else None)
+    written = None
     try:
-        mark: Any = hashlib.sha256(walk.written(value)).digest()
+        written = walk.written(value)
+        mark: Any = hashlib.sha256(b"".join(written)).digest()
     except Waits:
         mark = BUSY
     except Exception:  # noqa: BLE001 - not picklable, or a pending promise
         mark = OPAQUE
-    return Look(mark, walk.met, walk.parts, frozenset(walk.stops))
+    return Look(mark, walk.met, walk.parts, frozenset(walk.stops), written)
+
+
+def taken_apart(value: Any, runtime: Any, own: Own = NOTHING) -> Look:
+    """The same for a record, which must have it: it raises what goes wrong."""
+    walk = _Walk(runtime, own, None)
+    written = walk.written(value)
+    return Look(None, walk.met, walk.parts, frozenset(walk.stops), written)
 
 
 def snapshot(value: Any, runtime: Any, own: Own = NOTHING) -> Any:
@@ -130,62 +152,71 @@ class _Walk:
         self.parts: list[Any] = []
         self.stops: set[int] = set()
 
-    def written(self, value: Any) -> bytes:
+    def written(self, value: Any) -> tuple[bytes, bytes]:
+        """The classes of the objects by their numbers, with the names of those that were not
+        looked into (their class is None there), and then the parts of each, and the value."""
         met, parts = self.met, self.parts
-        kinds: list[type] = []
-        level = _changeable([value])
+        kinds: list[Any] = []
+        level = changeable([value])
         while level:
             fresh = dict(zip(map(id, level), level))
             for known in fresh.keys() & met.keys():
                 del fresh[known]
             if not fresh:
                 break
-            taken = self._taken(fresh)
+            stops = fresh.keys() & self._own.names.keys() - {self._into}
+            if stops:
+                self.stops |= stops
+                kinds += [None if i in stops else type(item) for i, item in fresh.items()]
+            else:
+                kinds += map(type, fresh.values())
+            taken = self._taken(fresh, stops)
             met.update(zip(fresh, enumerate(fresh.values(), len(met))))
-            kinds += map(type, fresh.values())
             parts += taken
-            level = _changeable(gc.get_referents(*taken))
+            level = changeable(gc.get_referents(*taken))
         numbers = {kind: number for number, kind in enumerate(dict.fromkeys(kinds))}
+        which = list(map(numbers.__getitem__, kinds))
+        stops = self.stops and [ident for ident in met if ident in self.stops]
+        names = in_runs(self._own.names[ident][0] for ident in stops)
+        head = list(numbers), bytes(which) if len(numbers) < 256 else which, names
+        return self._pickled(head, {}), self._pickled((parts, value), met)
+
+    def _pickled(self, value: Any, numbers: dict[int, tuple[int, Any]]) -> bytes:
         buffer = io.BytesIO()
         pickler = Naming(buffer, self._runtime, self._own)
         pickler.fast = True  # an object is written where it is met, or as its number
-        pickler.memo = met
-        pickler.dump((list(numbers), list(map(numbers.__getitem__, kinds)), parts, value))
+        pickler.memo = numbers
+        pickler.dump(value)
         return buffer.getvalue()
 
-    def _taken(self, objects: dict[int, Any]) -> list[Any]:
-        """The own contents of each object. Of one that has a name, only that."""
-        takers = {kind: self._taker(kind) for kind in set(map(type, objects.values()))}
-        names = self._own.names
-        named = objects.keys() & names.keys() - {self._into}
-        if named:
-            self.stops |= named
-            return [
-                ("named", names[ident][0]) if ident in named else takers[type(item)](item)
-                for ident, item in objects.items()
-            ]
-        if len(takers) == 1:
-            return list(map(*takers.values(), objects.values()))
-        return [takers[type(item)](item) for item in objects.values()]
+    def _taken(self, objects: dict[int, Any], stops: Set[int]) -> list[Any]:
+        """The own contents of each object, and None for those not to look into."""
+        kinds = set(map(type, objects.values()))
+        if len(kinds) == 1 and not stops:
+            return self._take_all(*kinds, [*objects.values()])
+        of_kind: dict[type, list[int]] = {kind: [] for kind in kinds}
+        for ident, item in objects.items():
+            of_kind[type(item)].append(ident)
+        taken = dict.fromkeys(objects)
+        for kind, idents in of_kind.items():
+            idents = [ident for ident in idents if ident not in stops] if stops else idents
+            mine = self._take_all(kind, list(map(objects.__getitem__, idents)))
+            taken.update(zip(idents, mine))
+        return [*taken.values()]
 
-    def _taker(self, kind: type) -> Callable[[Any], Any]:
-        take = taker(kind)
-        if not issubclass(kind, (set, frozenset)):
-            return take
+    def _take_all(self, kind: type, objects: list[Any]) -> list[Any]:
+        if container(kind) in (set, frozenset):
+            return [container_parts(item, self._in_order(item)) for item in objects]
+        return take_all(kind, objects)
 
-        def take_in_order(items: Any) -> Any:
-            found, *more = take(items)
-            return (self._in_order(items, found), *more)
-
-        return take_in_order
-
-    def _in_order(self, owner: Any, items: list[Any]) -> list[Any]:
+    def _in_order(self, owner: Any) -> list[Any]:
         """The items of a set, in an order that every process puts them in."""
+        items = list(container(type(owner)).__iter__(owner))
         if len(items) < 2:
             return items
         if id(owner) in self._sorting:  # one of its items holds the set
             return [len(items)]
-        if not _changeable(items):
+        if not changeable(items):
             try:
                 return sorted(items)
             except TypeError:  # of several types
@@ -196,7 +227,7 @@ class _Walk:
         )
 
 
-def _changeable(items: list[Any]) -> list[Any]:
+def changeable(items: list[Any]) -> list[Any]:
     """The objects among ``items`` that can change, which are taken apart. What cannot is written
     where it is met, and looked into (a tuple)."""
     found: list[Any] = []

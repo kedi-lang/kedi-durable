@@ -1,0 +1,18 @@
+```
+import time
+def wait(x):
+    time.sleep(0.2 * int(x))
+```
+@add(x: str) -> str:
+  > tool:
+      risk: read_only
+  `wait(x)`
+  `total = total * 2 + int(x)`
+  = done <x>
+> approval: allow
+> use: add
+[total: int] = `0`
+[r] << Call add(3) add(1) add(2)
+[b] << Name a fruit for Oslo, after <r>
+[c: str] = `str(b)`
+= <`(c, total)[1]`>

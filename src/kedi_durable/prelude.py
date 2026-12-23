@@ -54,9 +54,9 @@ from typing import Any
 from . import codec
 from .contents import BUSY, OPAQUE, Look, atom, look
 from .errors import Unrecordable
-from .known import Answer, Known, can_be_named, give_all
+from .known import Answer, Given, Known, can_be_named
 from .naming import around, within
-from .objects import ATOMS, fill, is_definition, is_view, writes_itself
+from .objects import ATOMS, is_definition, is_same_view, writes_itself
 from .reach import GONE, Line, Name, Values
 from .store import RecordedUnit
 
@@ -197,7 +197,7 @@ class Preludes:
         """The values as the records hold them, by their names, for looks at values that hold one:
         what became of that one is a state of its own."""
         names = {
-            id(held.value): (name, held.value)
+            id(held.value): ((0, name, 0), held.value)
             for name, held in reversed(self._held.items())
             if self._value(name) is held.value and _is_named(held.value)
         }
@@ -513,7 +513,7 @@ class Preludes:
             self._held[name].seen(found[name])
         values = {name: self._value(name) for name in said}
         fresh = {
-            ident: ((record, name, number), item)
+            ident: ((record, ("begun", *name), number), item)
             for name, it in begun.items()
             for ident, (number, item) in it.fresh.items()
         }
@@ -611,8 +611,6 @@ class Preludes:
                     )
             if due:
                 self._put({**self._passed(max(s.order for s in due.values())), **due}, key)
-            for unit in units:
-                self._known.forget(unit)
 
     def _found_again(self, key: str) -> Iterator[tuple[codec.Reference, Any]]:
         """The objects that the units around ``key``, which run again, put into the values before
@@ -707,42 +705,19 @@ class Preludes:
         steps = sorted(
             [*passed, *((state.order, state.unit, name, True) for name, state in due.items())]
         )
-        given: dict[int, Any] = {}
-        names: dict[int, Any] = {}
-        lost: list[Any] = []
-        for unit in dict.fromkeys(unit for _, unit, *_ in steps):
-            for module, states in self._known.read(unit).items():
-                mine = [(n[1], last) for _, u, n, last in steps if u == unit and n[0] == module]
-                where: dict[int, None] = {}
-                for name, last in mine:
-                    where |= dict.fromkeys(states.shows.get(name, ()) if last else ())
-                    let_go = dict.fromkeys(states.lost.get(name, ()))
-                    where |= let_go
-                    lost += [states.given[at][0] for at in let_go]
-                refused = give_all((*states.given[at], states.data.get(at)) for at in where)
-                for item in refused:
-                    self._conflict(
-                        f"what {self._label(unit)} left in {self._said((module, mine[0][0]))} "
-                        f"cannot be given to the object that is there ({type(item).__name__})"
-                    )
-                given |= {id(states.given[at][0]): states.given[at][0] for at in where}
-                names |= states.names
-                for name, last in mine:
-                    if last:
-                        self._stand((module, name), states.tops.get(name, GONE))
+        given = self._known.give((unit, name, is_state) for _, unit, name, is_state in steps)
+        for name, value in given.tops.items():
+            self._stand(name, value)
         self._look()
-        self._settle(due, given, names)
-        self._known.let_go(lost)
+        self._settle(due, given)
+        self._known.let_go(given.lost)
 
     def _stand(self, name: Name, value: Any) -> None:
         """The name stands for this object. A tuple that holds the same objects stays the same."""
-        now = self._now.now.get(name, GONE)
-        if now is not value and not (is_view(type(now)) and fill(now, value)):
+        if not is_same_view(self._now.now.get(name, GONE), value):
             _set(self._now.modules, name, value)
 
-    def _settle(
-        self, due: Mapping[Name, _State], given: Mapping[int, Any], names: codec.Named
-    ) -> None:
+    def _settle(self, due: Mapping[Name, _State], given: Given) -> None:
         """The values are as their records say, and no other holds a part of them that is not."""
         for name, state in due.items():
             held = self._as_held(name)
@@ -765,9 +740,9 @@ class Preludes:
                     "it have the object of its earlier run there, and the two would not be one "
                     "object any more"
                 )
-        self._known.show(looks, names)
+        self._known.show(looks, given.names)
         shown = self._known.shown
-        for name in {name for ident in given for name in shown.get(ident, ())} - due.keys():
+        for name in {name for ident in given.names for name in shown.get(ident, ())} - due.keys():
             found = self._look_at(name, tops)
             if found.mark != self._as_held(name).mark:
                 self._conflict(
@@ -775,8 +750,7 @@ class Preludes:
                     f"{self._said(next(iter(due)))}, which got an earlier or a later state: the two "
                     "do not belong together"
                 )
-        replaced = self._known.replaced()
-        for item in replaced.values():
+        for item in given.replaced:
             holders = [
                 name
                 for name, value in self._now.now.items()

@@ -133,7 +133,7 @@ def test_a_preludes_object_and_function_go_by_their_names() -> None:
     log.append("a")
     assert contents([log, first], program, own) == before != contents([log, second], program, own)
     found = look([log], program, own)
-    assert found.stops == {id(log)} and found.parts[1] == ("named", (0, ("main", "LOG"), 0))
+    assert found.stops == {id(log)} and found.parts[1] is None
     inside = look(log, program, own, into=True)
     assert inside.mark != contents(log, program, own) and inside.parts == [["a"]]
     data = codec.dumps([first, second], program, what="x", own=own)

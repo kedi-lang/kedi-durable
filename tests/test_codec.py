@@ -243,35 +243,6 @@ def test_a_value_holds_a_preludes_object_by_its_name() -> None:
         codec.loads(data, runtime)
 
 
-def test_a_record_names_what_the_reader_has_and_holds_what_is_new() -> None:
-    """``known`` objects are only names. One of ``whole`` is there as it was, too, for a reader
-    that has another one like it."""
-    log, kept, new = ["a"], {"n": [1]}, ["new"]
-    value = [log, kept, new, (new, log)]
-    written = codec.write(
-        value,
-        Runtime({}),
-        known=[((0, "log", 0), log)],
-        whole=[((3, "kept", 1), kept)],
-        kinds=[list],
-    )
-    asked: list[Any] = []
-
-    def find(name: Any, kind: type | None) -> Any:
-        asked.append((name, kind))
-        return mine
-
-    mine, theirs = [], {}  # type: ignore[var-annotated]
-    read = codec.read(written.data, Runtime({}), find, lambda name, copy: theirs)
-    assert asked == [((0, "log", 0), list)] and read.copies == [{"n": [1]}]
-    first, second, third, (again, log_again) = read.value
-    assert first is mine and second is theirs and log_again is mine
-    assert third is again == ["new"]
-    assert read.known == [((0, "log", 0), mine)] and read.whole == [((3, "kept", 1), theirs)]
-    # An object has one number for the one who wrote it and for the one who reads it.
-    assert read.numbers[written.numbers()[id(new)][0]] is third
-
-
 def test_what_a_value_holds() -> None:
     log: list[str] = []
     answered: Future[Any] = Future()
