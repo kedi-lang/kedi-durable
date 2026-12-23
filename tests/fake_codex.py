@@ -98,11 +98,12 @@ class AppServer:
         turns = _turns(thread)
         items: list[dict[str, Any]] = []
         turn = {"id": str(uuid.uuid4()), "status": "interrupted", "items": items}
-        turn["prompt"] = params["input"][0]["text"]
+        prompt = turn["prompt"] = params["input"][0]["text"]
         turns.append(turn)
         _save(thread, turns)
         self._send(id=request, result={"turn": turn})
-        harness.log("codex", thread=thread, continued=turn["prompt"].startswith(_CONTINUE))
+        told = re.findall(r"^\d+\. \w+\((.*?)\) (finished|failed|was interrupted)", prompt, re.M)
+        harness.log("codex", thread=thread, continued=prompt.startswith(_CONTINUE), told=told)
         about = {"threadId": thread, "turnId": turn["id"]}
         try:
             self._model(params, turns, about)
@@ -123,7 +124,7 @@ class AppServer:
         text = turns[asked]["prompt"]
         finished = [i["said"] for t in turns[asked:] for i in t["items"] if i.get("said")]
         if os.environ.get("CODEX_SCRIPT"):
-            told = re.findall(r"finished\. It returned:\n(.*)", turn["prompt"])
+            told = re.findall(r"finished\. What it returned:\n(.*)", turn["prompt"])
             finished = [] if os.environ["CODEX_SCRIPT"] == "again" else told
         lacks = False
         for command in text.split()[1:] if text.startswith("Run ") else []:  # Codex's own tool

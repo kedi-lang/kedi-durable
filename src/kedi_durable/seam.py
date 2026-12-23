@@ -98,9 +98,11 @@ def _install_refusals() -> None:
         original(self, *args, **kwargs)
         run = active_run()
         if run is not None and self.command is None:
-            raise DurableError(
-                "a package adapter with a Python adapter class is not durable yet: durable run "
-                f"{run.run_id!r} supports a package's JSON-RPC bridge"
+            raise run.stop(
+                DurableError(
+                    "a package adapter with a Python adapter class is not durable yet: durable run "
+                    f"{run.run_id!r} supports a package's JSON-RPC bridge"
+                )
             )
 
     __init__.__wrapped__ = original  # type: ignore[attr-defined]

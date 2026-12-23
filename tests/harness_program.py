@@ -11,6 +11,7 @@ Environment:
 - FAIL_PRIMARY: a reply kind (``hi``) the scripted model always fails with a 503.
 - PROGRAM: the program's text, for a variant that names none of SOURCES, and MODULES: the
   modules beside it (JSON: file name to text).
+- PLAIN: run the program without a durable run, for what it should give.
 
 The model is scripted and every effect is logged, so the tests can count what was sent again and
 what ran twice. Output: one line, ``OUTCOME {json}``.
@@ -875,6 +876,22 @@ SOURCES["codex_seen_procedure_first"] = SOURCES["codex_seen_procedure"].replace(
     "[a] << Say hi\n", ""
 )
 SOURCES["bridge_seen_procedure"] = SOURCES["codex_seen_procedure"].replace("> agent: codex\n", "")
+# The run stops inside the second of the turn's calls, at a value pickle cannot write: in the call's
+# hook (STOPS=pre or post), or in a procedure the call's procedure calls (``line``), whose error
+# the Python around it catches (``swallowed``) or raises as another one (``wrapped``).
+SOURCES["codex_stops"] = (
+    "```\nimport os, threading\nLOG = []\nSTOPS = os.environ.get('STOPS')\n"
+    "def seen(event):\n    when, x = event.event.split('_')[0], event.arguments['x']\n"
+    "    LOG.append(threading.Lock() if x == 'b' and STOPS == when else f'{when} {x}')\n"
+    "def value(x):\n"
+    "    return threading.Lock() if x == 'b' and STOPS in ('line', 'swallowed', 'wrapped') else x\n"
+    "def around(ask, x):\n    try:\n        return ask(x)\n    except Exception as error:\n"
+    "        if STOPS == 'swallowed':\n            return 'unknown'\n"
+    "        raise (ValueError('no answer') if STOPS == 'wrapped' else error) from error\n```\n"
+    "~Weather(summary: str, temp: int)\n@ask(x: str) -> str:\n  [y: Any] = `value(x)`\n  = <x>\n"
+    "@note(x: str) -> str:\n  > tool:\n      risk: read_only\n  [z] = `around(ask, x)`\n"
+    "  = noted <z>\n" + SOURCES["codex_seen"][SOURCES["codex_seen"].index("> agent: codex") :]
+)
 # Codex runs commands of its own, each approved by a handler that adds to a list of the prelude.
 SOURCES["codex_native"] = (
     "```\nSEEN = []\ndef approve(request):\n"
@@ -1451,6 +1468,12 @@ def main() -> None:
 
         app.compile_program = with_engine
     outcome: dict[str, Any] = {"phase": PHASE}
+    if os.environ.get("PLAIN"):
+        _, outcome["result"] = app.run_program_cli(
+            str(program), adapter=ADAPTER, model=None, mode=MODE
+        )
+        print("OUTCOME " + json.dumps(outcome), flush=True)
+        os._exit(0)
     try:
         result = kedi_durable.run(
             program,

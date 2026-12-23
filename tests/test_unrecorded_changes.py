@@ -79,3 +79,21 @@ def test_an_answer_a_line_changes_is_changed_again(harness: Harness, adapter: st
     assert crashed.returncode == 17, crashed.outcome
     resumed = harness.run(adapter, "line_changes_answer", PHASE="resume")
     assert resumed.outcome.get("result") == "sunny! / fig-Oslo-resume", resumed.outcome
+
+
+@pytest.mark.parametrize("last", ["[b] << Name a fruit for Oslo\n= <v> / <b>\n", "= <v>\n"])
+def test_a_program_that_catches_what_stops_the_run_does_not_go_on(
+    harness: Harness, last: str
+) -> None:
+    """The line's ``try`` turned the error that stopped the run into an answer of its own. The
+    line was recorded with that, and the next start ended with it as if nothing had happened; a
+    program with nothing after the line ended so at once."""
+    program = (
+        "```\nimport threading\ndef value(x):\n    return threading.Lock()\n"
+        "def safe(ask):\n    try:\n        return ask('a')\n    except Exception:\n"
+        "        return 'unknown'\n```\n"
+        "@ask(x: str) -> str:\n  [y: Any] = `value(x)`\n  = <x>\n[v] = `safe(ask)`\n" + last
+    )
+    for phase in ("run", "resume", "again"):
+        stopped = harness.run("pydantic", "text", PHASE=phase, MODE="direct", PROGRAM=program)
+        assert "Unrecordable" in stopped.outcome.get("error", ""), stopped.outcome

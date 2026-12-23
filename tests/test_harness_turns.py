@@ -261,6 +261,22 @@ def test_a_run_that_stops_inside_a_codex_turn_ends_the_turn_there(
     assert (again.outcome.get("result"), again.outcome.get("live")) == (result, 0), again.outcome
 
 
+@pytest.mark.parametrize("stops", ["pre", "post", "line", "swallowed", "wrapped"])
+def test_the_call_a_run_stopped_in_is_told_as_interrupted(harness: Harness, stops: str) -> None:
+    """The call the run stopped in has no result, whatever its code made of the run's error: it is
+    not recorded, and Codex is never told that error as the call's answer."""
+    env = {"MODE": "agent", "CODEX_SCRIPT": "1"}
+    interrupted = [['{"x": "a"}', "finished"], ['{"x": "b"}', "was interrupted"]]
+    for phase, told in (("run", []), ("resume", interrupted), ("second", interrupted)):
+        stopped = harness.run("codex", "codex_stops", PHASE=phase, STOPS=stops, **env)
+        assert "Unrecordable" in stopped.outcome.get("error", ""), stopped.outcome
+        assert harness.events(phase, "codex")[-1]["told"] == told
+    last = harness.run("codex", "codex_stops", PHASE="last", **env)
+    log = [f"{when} {word}" for word in "ab" for when in ("pre", "post")]
+    result = f"{json.dumps(log, separators=(',', ':'))} / fig-Oslo-last"
+    assert last.outcome.get("result") == result, last.outcome
+
+
 def test_a_run_that_stops_in_an_approval_of_codexs_own_tool_ends_the_turn_there(
     harness: Harness,
 ) -> None:

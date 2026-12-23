@@ -43,7 +43,7 @@ import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
@@ -124,9 +124,9 @@ class DurableRun:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _seq: int = 0
     _live_from: int | None = None  # lenient: records from this seq on are not replayed
-    _write_failure: BaseException | None = None
     _queued: Future[None] | None = None  # the last record nothing waits for
-    _stopped: DurableError | None = None  # why a strict run stopped; no unit runs after it
+    _stopped: DurableError | None = None  # why the run stopped; no unit runs after it
+    _stopped_in: set[str] = field(default_factory=set)  # the units whose code was told of that
     _turns: list[Callable[[], None]] = field(default_factory=list)  # what ends each open turn
     _parents: set[str] = field(default_factory=set)  # keys of units that have units inside
     _met: set[str] = field(default_factory=set)  # cut calls that met the interrupted-tool policy
@@ -196,13 +196,14 @@ class DurableRun:
             effectful = kind == "tool"
         if call_id is not None:
             key = f"{kind}:{site}:{call_id}"
-            with self._lock:
-                if key in self._settled_keys:
-                    raise DuplicateUnit(
+            if key in self._settled_keys:
+                raise self.stop(
+                    DuplicateUnit(
                         f"{label} reuses the call id {call_id!r} of an earlier tool call in this "
                         "run at the same Kedi statement, so its recorded result would be replayed "
                         "for a different call"
                     )
+                )
             return Unit(
                 kind,
                 key,
@@ -216,15 +217,19 @@ class DurableRun:
             )
         slot = (kind, site)
         with self._lock:
-            if self._in_flight.get(slot):
-                raise ConcurrentRepeat(
+            repeated = bool(self._in_flight.get(slot))
+            if not repeated:
+                n = self._occurrences.get(slot, 0)
+                self._occurrences[slot] = n + 1
+                self._in_flight[slot] = 1
+        if repeated:
+            raise self.stop(
+                ConcurrentRepeat(
                     f"{label} runs at the same time as another {kind} unit from the same Kedi "
                     f"statement ({site or 'top level'}). A durable run cannot tell them apart "
                     "on resume; run them one after another."
                 )
-            n = self._occurrences.get(slot, 0)
-            self._occurrences[slot] = n + 1
-            self._in_flight[slot] = 1
+            )
         return Unit(
             kind,
             f"{kind}:{site}#{n}",
@@ -255,7 +260,7 @@ class DurableRun:
         """A tool unit under a key its caller chose (a harness turn's call, named by its tool,
         arguments and occurrence in the turn; or such a call replayed out of that order)."""
         if key in self._settled_keys:
-            raise DuplicateUnit(f"{label} was named twice in this attempt ({key})")
+            raise self.stop(DuplicateUnit(f"{label} was named twice in this attempt ({key})"))
         return Unit(
             "tool",
             key,
@@ -292,20 +297,19 @@ class DurableRun:
         attempt learned what its agent calls it: its start holds the name."""
         return self.recorded[unit.key].payload if self.started_before(unit) else None
 
-    def works(self, unit: Unit, work: str | None) -> Future[None]:
+    async def works(self, unit: Unit, work: str | None) -> None:
         """The turn's agent named its work, or (None) lost it."""
         with self._lock:
             record = replace(self.recorded[unit.key], payload=work)
             self.recorded[unit.key] = record
-            return self.journal.put_unit(self.run_id, unit.key, record)
+            named = self.journal.put_unit(self.run_id, unit.key, record)
+        await self._akept(named)
 
     def _before(self, unit: Unit) -> RecordedUnit | None:
         """The recorded payload to replay, or None to run the unit live (after any warnings)."""
-        self.raise_write_failure()
-        if self._stopped is not None:
-            # Units that run in parallel with the one that stopped the run, or were built from
-            # it through a replayed unit, neither run nor replay.
-            raise self._stopped
+        # Units that run in parallel with the one that stopped the run, or were built from it
+        # through a replayed unit, neither run nor replay.
+        self._raise_if_stopped()
         record = self.recorded.get(unit.key)
         if record is None or _only_failed(record):
             self._ends_replay(unit, None)
@@ -420,8 +424,7 @@ class DurableRun:
         """Let a call that needs an approval say so. It is no unit yet: what decides it (its
         hooks) replays, and the call itself is looked up once it is approved. One that needs none
         now has run: the program is another one, which only a lenient run goes on with."""
-        if self._stopped is not None:
-            raise self._stopped
+        self._raise_if_stopped()
         token = _current_unit.set(unit)
         try:
             payload = await call()
@@ -442,7 +445,7 @@ class DurableRun:
                 flush=True,
             )
         self._taint(self.recorded[f"wait:{unit.key}"])
-        await asyncio.wrap_future(self._record(unit, "done", payload))
+        await self._akept(self._record(unit, "done", payload))
         self.counts.live += 1
         return payload
 
@@ -649,22 +652,35 @@ class DurableRun:
         with self._lock:
             self.recorded.pop(unit.key, None)
 
-    def _flushed(self) -> Future[None] | None:
-        """The last queued record, if it is not on disk yet: the journal commits in order, so
-        once it is, every earlier record is too."""
-        queued = self._queued
-        return None if queued is None or queued.done() else queued
+    def _kept(self, record: Future[None]) -> None:
+        """Wait until the journal has the record, and so every earlier one: it commits in order.
+        One it cannot write (a full disk) stops the run: a later record would replay without it."""
+        error = record.exception()
+        if error is not None:
+            lost = f"the journal could not record a unit of run {self.run_id!r}: {error}"
+            raise self.stop(DurableError(lost)) from error
 
-    def _noted(self, future: Future[None]) -> None:
-        error = future.exception()
-        if error is not None and self._write_failure is None:
-            self._write_failure = error
+    async def _akept(self, record: Future[None]) -> None:
+        if not record.done():
+            # Shielded: a task that is cancelled while it waits here did its work, and the states
+            # that later records hold have it. So its own record must reach the journal too.
+            with suppress(Exception):
+                await asyncio.shield(asyncio.wrap_future(record))
+        self._kept(record)
+
+    def _noted(self, record: Future[None]) -> None:
+        with suppress(DurableError):
+            self._kept(record)
 
     def stop(self, error: DurableError) -> DurableError:
-        """Stop the run: no unit runs or replays after this one, and the open turns end."""
+        """Stop the run: no unit runs or replays after this one, and the open turns end. Returns
+        the error to raise, here: a unit this code runs in is not recorded."""
+        inside = _current_unit.get()
         with self._lock:
             if self._stopped is None:
                 self._stopped = error
+            if inside is not None:
+                self._stopped_in.add(inside.key)
             turns = list(self._turns)
         for end in turns:
             end()
@@ -684,24 +700,31 @@ class DurableRun:
             with self._lock:
                 self._turns.remove(end)
 
+    def _raise_if_stopped(self) -> None:
+        if self._stopped is not None:
+            raise self.stop(self._stopped)
+
+    def ended(self) -> None:
+        """The program came to its end. What nothing waited for is on disk, or the run stops here;
+        one that stopped before did not end, though the program caught that error."""
+        if self._queued is not None:
+            self._kept(self._queued)
+        self._raise_if_stopped()
+
     def _raise_swallowed_stop(self, unit: Unit) -> None:
-        """A harness turn that ends after the run stopped, however it does, is not recorded: its
-        answer is not what the run would have given. Other units that finish then are recorded:
-        they did their work."""
-        if unit.kind == "turn" and self._stopped is not None:
+        """Code that was told the run stopped can catch that and go on (a ``try`` around a call of
+        a Kedi procedure), and so can a harness's model. What it makes of it is not what the run
+        would have given: a unit the run stopped in is not recorded, however it ends, nor is a
+        turn that ends after a stop. Other units that finish then are: they did their work."""
+        if self._stopped is None:
+            return
+        told = [key for key in list(self._stopped_in) if key == unit.key or within(key, unit.key)]
+        if told or unit.kind == "turn":
             raise self._stopped
 
     @property
     def stopped(self) -> DurableError | None:
         return self._stopped
-
-    def raise_write_failure(self) -> None:
-        """Stop the run if a record that nothing waited for did not reach the journal: later
-        records would replay without it."""
-        if self._write_failure is not None:
-            raise DurableError(
-                f"the journal could not record a unit of run {self.run_id!r}: {self._write_failure}"
-            ) from self._write_failure
 
     def _start_waits(self, unit: Unit) -> bool:
         return not unit.batched or self.interrupted_tools == "ask"
@@ -742,22 +765,20 @@ class DurableRun:
                 self._replayed(unit)
                 failed = False
                 return replay.payload
-            if not unit.batched:
-                queued = self._flushed()
-                if queued is not None:
-                    await asyncio.wrap_future(queued)
-                self.raise_write_failure()
+            if not unit.batched and self._queued is not None:
+                await self._akept(self._queued)
+                self._raise_if_stopped()
             self._begins(unit)
             if unit.effectful:
                 started = self._record(unit, "started", self.work(unit))
                 if self._start_waits(unit):
-                    await asyncio.wrap_future(started)
+                    await self._akept(started)
             token = _current_unit.set(unit)
             try:
                 payload = await call()
                 self._raise_swallowed_stop(unit)
             except waits:
-                await asyncio.wrap_future(self._waits(unit))
+                await self._akept(self._waits(unit))
                 raise
             except Exception as error:
                 # The unit failed and its failure reaches the program, so its outcome is known.
@@ -770,13 +791,13 @@ class DurableRun:
                     self._raise_swallowed_stop(unit)
                     settled = self._failed(unit, error, failure)
                     if not unit.batched:
-                        await asyncio.wrap_future(settled)
+                        await self._akept(settled)
                 raise
             finally:
                 _current_unit.reset(token)
             done = self._record(unit, "done", payload)
             if not unit.batched:
-                await asyncio.wrap_future(done)
+                await self._akept(done)
             self.counts.live += 1
             failed = False
             return payload
@@ -813,16 +834,14 @@ class DurableRun:
                 self._replayed(unit)
                 failed = False
                 return replay.payload
-            if not unit.batched:
-                queued = self._flushed()
-                if queued is not None:
-                    queued.result()
-                self.raise_write_failure()
+            if not unit.batched and self._queued is not None:
+                self._kept(self._queued)
+                self._raise_if_stopped()
             self._begins(unit)
             if unit.effectful:
                 started = self._record(unit, "started", None)
                 if self._start_waits(unit):
-                    started.result()
+                    self._kept(started)
             token = _current_unit.set(unit)
             try:
                 payload = call()
@@ -832,13 +851,13 @@ class DurableRun:
                     self._raise_swallowed_stop(unit)
                     settled = self._failed(unit, error, failure)
                     if not unit.batched:
-                        settled.result()
+                        self._kept(settled)
                 raise
             finally:
                 _current_unit.reset(token)
             done = self._record(unit, "done", payload)
             if not unit.batched:
-                done.result()
+                self._kept(done)
             self.counts.live += 1
             failed = False
             return payload

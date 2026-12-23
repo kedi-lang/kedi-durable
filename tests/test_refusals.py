@@ -155,13 +155,13 @@ def test_a_package_adapter_with_a_python_class_refuses_to_start_inside_a_durable
             seam.deactivate(durable)
 
 
-def test_a_direct_mode_tool_call_is_refused_at_the_hook() -> None:
+def test_a_direct_mode_tool_call_is_refused_at_the_hook(tmp_path: Path) -> None:
     from types import SimpleNamespace
 
+    from kedi_durable.engine import DurableRun
     from kedi_durable.hooks import DurableHook
+    from kedi_durable.store import Journal
 
-    durable = SimpleNamespace(name=lambda *a, **k: None)
-    hook = DurableHook(lambda: durable)  # type: ignore[arg-type,return-value]
     call = SimpleNamespace(
         mode="direct",
         name="get_weather",
@@ -171,8 +171,12 @@ def test_a_direct_mode_tool_call_is_refused_at_the_hook() -> None:
         call_id=None,
         risk="read_only",
     )
-    with pytest.raises(DurableError, match="direct-mode @ call to get_weather"):
-        hook.tool_call_sync(call, lambda: None)
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        _, recorded = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
+        run = DurableRun(journal, "r", recorded, lambda: "site")
+        with pytest.raises(DurableError, match="direct-mode @ call to get_weather"):
+            DurableHook(lambda: run).tool_call_sync(call, lambda: None)
+        assert run.stopped is not None
 
 
 def test_a_resume_with_other_package_versions_stops_unless_lenient(

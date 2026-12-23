@@ -370,12 +370,14 @@ def _request_digest(request: Any) -> str:
     return digest_of({"model": request.model, **asks(request.payload)})
 
 
-def _site(frames: Any) -> str:
+def _site(run: DurableRun, frames: Any) -> str:
     site = call_path(frames)
     if not site:
-        raise DurableError(
-            "a request arrived with no Kedi call path, so it cannot be named for resume; "
-            "durable runs cover requests made while a program runs"
+        raise run.stop(
+            DurableError(
+                "a request arrived with no Kedi call path, so it cannot be named for resume; "
+                "durable runs cover requests made while a program runs"
+            )
         )
     return site
 
@@ -445,15 +447,17 @@ class DurableHook:
 
     def _model_unit(self, run: DurableRun, request: Any) -> tuple[Any, Any]:
         if request.streamed:
-            raise streamed_refusal()
+            raise run.stop(streamed_refusal())
         if request.mode == "decision":
-            raise DurableError(
-                "a decision model's request (decide) is not durable yet; "
-                "run the program without durability"
+            raise run.stop(
+                DurableError(
+                    "a decision model's request (decide) is not durable yet; "
+                    "run the program without durability"
+                )
             )
         _, encode, decode = _MODEL_CODECS[(request.adapter, request.mode)]
         unit = run.name(
-            "model", _request_digest(request), "a model request", site=_site(request.frames)
+            "model", _request_digest(request), "a model request", site=_site(run, request.frames)
         )
         return unit, (encode, decode)
 
@@ -571,9 +575,11 @@ class DurableHook:
 
     def _tool_unit(self, run: DurableRun, call: Any) -> Any:
         if call.mode == "direct":
-            raise DurableError(
-                f"the direct-mode @ call to {call.name} is not durable yet: its result would "
-                "replay without its type; run the program without durability"
+            raise run.stop(
+                DurableError(
+                    f"the direct-mode @ call to {call.name} is not durable yet: its result would "
+                    "replay without its type; run the program without durability"
+                )
             )
         if call.name == "execute_code" and call.risk is None:
             # Kedi's code mode tool (a scoped tool of that name has a risk). A cell's variables
@@ -590,7 +596,7 @@ class DurableHook:
             digest_of({"tool": call.name, "args": args}),
             _tool_label(call.name, args),
             call_id=call.call_id,
-            site=_site(call.frames),
+            site=_site(run, call.frames),
             risk=call.risk,
             reentrant=call.procedure,
             code=() if call.procedure else call.fn,
@@ -683,7 +689,7 @@ class DurableHook:
     def _approval_unit(self, run: DurableRun, call: Any) -> Any:
         """An approval is named by the tool call it is about, and counted there: several
         policies, or a second approval after an edit that raised the risk, ask in turn."""
-        site = _site(call.frames)
+        site = _site(run, call.frames)
         about = _call_around(site)
         if about is None and call.call_id is not None:
             outer = current_unit()
@@ -751,7 +757,7 @@ class DurableHook:
     def _hook_unit(self, run: DurableRun, event: Any) -> Any:
         """A hook event is named by its event and, for a tool's event, the tool call; its digest
         is what the handlers read that does not change between attempts."""
-        site = _site(event.frames)
+        site = _site(run, event.frames)
         call = event.call_id if _call_around(site) is None else None
         site = f"{site}:{event.event}" if call is None else f"{site}:{event.event}:{call}"
         return run.name(
@@ -809,7 +815,7 @@ class DurableHook:
             "turn",
             digest_of(subject),
             f"{turn.adapter} turn",
-            site=_site(turn.frames),
+            site=_site(run, turn.frames),
             effectful=True,
             code=(),
         )
@@ -831,7 +837,7 @@ class DurableHook:
                         sent = run_turn(interrupted, name, run.work(unit))
                         live.append(await _until_stopped(run, turn.notes, sent))
                     except _durability()._LostWork:
-                        await asyncio.wrap_future(run.works(unit, None))
+                        await run.works(unit, None)
                         run.interrupted(unit)
                         sent = run_turn(interrupted, name, None)
                         live.append(await _until_stopped(run, turn.notes, sent))
@@ -858,7 +864,7 @@ class DurableHook:
         that dies from here on, or loses sight of the work, follows it when it is resumed."""
         run = self._active()
         if run is not None:
-            await asyncio.wrap_future(run.works(self._turns[id(notes)].unit, notes.work))
+            await run.works(self._turns[id(notes)].unit, notes.work)
 
     def harness_turn_sync(self, turn: Any, run_turn: Any) -> Any:
         run = self._active()
@@ -968,7 +974,7 @@ class DurableHook:
             record.label,
             reentrant=data["procedure"],
             failed=record.status == "failed",
-            site=_site(turn.frames),
+            site=_site(run, turn.frames),
             code=() if data["procedure"] else None,
         )
         return unit, data
@@ -1065,7 +1071,7 @@ class DurableHook:
             label,
             risk=call.risk,
             reentrant=call.procedure,
-            site=_site(state.turn.frames),
+            site=_site(run, state.turn.frames),
             code=() if call.procedure else call.fn,
         )
         record = {
@@ -1181,7 +1187,7 @@ class DurableHook:
             "python",
             digest_of({"kind": python.kind, "code": python.code}),
             _python_label(python),
-            site=_site(python.frames),
+            site=_site(run, python.frames),
             effectful=True,
             batched=True,
         )

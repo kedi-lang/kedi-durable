@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import itertools
 import threading
+from concurrent.futures import Future
+from contextvars import Context
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -260,6 +265,38 @@ def test_a_strict_divergence_stops_every_later_unit(journal: Journal) -> None:
         resumed.run(resumed.name("model", "d2", "request b", site="b"), lambda: "x")
 
 
+def test_a_unit_the_run_stopped_in_is_not_recorded_however_its_code_goes_on(
+    journal: Journal,
+) -> None:
+    """The program's Python can catch the error that stops the run, and go on: what it returns or
+    raises then is made of that error, and a later start would replay it. A unit that ran beside
+    did its work, and is recorded."""
+    run = make_run(journal)
+
+    def swallows() -> str:
+        with contextlib.suppress(DurableError):
+            raise run.stop(DurableError("cannot be recorded"))
+        return "unknown"
+
+    def wraps() -> str:
+        with pytest.raises(DurableError, match="cannot be recorded"):
+            Context().run(run.run, line, swallows)  # in another thread, say
+        inner = run.name("model", "d", "a request")
+        try:
+            return run.run(inner, lambda: "never asked")
+        except DurableError as error:
+            raise ValueError("no answer") from error
+
+    def beside() -> str:
+        with pytest.raises(DurableError, match="cannot be recorded"):
+            Context().run(run.run, outer, wraps)
+        return "its work"
+
+    line, outer, other = (run.name("python", "d", site, site=site) for site in ("a", "b", "c"))
+    assert run.run(other, beside) == "its work"
+    assert list(journal.units("r")) == [other.key]
+
+
 def test_python_records_reach_the_disk_before_the_next_request_is_sent(journal: Journal) -> None:
     run = make_run(journal)
     python = run.name("python", "dp", "Python at line 1", site="p", effectful=True, batched=True)
@@ -289,25 +326,76 @@ def test_a_python_start_is_on_disk_before_it_runs_under_ask(journal: Journal) ->
     assert seen == ["started"]
 
 
-def test_a_record_nothing_waited_for_that_failed_stops_the_run(journal: Journal) -> None:
-    from concurrent.futures import Future
+def cannot_write(journal: Journal, monkeypatch: pytest.MonkeyPatch, nth: int = 1) -> None:
+    """The journal's ``nth`` record from here on does not reach the disk; the others do."""
+    written = itertools.count(1)
 
-    from kedi_durable.engine import DurableError
+    def put_unit(*args: Any) -> Future[None]:
+        if next(written) != nth:
+            return Journal.put_unit(journal, *args)
+        lost: Future[None] = Future()
+        lost.set_exception(OSError("disk full"))
+        return lost
 
+    monkeypatch.setattr(journal, "put_unit", put_unit)
+
+
+def test_a_record_nothing_waited_for_that_failed_stops_the_run(
+    journal: Journal, monkeypatch: pytest.MonkeyPatch
+) -> None:
     run = make_run(journal)
-
-    def fail(*args: object) -> Future[None]:
-        future: Future[None] = Future()
-        future.set_exception(OSError("disk full"))
-        return future
-
-    journal.put_unit = fail  # type: ignore[method-assign]
-    run.run(
-        run.name("python", "dp", "Python at line 1", site="p", effectful=True, batched=True),
-        lambda: b"v",
-    )
+    cannot_write(journal, monkeypatch)
+    run.run(run.name("python", "dp", "Python", site="p", batched=True), lambda: b"v")
     with pytest.raises(DurableError, match="disk full"):
         run.run(run.name("model", "dm", "a request", site="m"), lambda: "answer")
+    with pytest.raises(DurableError, match="disk full"):
+        run.ended()
+
+
+def test_a_record_that_failed_stops_the_run_though_the_program_goes_on(
+    journal: Journal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The disk was full for a moment: the error of the request reached the program's ``try``, and
+    the line around it was recorded with what that made of it."""
+    run = make_run(journal)
+    cannot_write(journal, monkeypatch)
+    inner, line = run.name("model", "dm", "a request", site="m"), run.name("python", "dp", "Python")
+
+    def swallows() -> str:
+        with contextlib.suppress(Exception):
+            return run.run(inner, lambda: "answer")
+        return "unknown"
+
+    with pytest.raises(DurableError, match="disk full"):
+        run.run(line, swallows)
+    assert journal.units("r") == {}
+    with pytest.raises(DurableError, match="disk full"):
+        run.ended()
+
+
+def test_a_call_cancelled_while_it_is_recorded_is_recorded(journal: Journal) -> None:
+    """The call did its work, and what later records hold of the preludes' values has it. Its
+    record was dropped when the task that waited for it was cancelled, so a resume did it again."""
+    run = make_run(journal)
+    unit = run.name("tool", "d", "t()", call_id="c")
+    busy, free = threading.Event(), threading.Event()
+
+    async def call() -> str:
+        journal.submit(lambda db: (busy.set(), free.wait(10)))
+        await asyncio.to_thread(busy.wait, 10)  # the journal is busy when the call ends
+        return "done"
+
+    async def cancelled() -> None:
+        task = asyncio.create_task(run.arun(unit, call))
+        while (record := run.recorded.get(unit.key)) is None or record.status != "done":
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        free.set()
+
+    asyncio.run(cancelled())
+    assert journal.units("r")[unit.key].status == "done"
 
 
 def test_a_unit_inside_another_is_named_under_it(journal: Journal) -> None:
@@ -335,7 +423,7 @@ def test_a_finished_tool_with_units_inside_runs_again_and_they_replay(journal: J
         return b"done"
 
     first.run(first.name("tool", "dt", "tool t()", call_id="c1", site="s", reentrant=True), tool)
-    first._flushed() and first._flushed().result()
+    first.ended()
     resumed = make_run(journal)
     ran: list[bytes] = []
 

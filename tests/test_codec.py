@@ -339,7 +339,7 @@ def test_a_change_replayed_onto_another_state_stops_the_run(tmp_path: Any) -> No
         hook = DurableHook(lambda: first)
         bindings: dict[str, Any] = {"out": []}
         hook.python(FakePython(bindings, "out.append(1)", first), lambda: bindings["out"].append(1))
-        first._flushed() and first._flushed().result()
+        first.ended()
         _, recorded = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
         resumed = DurableRun(journal, "r", recorded, lambda: "s")
         hook = DurableHook(lambda: resumed)
@@ -374,7 +374,7 @@ def test_an_assignment_replayed_over_another_value_stops_the_run(tmp_path: Any) 
             bindings.update(n=1, out=["a", "b"])
 
         hook.python(FakePython(bindings, "n = n + 1; out = out + ['b']", first), assign)
-        first._flushed() and first._flushed().result()
+        first.ended()
         for other in ({"n": 5, "out": ["a"]}, {"n": 0, "out": ["z"]}, {"out": ["a"]}):
             resumed = claim(journal)
             hook = DurableHook(lambda resumed=resumed: resumed)

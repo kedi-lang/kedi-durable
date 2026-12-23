@@ -218,7 +218,7 @@ def _recorded(store: Journal, durable: DurableRun, program: Callable[[], str]) -
     status, result, error = "failed", None, None
     try:
         result = program()
-        durable.raise_write_failure()
+        durable.ended()
         status = "finished"
         return result
     except Exception as exc:

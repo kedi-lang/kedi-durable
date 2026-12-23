@@ -141,8 +141,8 @@ refused, so use a new journal file.
     runs again under the interrupted-tool policy (a live check saw Codex make it again). A Codex turn sent as written (a first turn on a new thread, or one
     that never reached its thread) is matched as a bridge's.
   - A stop raised inside a call (`UnknownOutcome` under `ask`, an artifact that cannot be kept)
-    stops the run even when the harness hands it to its model as the tool's error: the turn
-    that ends after it is not recorded.
+    ends the turn there: the harness gets no answer to that call, and neither the call nor the
+    turn is recorded. For the next start that call was cut.
   - A bridge's turn is sent again from its start: its calls arrive again and replay. One that
     failed is tried again (what a procedure finished in it replays).
   - When the turn ends, a finished call the harness did not make again (a model that chose
@@ -333,6 +333,10 @@ An example. The artifact is made at 10:00 and the power goes at 10:20.
     replays when the first model is asked again. If Kedi had to adapt the request for the
     fallback, the two differ and the resume stops. This is tested on Pydantic AI; on LangChain
     the same rule is in place and has no test yet.
+- **The program catches the error of a stop** (a `try` around a call of a Kedi procedure): the run
+  stops all the same. No unit starts or replays after it, the units the error went through are not
+  recorded, and the run does not end as finished. A journal that cannot be written (a full disk)
+  stops the run in the same way.
 - **A tool or Python started and never finished:** its outcome is unknown.
   - `interrupted_tools="rerun"` (the default) runs it again with a warning. A tool that needs an
     approval is asked about again (see Approvals above).
