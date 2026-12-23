@@ -17,8 +17,8 @@ from dataclasses import dataclass
 from math import inf
 from typing import Any, Protocol
 
-Target = tuple[Any, ...]
-"""A value: ``("prelude", <the prelude's id>, <name>)`` or ``("object", <the object's id>)``."""
+Target = tuple[str, int]
+"""A value: ``("object", <its id>)``."""
 
 
 @dataclass(eq=False)
@@ -51,8 +51,6 @@ class Writes:
         self._moment = 0
         self._windows = 0
         self._writes: list[Write] = []
-        self._running = 0
-        self._last_end = 0
 
     def moment(self) -> int:
         with self._lock:
@@ -63,22 +61,19 @@ class Writes:
         return self._moment
 
     @contextmanager
-    def line(self, inside: tuple[Any, ...], *values: _Values) -> Iterator[None]:
+    def line(self, inside: tuple[Any, ...], values: _Values) -> Iterator[None]:
         """While a line runs, or its record is done again: ``values`` are those it can change."""
-        found = {target: value for part in values for target, value in part.found().items()}
+        found = values.found()
         with self._lock:
             now = self._next()
             writes = [Write(target, *value, now, inside) for target, value in found.items()]
             self._writes += writes
-            self._running += 1
         try:
             yield
         finally:
             ended = self.moment()  # a change after it is not surely in the line's record
-            left = {target: mark for part in values for target, mark in part.left().items()}
+            left = values.left()
             with self._lock:
-                self._last_end = ended
-                self._running -= 1
                 for write in writes:
                     write.left = left[write.target]
                     write.ended = ended
@@ -107,8 +102,3 @@ class Writes:
                 if write.target == target and write.ended > since and write.began < until
             ]
         return sorted(found, key=lambda write: write.began)
-
-    def line_ran(self, since: float) -> bool:
-        """Whether a line ran after ``since``: it may have given the prelude a new name."""
-        with self._lock:
-            return self._running > 0 or self._last_end > since

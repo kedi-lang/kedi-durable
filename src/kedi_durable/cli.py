@@ -16,7 +16,7 @@ from typing import Any
 
 import click
 
-from .engine import DurableError
+from .errors import DurableError
 from .runner import DEFAULT_JOURNAL, run
 from .store import Journal, JournalError, RunInfo
 

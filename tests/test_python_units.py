@@ -261,35 +261,6 @@ def test_a_value_a_procedures_line_cannot_record_stops_the_run(
     assert "a durable run cannot record" in stopped.outcome.get("error", ""), stopped.outcome
 
 
-@pytest.mark.parametrize(
-    ("adapter", "variant"),
-    [
-        ("pydantic", "prelude_tool"),
-        ("langchain", "prelude_tool"),
-        ("jsonrpc", "prelude_tool_bridge"),
-        ("jsonrpc", "prelude_tool_fails_bridge"),
-        ("pydantic", "prelude_hook"),
-        ("langchain", "prelude_hook"),
-        ("pydantic", "prelude_approval"),
-        ("langchain", "prelude_approval"),
-    ],
-)
-def test_a_tool_or_a_handler_that_changes_the_prelude_stops_the_run(
-    harness: Harness, adapter: str, variant: str
-) -> None:
-    """What a tool, a hook's handler or an approval handler does to a prelude value is in no
-    record: its unit replays from its result, and the prelude makes the value again. A resume
-    went on with that value and no error (``[]`` for ``["a"]``), also after a tool that changed
-    it and then failed inside a harness turn. Until the change is recorded, the run stops when
-    it is made, and so does every attempt after."""
-    name = {"prelude_hook": "'LOG'", "prelude_approval": "'ASKED'"}.get(variant, "'NOTES'")
-    for phase in ("run", "resume"):
-        stopped = harness.run(adapter, variant, MODE="agent", PHASE=phase)
-        error = stopped.outcome.get("error", "")
-        assert "does not record that yet" in error, stopped.outcome
-        assert name in error, stopped.outcome
-
-
 @pytest.mark.parametrize("adapter", ADAPTERS)
 def test_a_tool_that_only_reads_the_prelude_runs_and_resumes(
     harness: Harness, adapter: str

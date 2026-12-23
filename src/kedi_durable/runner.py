@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Any, cast
 
 from ._version import __version__
-from .engine import DivergenceMode, DurableError, DurableRun, InterruptedTools, UnitCounts
+from .engine import DivergenceMode, DurableRun, InterruptedTools, UnitCounts
+from .errors import DurableError
 from .inventories import Inventories, run_directory
 from .naming import digest_of, program_digest
 from .seam import activate, attach, deactivate, detach, install

@@ -21,7 +21,8 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-from .engine import DurableError, DurableRun
+from .engine import DurableRun
+from .errors import DurableError
 
 _lock = threading.Lock()
 _installed = False

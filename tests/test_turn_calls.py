@@ -52,6 +52,7 @@ class Call:
     call_id: str | None = None
     risk: str | None = "mutating"
     procedure: bool = True
+    fn: Any = None
 
 
 class World:

@@ -1,0 +1,234 @@
+"""What code can reach of the values the preludes define.
+
+A Python line, a tool or a handler changes a value through a name in its code, or through an
+object it holds: a function's globals, its closure and defaults, the object of a bound method, what
+an instance keeps, the methods of its class. :class:`Values` follows all of these from the code on.
+
+The answer is generous: a name counts for whatever it stands for, also where the code only reads
+it, and code that names ``globals``, ``eval`` or ``exec`` reaches everything. What it misses is a
+value that only a Python module holds (a registry in a library), and what a closure or a module
+keeps to itself.
+"""
+
+from __future__ import annotations
+
+import dis
+import gc
+import sys
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from functools import lru_cache
+from types import (
+    BuiltinFunctionType,
+    CellType,
+    CodeType,
+    FrameType,
+    FunctionType,
+    MethodType,
+    ModuleType,
+    TracebackType,
+)
+from typing import Any
+
+from . import codec
+
+Name = tuple[str, str]
+"""A value of a prelude: its module, and its name there. What a class or a function of the prelude
+keeps in an attribute is a value too: ``Registry.items``."""
+
+GONE: Any = type("_Gone", (), {"__repr__": lambda _: "<no value>"})()
+"""What a name stands for that the prelude no longer has."""
+
+
+@dataclass(frozen=True)
+class Line:
+    """The code of a Python line: the names in it, and what the program binds for it."""
+
+    runtime: Any
+    names: frozenset[str]
+    bindings: dict[str, Any]
+
+
+class Values:
+    """The preludes' values at one moment. ``modules``: the runtime of each Kedi module (the main
+    program is one) by its name. ``known``: names that had a value before."""
+
+    def __init__(self, modules: Mapping[str, Any], known: Iterable[Name] = ()) -> None:
+        # A module that is being imported has no prelude yet.
+        modules = {m: owner for m, owner in modules.items() if isinstance(owner._prelude_env, dict)}
+        self.modules = modules
+        self.now: dict[Name, Any] = {}
+        self.spaces = {id(owner._prelude_env): module for module, owner in modules.items()}
+        self.named: dict[int, set[Name]] = {}  # the names of an object that code can change
+        self.kept: dict[int, set[Name]] = {}  # the values a class or a function keeps, by its id
+        for module, owner in modules.items():
+            for name, value in list(dict.items(owner._prelude_env)):
+                if name.startswith("__") or isinstance(value, (ModuleType, BuiltinFunctionType)):
+                    continue
+                if not isinstance(value, (type, FunctionType)):
+                    self._add((module, name), value)
+                elif not codec.importable(value):
+                    for attribute, held in attributes(value).items():
+                        kept = (module, f"{name}.{attribute}")
+                        self.kept.setdefault(id(value), set()).add(kept)
+                        self._add(kept, held)
+        self.names = {*self.now, *known}
+        for module, name in self.names - self.now.keys():
+            owner, _, attribute = name.partition(".")
+            if attribute:  # deleted from its class or function
+                keeper = dict.get(modules[module]._prelude_env, owner)
+                self.kept.setdefault(id(keeper), set()).add((module, name))
+
+    def _add(self, name: Name, value: Any) -> None:
+        self.now[name] = value
+        if not isinstance(value, codec.IMMUTABLE):
+            self.named.setdefault(id(value), set()).add(name)
+
+    def reach(self, code: Any) -> set[Name]:
+        """The values ``code`` can reach: a function or another callable, several of them, or a
+        :class:`Line`. Kedi's own objects are not followed: a Kedi procedure's lines are units of
+        their own."""
+        found: set[Name] = set()
+        if code is None or not self.names:
+            return found
+        walk = _Walk(self, found)
+        if isinstance(code, Line):
+            roots = walk.line(code)
+        else:
+            roots = code if isinstance(code, (list, tuple)) else [code]
+        for level in codec.levels(roots, skip=_holds_nothing, held=walk.held):
+            for ident in level.keys() & self.named.keys():
+                found |= self.named[ident]
+        return found
+
+
+def attributes(owner: Any) -> dict[str, Any]:
+    """The data a class or a function keeps in its attributes: without its methods and
+    descriptors, and what Python and its libraries keep there."""
+    return {
+        name: value
+        for name, value in list(vars(owner).items())
+        if not name.startswith("__")
+        and not (name.startswith("_") and name.endswith("_"))
+        and name != "_abc_impl"
+        and not isinstance(value, (type, ModuleType))
+        and not hasattr(type(value), "__get__")
+    }
+
+
+@lru_cache(maxsize=1024)
+def _holds_nothing(kind: type) -> bool:
+    """Whether objects of that type hold nothing of a program's: plain data, and Kedi's own."""
+    return (
+        kind in codec.ATOMS
+        or issubclass(kind, (ModuleType, CodeType, FrameType, TracebackType))
+        or codec.of_kedi(kind.__module__)
+    )
+
+
+_EVERYTHING = frozenset({"globals", "eval", "exec"})
+"""Functions that reach a value by a name the code makes up. In a line of the program, ``vars`` and
+``locals`` give its names too."""
+
+
+@lru_cache(maxsize=4096)
+def _names_in(code: CodeType) -> frozenset[str]:
+    """The names code can look up as globals (attribute names are among them), also in the
+    functions and classes inside it."""
+    names = set(code.co_names)
+    if names & _EVERYTHING:  # `model.eval` is no `eval`
+        loads = [i for i in dis.get_instructions(code) if "ATTR" not in i.opname]
+        names -= _EVERYTHING - {i.argval for i in loads if isinstance(i.argval, str)}
+    for constant in code.co_consts:
+        if isinstance(constant, CodeType):
+            names |= _names_in(constant)
+    return frozenset(names)
+
+
+_EMPTY = CellType()
+
+
+class _Walk:
+    """One walk over what code reaches."""
+
+    def __init__(self, values: Values, found: set[Name]) -> None:
+        self._values = values
+        self._found = found
+        self._followed: set[tuple[int, str]] = set()
+        self._bindings: dict[str, Any] = {}
+
+    def line(self, line: Line) -> list[Any]:
+        self._bindings = line.bindings
+        every = {"globals"} if line.names & {"vars", "locals"} else set()
+        return self._named(line.runtime._prelude_env, line.names | every, line.runtime)
+
+    def held(self, level: dict[int, Any]) -> list[Any]:
+        """What the objects of a level hold, and what the code among them names."""
+        kinds = {k for k in set(map(type, level.values())) if issubclass(k, (type, FunctionType))}
+        if not kinds:
+            return codec.inside(level)
+        held = gc.get_referents(*[i for i in level.values() if type(i) not in kinds])
+        for item in level.values():
+            if type(item) in kinds:
+                held += self._in_class(item) if isinstance(item, type) else self._in_function(item)
+        return held
+
+    def _in_function(self, function: FunctionType) -> list[Any]:
+        cells = [cell.cell_contents for cell in function.__closure__ or () if cell != _EMPTY]
+        held = [value for name, value in vars(function).items() if name == "__wrapped__"]
+        library = _library(function.__globals__)
+        if library is not None:
+            # Its names are its module's own. What it closes over can be the program's (the
+            # function it decorates); of what Kedi's functions close over, only code: the rest
+            # is Kedi's hold on the whole program.
+            if codec.of_kedi(library):
+                cells = [cell for cell in cells if isinstance(cell, (FunctionType, MethodType))]
+            return held + cells
+        self._found |= self._values.kept.get(id(function), set())
+        return [
+            *held,
+            *cells,
+            *(function.__defaults__ or ()),
+            *(function.__kwdefaults__ or {}).values(),
+            *attributes(function).values(),
+            *self._named(function.__globals__, _names_in(function.__code__)),
+        ]
+
+    def _in_class(self, item: type) -> list[Any]:
+        held: list[Any] = []
+        for base in item.__mro__:
+            if base is not object and not codec.importable(base):
+                self._found |= self._values.kept.get(id(base), set())
+                held += [m for n, m in list(vars(base).items()) if not n.startswith("__pydantic")]
+        return [member for member in held if not isinstance(member, type)]
+
+    def _named(self, space: Any, names: Iterable[str], owner: Any = None) -> list[Any]:
+        """What names stand for in the globals of a function: a prelude (None: ``owner``, the
+        program, has none), or the environment of a program's Python. A name a prelude does not
+        have is looked up in the program."""
+        module = self._values.spaces.get(id(space), "")
+        owner = owner or self._values.modules.get(module)
+        scopes = [space, owner and owner._import_env, self._bindings]
+        held = []
+        for name in names:
+            if (id(space), name) in self._followed:
+                continue
+            self._followed.add((id(space), name))
+            if name in _EVERYTHING:
+                self._found |= self._values.names
+                held += self._values.now.values()
+            if (module, name) in self._values.names:
+                self._found.add((module, name))
+            held += [
+                codec.settled(dict.__getitem__(scope, name))
+                for scope in scopes
+                if scope and dict.__contains__(scope, name)
+            ]
+        return held
+
+
+def _library(space: Any) -> str | None:
+    """The Python module these globals are, by name (None: a prelude, or a program's Python)."""
+    name = dict.get(space, "__name__")
+    module = sys.modules.get(name) if isinstance(name, str) else None
+    return name if module is not None and vars(module) is space else None

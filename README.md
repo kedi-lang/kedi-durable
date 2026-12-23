@@ -202,6 +202,33 @@ refused, so use a new journal file.
   data (`list(...)`). A class or function the run cannot find by name (a lambda, a `~Type`
   private to an imported module) is refused the same way. A journal holds pickles: load only
   journals you wrote.
+- **The prelude's values:** the prelude runs again on every attempt, so a list it defines starts
+  empty again. What the program does to such a value is recorded with the unit that did it: a
+  Python line, a tool, a hook's or an approval's handler, a harness's turn (its own tools' hooks
+  and approvals). A resume puts the value in the state each unit left it in, as it comes to the
+  units, so it ends as it would have without the crash. The same goes for what a class or a
+  function of the prelude keeps in an attribute, and for the preludes of the modules the program
+  imports.
+  - A prelude value that holds another one still holds that object after a resume, and so does a
+    binding that is one (`` [log: Any] = `LOG` ``) or a method of one (`` `STORE.note` ``). One
+    that nothing can change (a run's id, a date) keeps the first attempt's value in a binding.
+  - **Tools at the same time:** a recorded state holds the work of every tool that had touched the
+    value by then. If one of those was cut, it runs again and would do its part twice: a strict
+    run stops with `Divergence`, and `--lenient` warns and goes on. Two approvals asked at the
+    same time whose handler logs to one list are the same case, when one call finished and the
+    other was cut. A tool whose code cannot reach the value does not count.
+  - What code can reach is told from the names in it and the objects it holds; `globals()`,
+    `eval` and `exec` reach everything. A change by another way (through a Python module that was
+    given the prelude's list) is found only when a tool, a handler or a turn ends, and is not told
+    apart from the work of those that run at that moment: after a crash it can be missing, or
+    there twice.
+  - A record holds the whole value, so a log of a thousand lines is written a thousand times.
+  - A value that pickle can no longer write (a line put a lock into it) stops the attempt, naming
+    it. One that never could be written (a connection, a client) is not recorded: every attempt
+    starts with what the prelude makes. A class can leave such a part out of what its
+    `__getstate__` returns.
+  - A program that runs inside another (one the prelude compiled and a line runs) and changes a
+    value of its own prelude stops the run.
 - **How units are named:** by the Kedi statement that made them (its call path in the source,
   through imported modules too), and by the loop iteration they ran in, so two statements that
   send the same request keep their own answers, and iterations in flight at once keep theirs.
@@ -210,9 +237,8 @@ refused, so use a new journal file.
 - **Units inside units:**
   - Python that calls a procedure: what the procedure's Python changed in place is recorded with
     the calling line, since the procedure does not run when the line replays.
-  - What a line does to the prelude's values is recorded too, itself or through the prelude's
-    functions, classes and methods it calls; and what it does to an answer (`[w: Weather] << ...`,
-    then a line that sets `w.summary`).
+  - What a line does to an answer (`[w: Weather] << ...`, then a line that sets `w.summary`) is
+    recorded too.
   - A tool that is a Kedi procedure: a finished one runs again on resume with every unit inside
     it replaying, so what they did to the program's values is done again. Nothing in it runs for
     real: where it failed the first time, it fails again from the record. If it ends without
@@ -348,32 +374,37 @@ Known gaps:
   another order, and then stops with `Divergence`.
 - **Shared objects:** an object two bindings share stays shared on replay when one was assigned
   from the other, or when the code changed it in place. Sharing deeper inside values recorded by
-  different units is not kept: a value Python took out of another (`` `report.sections` ``)
-  replays as a copy, so a later change through it does not reach the original.
+  different units is not kept: a value Python took out of another (`` `report.sections` ``, or
+  `` `STATE["items"]` `` of a prelude value) replays as a copy, so a later change through it does
+  not reach the original.
 - **Secrets:** the journal holds what units recorded, in the clear: a model's answers, tool
   results, and the values Python computed, a directive's value included (a computed
   `extra_headers` with a key in it). Keep the journal where the secrets may be.
 - **Python modules** the prelude imports are not part of the program's digest: an edit to one is
   not `ProgramChanged`.
-- **A tool, a hook's handler or an approval handler that changes a value of the prelude or of the
-  program stops the run:** a prelude list a tool fills, a program's list a handler appends to, a
-  number a Kedi procedure the handler calls counts in. Its unit records its result only, so a
-  resume would go on without the change, and with no error. Until such a change is recorded, the
-  run compares the values around each tool call, hook event and approval, those for a harness's
-  own tools inside its turn too, and stops with an error that names what changed, also when the
-  tool then fails. Make the change in a Python line of the program, or in a tool that is a Kedi
-  procedure: both are recorded.
-  - Compared: the values of the prelude (of the modules the program imports too), and the bindings
-    the asking statement sees, its procedure's and the program's.
+- **A tool, a hook's handler or an approval handler that changes a value the program binds stops
+  the run:** a program's list a handler appends to, a number a Kedi procedure the handler calls
+  counts in. Its unit records its result and what it did to the prelude's values, not this, so a
+  resume would go on without the change, and with no error. The run compares the bindings the
+  asking statement sees (its procedure's and the program's) around each tool call, hook event and
+  approval, those for a harness's own tools inside its turn too, and stops with an error that
+  names what changed, also when the tool then fails. Keep the value in the prelude, or make the
+  change in a Python line of the program or in a tool that is a Kedi procedure: all are recorded.
   - A Python line that runs at the same time (parallel requests, a tool that is a Kedi procedure)
     records what it changes, so it does not stop the tool or the handler beside it.
   - What an approval handler with a `restore` method (the CLI's) keeps in itself is not compared:
     it is told of the recorded answers on a resume.
-  - Not seen: a value pickle cannot write (a connection, a client made on first use), and what an
-    imported Python module, a closure or an object only a calling procedure holds keeps to
-    itself. Whoever changes those, a resume starts from what the program makes again.
-  - Cost: two reads of every compared value per tool call, hook event and approval (about 60 ms
-    each for a table of 200,000 entries, nothing for small values).
+  - Not seen: a value pickle cannot write, and what an object only a calling procedure holds
+    keeps to itself.
+- **A hook or an approval that changes a prelude value inside a Codex or Claude turn** stops a
+  strict run, when it is for one of the harness's own tools: after a crash the harness goes on
+  with that turn, and does not make the finished steps again. (On a JSON-RPC bridge the turn is
+  sent again, so there it is recorded.)
+- **What Python keeps to itself:** what an imported Python module holds, a closure's variables, a
+  function's cache. A resume starts from what the program makes again.
+- **Cost:** the values a program binds and the prelude's are read before and after a tool call, a
+  hook event and an approval, and a Python line reads those its code reaches (about 60 ms for a
+  table of 200,000 entries, nothing for small values).
 - **What a harness keeps in its own process** is gone after a resume: Codex's `exec` cells can
   `store` a value for a later cell, and a live check saw Codex miss it. The thread, the Kedi
   tools' records and the artifacts are there.

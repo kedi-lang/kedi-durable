@@ -31,22 +31,18 @@ def test_a_handler_or_a_tool_that_changes_a_program_value_stops_the_run(
     for phase in ("run", "resume"):
         stopped = harness.run(adapter, variant, PHASE=phase)
         error = stopped.outcome.get("error", "")
-        assert "does not record that yet" in error, stopped.outcome
         # A method of a program object: a resume makes the method again with an object of its own.
         name = "note" if variant == "tool_changes_object" else "seen"
-        assert f"the program's '{name}'" in error, stopped.outcome
+        assert "does not record that yet" in error and f"'{name}'" in error, stopped.outcome
 
 
-@pytest.mark.parametrize("variant", ["native_prelude", "native_binding"])
-def test_a_handler_a_harness_runs_for_its_own_tool_stops_the_run(
-    harness: Harness, variant: str
-) -> None:
+def test_a_handler_a_harness_runs_for_its_own_tool_stops_the_run(harness: Harness) -> None:
     """The hooks and approvals of a harness's own tools run inside its turn, which replays whole:
     what they changed was lost the same way."""
     for phase in ("run", "resume"):
-        stopped = harness.run("native", variant, PHASE=phase)
+        stopped = harness.run("native", "native_binding", PHASE=phase)
         error = stopped.outcome.get("error", "")
-        assert "does not record that yet" in error and "seen" in error.lower(), stopped.outcome
+        assert "does not record that yet" in error and "'seen'" in error, stopped.outcome
         assert "pre_tool_use hooks of the rpc turn" in error, stopped.outcome
 
 

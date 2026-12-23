@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _SCHEMA = """
 CREATE TABLE runs (
@@ -53,6 +53,7 @@ CREATE TABLE units (
     payload BLOB,
     label TEXT NOT NULL,
     updated_at REAL NOT NULL,
+    prelude BLOB,
     PRIMARY KEY (run_id, key)
 );
 CREATE TABLE inventories (
@@ -77,12 +78,13 @@ class RunInUse(JournalError):
 
 @dataclass(frozen=True)
 class RecordedUnit:
-    kind: str  # "model", "tool" or "python"
+    kind: str  # "model", "tool", "python", "approval", "hook", "turn" or "wait"
     status: str  # "started" (began, and has no outcome yet), "done", or "failed" (it raised)
     digest: str
     payload: str | bytes | None  # a model response's JSON text; pickled Python values
     label: str
     seq: int = 0  # the order of the records of a run: a unit is recorded after its inputs
+    prelude: bytes | None = None  # what it did to the preludes' values (prelude.Preludes)
 
 
 @dataclass(frozen=True)
@@ -369,7 +371,7 @@ class Journal:
         def op(db: sqlite3.Connection) -> None:
             _delete(db, run_id, forget)
             db.execute(
-                "INSERT OR REPLACE INTO units VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO units VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     key,
@@ -380,6 +382,7 @@ class Journal:
                     unit.payload,
                     unit.label,
                     now,
+                    unit.prelude,
                 ),
             )
             db.executemany(
@@ -414,9 +417,9 @@ def _delete(db: sqlite3.Connection, run_id: str, keys: Sequence[str]) -> None:
 
 def _units(db: sqlite3.Connection, run_id: str) -> dict[str, RecordedUnit]:
     return {
-        key: RecordedUnit(kind, status, digest, payload, label, seq)
-        for key, seq, kind, status, digest, payload, label in db.execute(
-            "SELECT key, seq, kind, status, digest, payload, label FROM units "
+        key: RecordedUnit(*unit)
+        for key, *unit in db.execute(
+            "SELECT key, kind, status, digest, payload, label, seq, prelude FROM units "
             "WHERE run_id = ? ORDER BY seq",
             (run_id,),
         )

@@ -7,7 +7,10 @@ Environment:
 - CRASH: none | tool_before_effect | tool_after_effect | after_tool_checkpoint | between_calls |
   parallel_same_y | loop_second | second_tool | python_block | after_a.
 - POLICY: rerun | ask. DIVERGENCE: strict | lenient.
+- AT: which of the hook events the crash ``after_hook`` comes after (the first).
 - FAIL_PRIMARY: a reply kind (``hi``) the scripted model always fails with a 503.
+- PROGRAM: the program's text, for a variant that names none of SOURCES, and MODULES: the
+  modules beside it (JSON: file name to text).
 
 The model is scripted and every effect is logged, so the tests can count what was sent again and
 what ran twice. Output: one line, ``OUTCOME {json}``.
@@ -16,6 +19,7 @@ what ran twice. Output: one line, ``OUTCOME {json}``.
 from __future__ import annotations
 
 import base64
+import itertools
 import json
 import os
 import shutil
@@ -642,12 +646,21 @@ SOURCES["artifact_set"] = (
     .replace("    big_stream\n", "    big_stream\n    big_set\n")
     .replace("via big_lookup", "via big_set")
 )
-# A Python tool the prelude defines changes a prelude value, which no record holds yet.
+# A Python tool the prelude defines changes a prelude value.
 SOURCES["prelude_tool"] = (
     "```\nNOTES = []\ndef note(x: str) -> str:\n    '''Note a word.'''\n"
     "    NOTES.append(x)\n    return x\n```\n~Weather(summary: str, temp: int)\n"
     "> approval: allow\n> use: note\n[w: Weather] << Note the word a\n"
     "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, NOTES)[1]`> / <b>\n"
+)
+# The tool is a method of an object the prelude holds.
+SOURCES["prelude_method_tool"] = (
+    "```\nclass Store:\n    def __init__(self):\n        self.items = []\n"
+    "    def note(self, x: str) -> str:\n        '''Note a word.'''\n"
+    "        self.items.append(x)\n        return x\nSTORE = Store()\nnote = STORE.note\n```\n"
+    "~Weather(summary: str, temp: int)\n> approval: allow\n> use: note\n"
+    "[w: Weather] << Note the word a\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, STORE.items)[1]`> / <b>\n"
 )
 # The same from a harness's turn.
 SOURCES["prelude_tool_bridge"] = SOURCES["prelude_tool"].replace(
@@ -901,6 +914,17 @@ def quote(returned: str) -> str:
     return "unread: " + " ".join(returned.split())[:120]
 
 
+TOOLS = frozenset(
+    "lookup slow_lookup record file_report note slow write flaky retry_once execute_code forecast "
+    "read_skill big_lookup big_stream big_set read_artifact release_artifact".split()
+)
+"""The tools the scripted model calls."""
+UNCALLED = frozenset(
+    "search_artifacts run_artifact_code search_tools get_tool_schema list_skills".split()
+)
+"""Tools Kedi adds, which it does not. (What is left is the output tool.)"""
+
+
 def tool_for(user_text: str) -> str:
     if "big_set" in user_text:
         return "big_set"
@@ -926,6 +950,10 @@ def tool_args(user_text: str) -> dict[str, str]:
 
 
 def tool_calls(user_text: str) -> list[tuple[str, dict[str, str]]]:
+    if user_text.startswith("Use "):
+        # "Use note a, slow b": these calls, from one answer.
+        calls = [call.split() for call in user_text.splitlines()[0][4:].split(",")]
+        return [(name, {"x": word}) for name, word in calls]
     if "beside slow_lookup" in user_text:
         return [("slow_lookup", {"city": "Ankara"}), ("note", {"x": "a"})]
     if "via slow_lookup" in user_text:
@@ -1172,55 +1200,14 @@ def langchain_adapter() -> Any:
             last_human = max(i for i, m in enumerate(messages) if isinstance(m, HumanMessage))
             user_text = str(messages[last_human].content)
             tool_return = any(
-                isinstance(m, ToolMessage)
-                and m.name
-                in (
-                    "lookup",
-                    "slow_lookup",
-                    "record",
-                    "file_report",
-                    "note",
-                    "flaky",
-                    "retry_once",
-                    "execute_code",
-                    "forecast",
-                    "read_skill",
-                    "big_lookup",
-                    "big_stream",
-                    "big_set",
-                    "read_artifact",
-                    "release_artifact",
-                )
-                for m in messages[last_human + 1 :]
+                isinstance(m, ToolMessage) and m.name in TOOLS for m in messages[last_human + 1 :]
             )
             returned = " ".join(
                 str(m.content) for m in messages[last_human + 1 :] if isinstance(m, ToolMessage)
             )
             kind = reply_kind(user_text, tool_return)
             on_request(kind, user_text)
-            internal = (
-                "lookup",
-                "slow_lookup",
-                "record",
-                "file_report",
-                "note",
-                "flaky",
-                "retry_once",
-                "read_artifact",
-                "search_artifacts",
-                "release_artifact",
-                "run_artifact_code",
-                "search_tools",
-                "get_tool_schema",
-                "execute_code",
-                "forecast",
-                "list_skills",
-                "read_skill",
-                "big_lookup",
-                "big_stream",
-                "big_set",
-            )
-            outputs = [n for n in self.names if n not in internal]
+            outputs = [name for name in self.names if name not in {*TOOLS, *UNCALLED}]
             if kind == "record_two":
                 reply = AIMessage(
                     "",
@@ -1323,17 +1310,20 @@ def main() -> None:
             return handle
 
         ArtifactManager._store_serialized = slow  # type: ignore[method-assign]
-    if CRASH == "after_approval":
-        # The process dies with the approval on disk, before the call it decides starts.
+    if CRASH in ("after_approval", "after_hook"):
+        # The process dies with the approval on disk, before the call it decides starts, or with
+        # the hook event on disk (the AT-th of them), inside the call it came with.
         from kedi_durable.engine import DurableRun
 
         record = DurableRun._record
+        nth = itertools.count(1)
 
         def recorded(self: Any, unit: Any, *a: Any) -> Any:
             future = record(self, unit, *a)
-            if unit.kind == "approval":
+            if unit.kind == CRASH.removeprefix("after_"):
                 future.result()
-                crash_at("after_approval")
+                if next(nth) == int(os.environ.get("AT", "1")):
+                    crash_at(CRASH)
             return future
 
         DurableRun._record = recorded  # type: ignore[method-assign]
@@ -1351,8 +1341,9 @@ def main() -> None:
 
             setattr(ArtifactManager, name, made)
     program = STATE / f"{RUN_ID}.kedi"
-    program.write_text(SOURCES[VARIANT])
-    for name, text in MODULES.get(VARIANT, {}).items():
+    program.write_text(SOURCES[VARIANT] if VARIANT in SOURCES else os.environ["PROGRAM"])
+    modules = MODULES.get(VARIANT) or json.loads(os.environ.get("MODULES", "{}"))
+    for name, text in modules.items():
         (STATE / name).write_text(text)
     build = {
         "pydantic": pydantic_adapter,

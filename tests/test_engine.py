@@ -392,6 +392,7 @@ def test_a_replayed_tool_call_charges_the_attempts_it_made(tmp_path: Path) -> No
         call_id="c1",
         risk="read_only",
         procedure=False,
+        fn=None,
     )
 
     def twice() -> str:

@@ -77,3 +77,16 @@ def call_path(frames: Iterable[Any]) -> str:
 
 def program_digest(*texts: str) -> str:
     return digest_of(list(texts))
+
+
+def within(key: str, outer: str) -> bool:
+    """Whether the unit ``key`` ran inside the unit ``outer``, at any depth: a unit inside another
+    is keyed "<kind>:<outer key>><its own call path>"."""
+    return f":{outer}>" in key
+
+
+def around(key: str) -> list[str]:
+    """The keys of the units that ``key`` can have run inside of, the outermost first. A call path
+    is written with the same ``>``, so not each of them is a unit's."""
+    site = key.partition(":")[2]
+    return [site[:index] for index, char in enumerate(site) if char == ">"]

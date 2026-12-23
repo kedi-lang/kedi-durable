@@ -329,3 +329,34 @@ def test_two_runs_never_share_an_artifact_directory(harness: Harness) -> None:
     assert "Izmir" in str(harness.run("pydantic", "artifact_two", "job", PHASE="other").outcome)
     resumed = harness.run("pydantic", "artifact_read", "Job", PHASE="resume")
     assert resumed.outcome.get("result") == "21 / fig-Oslo-resume / read Ankara", resumed.outcome
+
+
+UNREAD = """```
+from harness_tools import counted
+```
+~Weather(summary: str, temp: int)
+[log: list[str]] = `[]`
+@note(x: str) -> str:
+  > tool:
+      risk: read_only
+  `log.append(counted(x))`
+  [hi] << Say hi
+  = noted
+> history: enabled
+> use: note
+[w: Weather] << Note the word a
+[b] << Name a fruit for Oslo, after <`w.temp`>
+= <`(b, log)[1]`> / <b>
+"""
+
+
+@pytest.mark.parametrize("adapter", ["pydantic", "langchain", "jsonrpc"])
+def test_an_answer_nobody_reads(harness: Harness, adapter: str) -> None:
+    """A procedure the model calls asks for ``hi`` and never reads it, so the request can end after
+    the call around it did. Each attempt replays what the one before recorded."""
+    for phase in ("run", "resume"):
+        cut = harness.run(adapter, "unread", PROGRAM=UNREAD, CRASH="fruit", PHASE=phase)
+        assert cut.returncode == 17, (phase, cut.outcome, cut.stderr[-2000:])
+    last = harness.run(adapter, "unread", PROGRAM=UNREAD, PHASE="last")
+    assert last.outcome.get("result") == '["a"] / fig-Oslo-last', last.outcome
+    assert [effect["phase"] for effect in harness.effects()] == ["run"]

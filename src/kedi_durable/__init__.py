@@ -6,14 +6,14 @@ program goes on live from where it stopped.
 """
 
 from ._version import __version__
-from .codec import Unrecordable
-from .engine import (
+from .engine import DurableRun
+from .errors import (
     ConcurrentRepeat,
     Divergence,
     DuplicateUnit,
     DurableError,
-    DurableRun,
     UnknownOutcome,
+    Unrecordable,
 )
 from .runner import DEFAULT_JOURNAL, Outcome, ProgramChanged, RunChanged, run
 from .store import Journal, JournalError, RunInfo, RunInUse

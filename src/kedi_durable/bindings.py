@@ -15,7 +15,8 @@ from typing import Any, cast
 from kedi.promise import KediPromise, force
 
 from . import codec
-from .engine import Divergence, DurableRun
+from .engine import DurableRun
+from .errors import Divergence
 from .writes import Target
 
 _inner: ContextVar[dict[int, tuple[Any, str]] | None] = ContextVar(
@@ -26,13 +27,14 @@ changed them from. The outer line records the bindings that hold them: when it r
 inside it do not run."""
 
 
-def settle_inputs(python: Any) -> None:
-    """Wait for the pending answers the code names before it starts. A crash while Python only
-    waits then leaves no started marker, and a resume does not warn about, or ask before, running
-    it. A failed answer is left for the code: it raises only if the code reads it. A run that
-    stopped (a divergence) stops here too."""
+def settled_inputs(python: Any) -> dict[str, Any]:
+    """The program's bindings, once the pending answers the code names have come. A crash while
+    Python only waits then leaves no started marker, and a resume does not warn about, or ask
+    before, running it. A failed answer is left for the code: it raises only if the code reads it.
+    A run that stopped (a divergence) stops here too."""
     bindings = python.bindings()
     _wait(bindings[name] for name in python.names() & bindings.keys())
+    return bindings
 
 
 def _wait(values: Iterator[Any]) -> None:
@@ -45,17 +47,21 @@ def _wait(values: Iterator[Any]) -> None:
 
 
 class Watch:
-    """The bindings one Python line can change, as they were before it ran."""
+    """The bindings one Python line can change, as they were before it ran. A binding can be an
+    object of a prelude, or hold one (``own``): what becomes of that is no change of the binding
+    (see :mod:`kedi_durable.prelude`)."""
 
-    def __init__(self, python: Any) -> None:
+    def __init__(self, python: Any, own: codec.Own = codec.NOTHING) -> None:
         self._python = python
         self._runtime = python.runtime
+        self._own = own
         self._before: dict[str, Any] = python.bindings()
-        self._named = {
+        named = {
             name: codec.settled(self._before[name]) for name in python.names() & self._before.keys()
         }
+        self._named = {name: v for name, v in named.items() if id(v) not in own.names}
         self._found = {
-            name: codec.snapshot(value, self._runtime) for name, value in self._named.items()
+            name: codec.snapshot(value, self._runtime, own) for name, value in self._named.items()
         }
         self._left: dict[int, Any] = {}
         self._inner: dict[int, tuple[Any, str]] = {}
@@ -72,7 +78,7 @@ class Watch:
         """The line is over: the marks of the objects it names, as it left them."""
         for name, value in self._named.items():
             if self._found[name] is not codec.SKIP and id(value) not in self._left:
-                self._left[id(value)] = codec.snapshot(value, self._runtime)
+                self._left[id(value)] = codec.snapshot(value, self._runtime, self._own)
         return {("object", ident): snap for ident, snap in self._left.items()}
 
     @contextmanager
@@ -159,11 +165,12 @@ def _report(changed: dict[str, Any], changed_from: dict[str, str]) -> None:
 class Replay:
     """A line's record, done to the program's bindings again. What the code changed in place is
     changed in place, so whatever else holds the object (an outer list holding a loop's value)
-    sees it, as it did the first time."""
+    sees it, as it did the first time. ``own``: see :class:`Watch`."""
 
-    def __init__(self, python: Any, record: dict[str, Any]) -> None:
+    def __init__(self, python: Any, record: dict[str, Any], own: codec.Own = codec.NOTHING) -> None:
         self._python = python
         self._runtime = python.runtime
+        self._own = own
         self._record = record
         raw = python.bindings()
         changes = record["changed_from"].keys() | record["rebound_from"].keys()
@@ -172,13 +179,14 @@ class Replay:
 
     def found(self) -> dict[Target, tuple[Any, Any]]:
         return {
-            ("object", id(value)): (value, codec.mark(value, self._runtime))
+            ("object", id(value)): (value, codec.mark(value, self._runtime, self._own))
             for value in self._changing()
         }
 
     def left(self) -> dict[Target, Any]:
         return {
-            ("object", id(value)): codec.mark(value, self._runtime) for value in self._changing()
+            ("object", id(value)): codec.mark(value, self._runtime, self._own)
+            for value in self._changing()
         }
 
     def _changing(self) -> list[Any]:
@@ -188,8 +196,8 @@ class Replay:
         """Before a write, its value must be in the state the write found it in."""
         for did, start in (("changed", "changed_from"), ("assigned", "rebound_from")):
             for name, expected in self._record[start].items():
-                held = name in self._current
-                if not held or codec.state(self._current[name], self._runtime) != expected:
+                now = self._current.get(name, codec.OPAQUE)
+                if now is codec.OPAQUE or self._state(now) != expected:
                     raise run.stop(
                         Divergence(
                             f"{label} {did} {name!r}, and on resume {name!r} is not in the state "
@@ -200,13 +208,16 @@ class Replay:
                         )
                     )
 
+    def _state(self, value: Any) -> str | None:
+        return codec.state(value, self._runtime, self._own)
+
     def apply(self) -> Any:
         """Make the writes; the line's result."""
         record = self._record
         replaced = {
             name: value
             for name, value in record["changed"].items()
-            if not change_in_place(self._current.get(name), value)
+            if not codec.change_in_place(self._current.get(name), value)
         }
         _report(
             {name: self._current[name] for name in record["changed"] if name not in replaced},
@@ -219,26 +230,3 @@ class Replay:
             if record["result_alias"] is not None:
                 return current[record["result_alias"]]
         return record["result"]
-
-
-def change_in_place(target: Any, value: Any) -> bool:
-    """Give ``target`` the contents of ``value``, keeping its identity. False if it cannot."""
-    if target is None or type(target) is not type(value):
-        return False
-    if isinstance(target, (list, bytearray)):
-        target[:] = value
-        return True
-    if isinstance(target, (dict, set)):
-        target.clear()
-        target.update(value)
-        return True
-    try:
-        state = vars(target)
-    except TypeError:
-        return False
-    state.clear()
-    state.update(vars(value))
-    for name in ("__pydantic_fields_set__", "__pydantic_extra__", "__pydantic_private__"):
-        if hasattr(value, name):
-            object.__setattr__(target, name, getattr(value, name))
-    return True

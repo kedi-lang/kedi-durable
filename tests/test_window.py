@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 from collections.abc import Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -13,13 +12,6 @@ from kedi.promise import KediPromise
 from kedi_durable import codec
 from kedi_durable.window import Window, open_windows
 from kedi_durable.writes import Target, Writes
-
-
-class Runtime:
-    """The parts of a running Kedi program a window reads."""
-
-    def __init__(self, prelude: dict[str, Any]) -> None:
-        self._prelude_env = prelude
 
 
 class Values:
@@ -36,16 +28,15 @@ class Values:
 
 
 class Program:
-    """A program with one list, ``seen``, and an empty prelude."""
+    """A program with one list, ``seen``."""
 
     def __init__(self) -> None:
         self.writes = Writes()
-        self.runtime = Runtime({})
         self.seen: list[str] = []
-        self.scope = {"seen": self.seen}
+        self.scope: dict[str, Any] = {"seen": self.seen}
 
     def window(self, **options: Any) -> Window:
-        return Window(self.writes, self.runtime, [(self.runtime, self.scope)], **options)
+        return Window(self.writes, [(None, self.scope)], **options)
 
     @contextmanager
     def line(self) -> Iterator[None]:
@@ -53,38 +44,7 @@ class Program:
             yield
 
 
-OURS = [("program", "seen")]
-
-
-def test_a_window_names_the_prelude_values_that_changed() -> None:
-    """A value pickle cannot write is not compared: every attempt makes its own."""
-    namespace: dict[str, Any] = {
-        "notes": [],
-        "count": 0,
-        "client": None,
-        "table": {"a": 1},
-        "held": ["x"],
-        "lock": threading.Lock(),
-        "helper": lambda: None,
-    }
-    writes = Writes()
-    window = Window(writes, Runtime(namespace), [])
-    assert window.changed() == []
-    namespace["notes"].append("a")
-    namespace["count"] = 1
-    namespace["client"] = threading.Lock()  # a client made on first use
-    namespace["new"] = 1
-    del namespace["table"]
-    namespace["held"].append(threading.Lock())  # written before, and now it cannot be
-    namespace["lock"] = threading.Lock()  # never writable
-    assert window.changed() == [
-        ("prelude", name) for name in ("count", "held", "new", "notes", "table")
-    ]
-    beside = Window(writes, Runtime(namespace), [])
-    with writes.line(()):
-        namespace["made"] = 1  # a line gave the prelude a name
-        assert beside.changed() == []
-    assert beside.changed() == []
+OURS = ["seen"]
 
 
 def test_a_window_names_the_programs_values_that_changed() -> None:
@@ -96,8 +56,7 @@ def test_a_window_names_the_programs_values_that_changed() -> None:
     program.scope.update(
         answer=KediPromise(answered, "w"), waits=KediPromise(pending, "x"), text="a"
     )
-    scopes = [(program.runtime, program.scope), (program.runtime, outer)]
-    window = Window(program.writes, program.runtime, scopes)
+    window = Window(program.writes, [(None, program.scope), (None, outer)])
     program.scope["text"] = "b"  # the program goes on beside the window, and assigns
     program.scope["later"] = []
     pending.set_result({"x": [1]})
@@ -107,7 +66,19 @@ def test_a_window_names_the_programs_values_that_changed() -> None:
     codec.settled(program.scope["answer"])["temp"] = 22
     window.assigned(outer, "n")
     window.assigned({"n": 1}, "local")  # a binding of a procedure the code calls
-    assert window.changed() == [("program", name) for name in ("answer", "far", "n", "seen")]
+    assert window.changed() == ["answer", "far", "n", "seen"]
+
+
+def test_a_binding_that_is_or_holds_a_preludes_object_did_not_change_with_it() -> None:
+    """What becomes of the object is told for the prelude (``prelude.Preludes``)."""
+    program = Program()
+    log: list[str] = []
+    program.scope.update(log=log, table={"log": log})
+    window = program.window(own=codec.Own({id(log): ("main", "LOG", "")}))
+    log.append("a")
+    assert window.changed() == []
+    program.scope["table"]["other"] = 1
+    assert window.changed() == ["table"]
 
 
 def test_a_line_beside_a_window_records_its_own_change() -> None:
@@ -176,22 +147,20 @@ def test_a_line_inside_a_window_does_not_count_for_it() -> None:
     assert beside.changed() == []
 
 
+class Remembers:
+    """An approval handler, told of a recorded answer on a resume (`restore`)."""
+
+    def __init__(self) -> None:
+        self.allowed: list[str] = []
+
+
 def test_a_handler_that_restores_itself_may_change() -> None:
-    class Remembers:
-        """Told of a recorded answer on a resume (`restore`)."""
-
-        def __init__(self) -> None:
-            self.allowed: list[str] = []
-
     program = Program()
-    handler = Remembers()
-    program.scope["policy"] = handler
-    Remembers.__module__ = "builtins"  # like a prelude class
-    program.runtime._prelude_env.update(Remembers=Remembers, policy=handler)
+    handler = program.scope["policy"] = Remembers()
     window, other = program.window(handler=handler), program.window()
     handler.allowed.append("note")
     assert window.changed() == []
-    assert other.changed() == [("prelude", "policy"), ("program", "policy")]
+    assert other.changed() == ["policy"]
 
 
 def test_the_log_keeps_no_write_when_no_window_is_open() -> None:
