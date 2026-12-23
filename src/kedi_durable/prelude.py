@@ -58,7 +58,7 @@ from typing import Any
 from . import codec
 from .contents import BUSY, OPAQUE, Look, atom, look
 from .errors import Unrecordable
-from .known import Answer, Given, Known, can_be_named
+from .known import Answer, Given, Known, Lost, can_be_named
 from .naming import around, within
 from .objects import ATOMS, comes_in_parts, is_definition, is_same_view, writes_itself
 from .reach import GONE, Line, Name, Values
@@ -118,6 +118,7 @@ class _Running:
     reached: set[Name]  # when it began: it can drop the name it changed a value by
     found: dict[Name, _Found] = field(default_factory=dict)  # changed by the units around it
     cancelled: bool = False  # it left no record of what it did
+    lost: list[Lost] = field(default_factory=list)  # what units inside it took out of the values
 
 
 class Preludes:
@@ -430,7 +431,8 @@ class Preludes:
         held = {} if answer is None else self._known.taken(answer)
         reached = self._reach(ran)
         looks = self._changes(reached if unit.kind == "python" else self._now.names, ran.found)
-        said = self._said_of(unit, reached, looks, ran.found)
+        later = self._known.changed_later(ran.lost, looks)
+        said = self._said_of(unit, reached, looks, ran.found, {lost.name for lost in later})
         for name in self._known.values_of(held) - said.keys():
             if self._is_unrecorded(name):
                 said[name] = "pinned", (), ()
@@ -439,8 +441,8 @@ class Preludes:
             said = {name: did for name, did in said.items() if did[0] != "aside"}
         did = None
         if said:
-            did, new = self._written(unit, record, said, looks, answer, place, ran.found)
-            before = {**before, **new}
+            did, new = self._written(unit, record, said, looks, answer, place, ran.found, later)
+            before = {**self._known.lost, **before, **new}
         elif unit.kind == "python" and (
             unit.key in self._ended or (not done and answer is not None and answer.changes)
         ):  # what comes after a line that changed a binding has its work too
@@ -448,6 +450,8 @@ class Preludes:
         self._check_bindings(unit, record)
         if answer is not None:
             payload = answer.written(self._known, record, before)
+        if not any(running.lost for running in self._running.values()):
+            self._known.forget_lost()
         return did, payload, stale
 
     def _said_of(
@@ -456,10 +460,12 @@ class Preludes:
         reached: set[Name],
         looks: Mapping[Name, Look],
         begun: Mapping[Name, _Found],
+        lost: Set[Name],
     ) -> _Changes:
-        """How ``unit`` changed the values, and which other units could have."""
+        """How ``unit`` changed the values, and which other units could have. ``lost``: they do not
+        hold what it changed any more."""
         said: _Changes = {}
-        if not looks:
+        if not looks and not lost:
             return said
         beside, around, runs = self._beside(unit.key), self._around(unit.key), self._runs()
 
@@ -485,7 +491,7 @@ class Preludes:
             before, now = self._as_held(name).value, self._value(name)
             how = "changed" if now is before else "deleted" if now is GONE else "assigned"
             said[name] = how, could(beside, name), could(around, name)
-        for name in self._holders(said):
+        for name in (*self._holders(said), *(lost - said.keys())):
             said[name] = "changed", could(beside, name), could(around, name)
         return said
 
@@ -534,6 +540,7 @@ class Preludes:
         answer: Answer | None,
         place: int | None,
         begun: Mapping[Name, _Found],
+        later: Iterable[Lost],
     ) -> tuple[bytes, codec.Named]:
         changed = _changed(said)
         moved = any(said[name][0] in ("assigned", "deleted") for name in changed)
@@ -556,8 +563,15 @@ class Preludes:
             for name, it in begun.items()
             for ident, (number, item) in it.fresh.items()
         }
+        names = self._known.names
         with codec.unrecordable(f"{unit.label} (in the prelude)"):
-            dumped, losers, new = self._known.write(record, values, found, answer, fresh)
+            dumped, lost, new = self._known.write(record, values, found, answer, fresh, later)
+        around = [self._running[key] for key in self._around(unit.key)]
+        names = {**self._known.lost, **names, **new}
+        for each in lost if around else ():
+            self._known.keep_lost(each, names)
+        for running in around:
+            running.lost += lost
         if place is not None:
             self._ended[unit.key] = place
         else:
@@ -565,7 +579,7 @@ class Preludes:
         marks = {n: None if found[n].renewed else _lasting(found[n].mark) for n in said}
         self._changed_before[unit.key] = {name: marks[name] for name in changed}
         whole = {
-            name: (*did, marks[name], name in losers, _lasting(self._held[name].aside))
+            name: (*did, marks[name], bool(dumped[name][1]), _lasting(self._held[name].aside))
             for name, did in said.items()
         }
         names = {**fresh, **self._known.names}
@@ -758,7 +772,14 @@ class Preludes:
             self._stand(name, value)
         self._look()
         self._settle(due, given)
-        self._known.let_go(given.lost)
+        self._known.let_go(item for *_, items in given.lost for item in items)
+        for unit, name, items in given.lost:
+            around = [running for key, running in self._running.items() if within(unit, key)]
+            if around:
+                lost = Lost(name, items)
+                self._known.keep_lost(lost, given.names)
+                for running in around:
+                    running.lost.append(lost)
 
     def _stand(self, name: Name, value: Any) -> None:
         """The name stands for this object. A tuple that holds the same objects stays the same."""

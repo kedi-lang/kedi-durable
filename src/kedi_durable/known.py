@@ -65,15 +65,26 @@ Tables = dict[Name, list["Table | None"]]
 """What a record holds of each value: its state (None: the value is gone), and what it lost."""
 
 
+@dataclass(eq=False)
+class Lost:
+    """Objects that a value showed, and no value shows now, though a binding can hold them: what
+    becomes of them is in no value's state. ``mark``: of these, as the last record has them. (Code
+    that runs around the unit that took them out can go on to change them.)"""
+
+    name: Name
+    items: list[Any]
+    mark: Any = None
+
+
 @dataclass(frozen=True)
 class Given:
     """What values were given. ``tops``: what each name stands for, ``names``: those of the objects
-    that got contents, ``lost``: the ones that no value shows, and ``replaced``: the objects of this
-    attempt that others took the place of."""
+    that got contents, ``lost``: the ones that no value shows, each time with the unit and the
+    value, and ``replaced``: the objects of this attempt that others took the place of."""
 
     tops: dict[Name, Any]
     names: Named
-    lost: list[Any]
+    lost: list[tuple[str, Name, list[Any]]]
     replaced: list[Any]
 
 
@@ -89,7 +100,8 @@ class Known:
         self._ids: dict[Name, set[int]] = {}  # what each value shows
         self._under: dict[Name, Set[int]] = {}  # those that only the look aside finds
         self._left: dict[int, dict[str, Any]] = {}  # what classes left out of the preludes' own
-        self._taken: dict[int, Any] = {}  # those that a binding can hold: see `_lost`
+        self._taken: dict[int, Any] = {}  # those that a binding can hold: see `Lost`
+        self.lost: dict[int, tuple[Reference, Any]] = {}  # the names of those: see `keep_lost`
         # What a resume finds the objects of records by:
         self._units = {unit.seq: key for key, unit in recorded.items()}
         self._objects: dict[Reference, Any] = {}
@@ -223,33 +235,66 @@ class Known:
         """A binding can hold these objects from here on."""
         self._taken.update((ident, held[ident]) for ident in held.keys() & self.names.keys())
 
-    def _lost(self, looks: Mapping[Name, Look]) -> dict[Name, tuple[list[Any], Look]]:
-        """The objects that a value showed, and no value shows now, though a binding can hold them:
-        what became of them is in no value's state. By the values, each with a look at them."""
+    def _lost(self, looks: Mapping[Name, Look]) -> list[Lost]:
+        """What the values lose, by what these looks found."""
+        lost = []
+        for name, found in looks.items():
+            gone = (self._ids.get(name, set()) & self._taken.keys()) - found.ids
+            items = [self._taken[ident] for ident in gone if not self._is_shown(ident, looks)]
+            if items:
+                lost.append(Lost(name, items))
+        return lost
 
-        gone = {
-            name: (self._ids.get(name, set()) & self._taken.keys()) - found.ids
-            for name, found in looks.items()
-        }
-        lost = {
-            name: [self._taken[ident] for ident in idents if not self._is_shown(ident, looks)]
-            for name, idents in gone.items()
-        }
-        if not any(lost.values()):
+    def _look_at_lost(
+        self, lost: Iterable[Lost], looks: Mapping[Name, Look]
+    ) -> dict[Name, tuple[list[Any], Look]]:
+        """The objects by the values that lost them, each time with a look at them."""
+        items: dict[Name, list[Any]] = {}
+        for each in lost:
+            items.setdefault(each.name, []).extend(each.items)
+        if not items:
             return {}
-        names = {
-            ident: named for ident, named in self.names.items() if self._is_shown(ident, looks)
-        }
-        own = codec.Own(names, self.defined)
+        shown = {ident: at for ident, at in self.names.items() if self._is_shown(ident, looks)}
+        own = codec.Own(shown, self.defined)
         return {
-            name: (items, self.aside(name, look(items, self._owner(name[0]), own)))
-            for name, items in lost.items()
-            if items
+            name: (gone, self.aside(name, look(gone, self._owner(name[0]), own)))
+            for name, gone in items.items()
         }
 
     def _is_shown(self, ident: int, looks: Mapping[Name, Look]) -> bool:
         """Whether a value shows the object, once they are as these looks found them."""
-        return any(n not in looks or ident in looks[n].ids for n in self.shown[ident])
+        return any(ident in found.ids for found in looks.values()) or any(
+            name not in looks for name in self.shown.get(ident, ())
+        )
+
+    def changed_later(self, lost: Iterable[Lost], looks: Mapping[Name, Look]) -> list[Lost]:
+        """Those that are not as the last record has them, for the next one. (What a value shows
+        again is in its state.)"""
+        changed = []
+        for each in lost:
+            before = each.mark
+            items = [item for item in each.items if not self._is_shown(id(item), looks)]
+            if len(items) < len(each.items):
+                each.items, before = items, None
+            if items:
+                self._see_lost(each, looks)
+                if each.mark != before:
+                    changed.append(each)
+        return changed
+
+    def _see_lost(self, lost: Lost, looks: Mapping[Name, Look]) -> Look:
+        ((_, found),) = self._look_at_lost([lost], looks).values()
+        lost.mark = found.mark, found.aside and found.aside.mark
+        return found
+
+    def keep_lost(self, lost: Lost, names: Named) -> None:
+        """A unit runs around the one that took these out of the value: they keep their names until
+        it is over (:meth:`forget_lost`)."""
+        for _, each in with_aside(lost.name, self._see_lost(lost, {})):
+            self.lost.update((i, names[i]) for i in _own(each).keys() & names.keys())
+
+    def forget_lost(self) -> None:
+        self.lost.clear()
 
     def left_out_of(self, looks: Mapping[Name, Look]) -> dict[int, set[Name]]:
         """The values that were given these states show some objects no more, which another value
@@ -275,12 +320,14 @@ class Known:
         looks: Mapping[Name, Look],
         answer: Answer | None,
         fresh: Named,
-    ) -> tuple[Tables, Set[Name], Named]:
+        later: Iterable[Lost],
+    ) -> tuple[Tables, list[Lost], Named]:
         """The states of the values for the record that comes next: for each a table, and one of what
-        it lost (see :meth:`_lost`). Their new objects have their names then. ``fresh``: those that
-        were there when the unit began, with the names that they get. Also: which values lost an
-        object, and the new names."""
-        lost = self._lost(looks)
+        it lost (``later``: before, and it is not as it was then). Their new objects have their
+        names then. ``fresh``: those that were there when the unit began, with the names that they
+        get. Also: what the values lost now, and the new names."""
+        now = self._lost(looks)
+        lost = self._look_at_lost([*now, *later], looks)
         apart = [
             (name, name, looks[name] if looks[name].written else self._apart(name, value))
             for name, value in values.items()
@@ -295,8 +342,8 @@ class Known:
                 if not is_changeable(type(item)):
                     continue
                 name = None if answer is None else answer.named(record, ident)
-                if name is None and ident in fresh:
-                    name = fresh[ident][0]
+                for known in (self.lost, fresh):
+                    name = known[ident][0] if ident in known else name
                 if name is not None:
                     self._taken[ident] = item
                 new[ident] = name or (record, place, number), item
@@ -306,7 +353,7 @@ class Known:
             tables[name][place is not name] = table(found, owner, self.defined, self.names, new)
         self.show({name: looks[name] for name in values}, new)
         self.let_go(item for items, _ in lost.values() for item in items)
-        return tables, lost.keys(), new
+        return tables, now, new
 
     def _apart(self, name: Name, value: Any) -> Look:
         """A look at a value that is told from another without one."""
@@ -322,7 +369,7 @@ class Known:
         value, whether it gets its state from there, and not only what it lost)."""
         assembly = Assembly(self._there, self.look_up, self._objects)
         read: dict[str, Tables] = {}
-        whose: list[tuple[Name, bool]] = []
+        whose: list[tuple[str, Name, bool]] = []
         tops: dict[Name, Any] = {}
         for key, name, is_state in steps:
             if key not in read:
@@ -333,11 +380,11 @@ class Known:
             for found, it_lost in ((lost, True), (state if is_state else None, False)):
                 if found is not None:
                     assembly.add(found, self._owner(name[0]))
-                    whose.append((name, it_lost))
+                    whose.append((key, name, it_lost))
         no_more = []
-        for (name, it_lost), (value, _) in zip(whose, assembly.put_together()):
+        for (key, name, it_lost), (value, _) in zip(whose, assembly.put_together()):
             if it_lost:
-                no_more += value
+                no_more.append((key, name, value))
             else:
                 tops[name] = value
         return Given(tops, assembly.names, no_more, [old for old, _ in assembly.replaced])
