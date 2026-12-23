@@ -312,6 +312,27 @@ def snapshot(value: Any, runtime: Any) -> Any:
     return SKIP if isinstance(value, IMMUTABLE) else _contents(value, runtime)
 
 
+def marked(value: Any, snap: Any) -> Any:
+    """What tells one state of a value from another in this process: its snapshot, or the value
+    itself when it cannot change."""
+    return (type(value), value) if snap is SKIP else snap
+
+
+def mark(value: Any, runtime: Any) -> Any:
+    return marked(value, snapshot(value, runtime))
+
+
+def settled(value: Any) -> Any:
+    """What a binding holds for the program: an answer that has come is its value. One that is
+    still pending, or that failed, stays a promise."""
+    while isinstance(value, KediPromise):
+        future = value._future
+        if not future.done() or future.cancelled() or future.exception() is not None:
+            break
+        value = value.resolve()
+    return value
+
+
 def state(value: Any, runtime: Any) -> str | None:
     """The fingerprint of what ``value`` holds now, to tell on replay whether a binding is in the
     state a unit found it in. None when that cannot be told (see :data:`OPAQUE`)."""

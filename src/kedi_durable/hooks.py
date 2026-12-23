@@ -18,7 +18,6 @@ import sys
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -27,9 +26,11 @@ from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolRetryErro
 from pydantic_ai.messages import ModelResponse
 from pydantic_core import to_jsonable_python
 
-from . import codec, prelude
+from . import bindings, codec, prelude
 from .engine import Divergence, DurableError, DurableRun, ReplayedFailure, current_unit
 from .naming import call_path, canonical_langchain_messages, canonical_pydantic_messages, digest_of
+from .window import Window, open_windows
+from .writes import Writes
 
 _RESPONSE = TypeAdapter(ModelResponse)
 _WAITS = (ApprovalRequired, CallDeferred)
@@ -350,6 +351,7 @@ class DurableHook:
         # The turn calls named in this process: a turn that failed and is tried again here has
         # them behind it, so the calls of the new try are new.
         self._named_calls: set[str] = set()
+        self._writes = Writes()
 
     def run_started(self, runtime: Any) -> None:
         self._runtime = runtime
@@ -414,37 +416,67 @@ class DurableHook:
         return decode(run.run(unit, call), request.payload)
 
     @contextmanager
-    def _unrecorded(self, run: DurableRun, label: str, *, records: bool = False) -> Iterator[None]:
-        """Python the run replays from a record that does not hold what it did to the prelude: a
-        tool, a hook's handlers, an approval handler. A resume would lose such a change without
-        an error, so the run stops when one is made, also by Python that then fails (a failed
-        call in a harness turn is recorded too). ``records``: a Kedi procedure, whose own units
-        record it."""
+    def _unrecorded(
+        self, run: DurableRun, label: str, *, records: bool = False, handler: Any = None
+    ) -> Iterator[None]:
+        """Python the run replays from a record that does not hold what it did to the program's
+        values: a tool, a hook's handlers, an approval handler. A resume would lose such a change
+        without an error, so the run stops when one is made, also by Python that then fails (a
+        failed call in a harness turn is recorded too). ``records``: a Kedi procedure, whose own
+        units record it."""
         if records:
             yield
             return
-        guard = prelude.Guard(self._runtime)
+        window = Window(self._writes, self._runtime, _durability()._scopes(), handler)
 
         def check() -> None:
-            changed = guard.changed()
+            changed = window.changed()
             if changed:
-                names = ", ".join(repr(name) for name in changed)
+                names = {
+                    space: ", ".join(repr(name) for owner, name in changed if owner == space)
+                    for space, _ in changed
+                }
+                whose = " and ".join(f"the {space}'s {found}" for space, found in names.items())
                 raise run.stop(
                     DurableError(
-                        f"the prelude's {names} changed while {label} ran, and a durable run "
-                        "does not record that yet: a resume would lose the change. Make the "
-                        "change in a Python line of the program or in a Kedi procedure (both are "
+                        f"{whose} changed while {label} ran, and a durable run does not record "
+                        "that yet: a resume would lose the change. Make the change in a Python "
+                        "line of the program, or in a tool that is a Kedi procedure (both are "
                         "recorded), or run the program without durability"
                     )
                 )
 
         try:
-            yield
+            with window.running():
+                yield
+            check()
         except Exception:
             if run.stopped is None:
                 check()
             raise
-        check()
+        finally:
+            window.close()
+
+    def assigned(self, owner: Any, name: str) -> None:
+        """Kedi assigned a binding of ``owner`` another value."""
+        for window in open_windows():
+            window.assigned(owner, name)
+
+    def turn_step(self, label: str, step: Any) -> Any:
+        """What Kedi runs inside a harness turn for a tool of the harness's own: the program's
+        hooks, or its approval handler. It is part of the turn, which replays whole."""
+        run = self._active()
+        if run is None:
+            return step()
+        with self._unrecorded(run, label):
+            return step()
+
+    async def turn_step_async(self, label: str, step: Any) -> Any:
+        run = self._active()
+        if run is None:
+            return await step()
+        with self._unrecorded(run, label):
+            return await step()
 
     def _tool_unit(self, run: DurableRun, call: Any) -> Any:
         if call.mode == "direct":
@@ -608,7 +640,7 @@ class DurableHook:
         live: list[Any] = []
 
         def ask() -> bytes:
-            with self._unrecorded(run, unit.label):
+            with self._unrecorded(run, unit.label, handler=call.handler):
                 live.append(decide())
             return self._answer(run, unit, call, live[0])
 
@@ -623,7 +655,7 @@ class DurableHook:
         live: list[Any] = []
 
         async def ask() -> bytes:
-            with self._unrecorded(run, unit.label):
+            with self._unrecorded(run, unit.label, handler=call.handler):
                 live.append(await decide())
             return self._answer(run, unit, call, live[0])
 
@@ -1010,7 +1042,7 @@ class DurableHook:
 
     def python(self, python: Any, execute: Any) -> Any:
         """One Python execution as a unit: run it and record what it returned and what it left in
-        the program's bindings, or replay that record without running it."""
+        the program's bindings and the prelude, or replay that record without running it."""
         run = self._active()
         if run is None:
             return execute()
@@ -1023,93 +1055,61 @@ class DurableHook:
             batched=True,
         )
         runtime = python.runtime
-        _settle_inputs(python)
+        bindings.settle_inputs(python)
         live: list[Any] = []
+        watched: list[Any] = []
 
-        def call() -> bytes:
-            before = python.bindings()
-            names = python.names() & before.keys()
-            snapshots = {name: codec.snapshot(before[name], runtime) for name in names}
-            inner: dict[int, tuple[Any, str]] = {}
-            watch = prelude.Watch(runtime, python.names())
-            token = _inner_changes.set(inner)
-            try:
-                with _restorable(run, unit), watch.running():
-                    result = execute()
-            finally:
-                _inner_changes.reset(token)
-            live.append(result)
-            record = _python_record(before, snapshots, result, python.bindings(), runtime, inner)
-            record["prelude"] = watch.record()
-            _report_changes(record["changed"], record["changed_from"])
+        def recorded(result: Any, **more: Any) -> bytes:
+            program, made = watched
+            record = {**program.record(result), "prelude": made.record(), **more}
             return codec.dumps(record, runtime, what=unit.label)
 
+        def call() -> bytes:
+            program = bindings.Watch(python)
+            made = prelude.Watch(runtime, python.names())
+            watched.extend((program, made))
+            with (
+                self._writes.line(open_windows(), program, made),
+                program.running(),
+                made.running(),
+                _restorable(run, unit),
+            ):
+                live.append(execute())
+            with _stopping(run):
+                return recorded(live[0])
+
         def failure(error: Exception) -> bytes:
-            # The error itself, so a replay of the call around this raises it again. An error
-            # pickle cannot carry is told by its absence.
+            # What the code had changed by then, and the error itself, so a replay of the call
+            # around this raises it again. One pickle cannot carry is told by its absence.
+            with _stopping(run):
+                unsaid = recorded(None, error=None)
             try:
-                data = codec.dumps({"error": error}, runtime, what=unit.label)
+                data = recorded(None, error=error)
                 codec.loads(data, runtime)
             except Exception:  # noqa: BLE001 - an error class can take arguments it does not keep
-                data = codec.dumps({"error": None}, runtime, what=unit.label)
+                return unsaid
             return data
 
+        failed: ReplayedFailure | None = None
         try:
             # Only inside another unit can a failure be read by a model, and the program go on.
             payload = run.run(unit, call, failure=failure if current_unit() is not None else None)
         except ReplayedFailure as ended:
-            error = codec.loads(cast(bytes, ended.payload), runtime) if ended.payload else {}
-            raise error.get("error") or ended from None
+            if ended.payload is None:
+                raise
+            payload, failed = ended.payload, ended
         if live:
             return live[0]
         record = codec.loads(payload, runtime)
-        namespace = runtime._prelude_env
-        prelude.wrote(namespace, record["prelude"])
-        for name, (value, start) in record["prelude"].items():
-            now = dict.get(namespace, name)
-            if codec.state(now, runtime) != start:
-                raise run.stop(
-                    Divergence(
-                        f"{unit.label} changed {name!r}, a value of the prelude, and on resume it "
-                        "is not in the state it was changed from: a tool changed it, which no "
-                        "record holds, or the prelude makes it differently now. The run stops "
-                        "rather than go on with another value."
-                    )
-                )
-            if not _change_in_place(now, value):
-                dict.__setitem__(namespace, name, value)
-        prelude.report(namespace, {name: start for name, (_, start) in record["prelude"].items()})
-        current = python.bindings()
-        for did, found in (("changed", "changed_from"), ("assigned", "rebound_from")):
-            for name, expected in record[found].items():
-                if name not in current or codec.state(current[name], runtime) != expected:
-                    raise run.stop(
-                        Divergence(
-                            f"{unit.label} {did} {name!r}, and on resume {name!r} is not in the "
-                            f"state it {did} it from: units that write one value replayed in "
-                            "another order than they ran, or the value comes from something "
-                            "that is not recorded (the prelude) and differs now. The run stops "
-                            "rather than lose a write."
-                        )
-                    )
-        # What the code changed in place is changed in place again, so whatever else holds the
-        # object (an outer list holding a loop's value) sees it, as it did the first time.
-        replaced = {
-            name: value
-            for name, value in record["changed"].items()
-            if not _change_in_place(current.get(name), value)
-        }
-        _report_changes(
-            {name: current[name] for name in record["changed"] if name not in replaced},
-            record["changed_from"],
-        )
-        python.rebind(record["rebound"], replaced)
-        if record["shared"] or record["result_alias"] is not None:
-            current = python.bindings()
-            python.rebind({name: current[held] for name, held in record["shared"].items()}, {})
-            if record["result_alias"] is not None:
-                return current[record["result_alias"]]
-        return record["result"]
+        made = prelude.Replay(runtime, record["prelude"])
+        program = bindings.Replay(python, record)
+        with self._writes.line(open_windows(), program, made):
+            made.apply(run, unit.label)
+            program.check(run, unit.label)
+            result = program.apply()
+        if failed is not None:
+            raise record["error"] or failed from None
+        return result
 
 
 def _decision_record(decision: Any) -> dict[str, Any]:
@@ -1133,126 +1133,3 @@ def _decision(record: dict[str, Any]) -> Any:
     from kedi.agent_adapter.approvals.policy import ApprovalDecision
 
     return ApprovalDecision(**record)
-
-
-_inner_changes: ContextVar[dict[int, tuple[Any, str]] | None] = ContextVar(
-    "kedi_durable_inner_changes", default=None
-)
-"""Objects that units inside a running Python unit changed in place, with the fingerprint of the
-state they changed them from. The outer unit records the bindings that hold them: when it
-replays, its inner units do not run."""
-
-
-def _report_changes(changed: dict[str, Any], changed_from: dict[str, str]) -> None:
-    outer = _inner_changes.get()
-    if outer is None:
-        return
-    for name, value in changed.items():
-        outer.setdefault(id(value), (value, changed_from[name]))
-
-
-def _change_in_place(target: Any, value: Any) -> bool:
-    """Give ``target`` the contents of ``value``, keeping its identity. False if it cannot."""
-    if target is None or type(target) is not type(value):
-        return False
-    if isinstance(target, (list, bytearray)):
-        target[:] = value
-        return True
-    if isinstance(target, (dict, set)):
-        target.clear()
-        target.update(value)
-        return True
-    try:
-        state = vars(target)
-    except TypeError:
-        return False
-    state.clear()
-    state.update(vars(value))
-    for name in ("__pydantic_fields_set__", "__pydantic_extra__", "__pydantic_private__"):
-        if hasattr(value, name):
-            object.__setattr__(target, name, getattr(value, name))
-    return True
-
-
-def _settle_inputs(python: Any) -> None:
-    """Wait for the pending answers the code names before it starts. A crash while Python only
-    waits then leaves no started marker, and a resume does not warn about, or ask before, running
-    it. A failed answer is left for the code: it raises only if the code reads it. A run that
-    stopped (a divergence) stops here too."""
-    from kedi.promise import KediPromise, force
-
-    bindings = python.bindings()
-    for name in python.names() & bindings.keys():
-        if isinstance(bindings[name], KediPromise):
-            try:
-                force(bindings[name])
-            except Exception:  # noqa: BLE001, S110 - the code meets it again if it reads it
-                pass
-
-
-def _python_record(
-    before: dict[str, Any],
-    snapshots: dict[str, Any],
-    result: Any,
-    after: dict[str, Any],
-    runtime: Any,
-    inner: dict[int, tuple[Any, str]] | None = None,
-) -> dict[str, Any]:
-    """What one Python execution did to the program's bindings, and what it returned.
-
-    - ``rebound``: bindings it assigned a new object, and ``rebound_from`` the fingerprint of
-      what each held before, where that can be told.
-    - ``shared``: bindings it assigned an object another binding already held (``b = a``),
-      by that binding's name, so they stay one object on replay.
-    - ``changed``: bindings it changed in place, with their new contents, and ``changed_from``
-      the fingerprint of the state each was changed from. ``inner`` adds what units inside it
-      (Python in a procedure it called) changed in place.
-    - ``result`` or ``result_alias``: the value, or the binding that holds it.
-    """
-    rebound = {
-        name: value
-        for name, value in after.items()
-        if name not in before or before[name] is not value
-    }
-    rebound_from: dict[str, str] = {}
-    for name in rebound.keys() & before.keys():
-        # A value the code changed in place before assigning over it is told by its snapshot; a
-        # value it never named can only be told when it cannot change (it holds what it held).
-        snap = snapshots.get(name)
-        if isinstance(snap, bytes):
-            rebound_from[name] = codec.fingerprint(snap)
-        elif isinstance(before[name], codec.IMMUTABLE):
-            rebound_from[name] = cast("str", codec.state(before[name], runtime))
-    changed: dict[str, Any] = {}
-    changed_from: dict[str, str] = {}
-    for name, snap in snapshots.items():
-        if name not in after or name in rebound or snap is codec.SKIP or snap is codec.OPAQUE:
-            continue
-        if codec.snapshot(after[name], runtime) != snap:
-            changed[name] = after[name]
-            changed_from[name] = codec.fingerprint(snap)
-    for name, value in after.items():
-        held = (inner or {}).get(id(value))
-        if held is not None and held[0] is value and name not in rebound and name not in changed:
-            changed[name] = value
-            changed_from[name] = held[1]
-
-    def holder(value: Any) -> str | None:
-        if isinstance(value, codec.IMMUTABLE):
-            return None
-        return next(
-            (name for name, held in after.items() if held is value and name not in rebound),
-            None,
-        )
-
-    shared = {name: held for name, value in rebound.items() if (held := holder(value))}
-    result_alias = holder(result)
-    return {
-        "rebound": {name: value for name, value in rebound.items() if name not in shared},
-        "rebound_from": rebound_from,
-        "shared": shared,
-        "changed": changed,
-        "changed_from": changed_from,
-        "result": None if result_alias is not None else result,
-        "result_alias": result_alias,
-    }

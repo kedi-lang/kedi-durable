@@ -97,6 +97,21 @@ def approve(request: Any) -> Any:
     return ApprovalDecision.allow(reason=f"checked in {PHASE}")
 
 
+def allow(_: Any) -> Any:
+    from kedi.agent_adapter.approvals.policy import ApprovalDecision
+
+    return ApprovalDecision.allow()
+
+
+@kedi.tool(risk="read_only")
+def slow_lookup(city: str) -> str:
+    """Look up the weather, slowly."""
+    log("slow", at="start")
+    time.sleep(0.6)
+    log("slow", at="end")
+    return f"{city}: sunny 21"
+
+
 class Remembering:
     """An approval handler that keeps state, as Kedi's terminal handler does: a resume tells it
     what a finished call was answered."""
@@ -664,6 +679,126 @@ SOURCES["prelude_approval"] = (
 SOURCES["prelude_tool_fails_bridge"] = SOURCES["prelude_tool_bridge"].replace(
     "    return x\n", "    raise ValueError('no')\n"
 )
+# A harness runs a tool of its own twice in a turn: the program's hooks and approval handler,
+# which run inside the turn, keep what they see in a prelude list...
+SOURCES["native_prelude"] = (
+    "```\nSEEN = []\ndef before(event):\n    SEEN.append('before ' + event.arguments['word'])\n"
+    "def after(event):\n    SEEN.append('after ' + event.arguments['word'])\n"
+    "def approve(request):\n    from kedi.agent_adapter.approvals.policy import ApprovalDecision\n"
+    "    SEEN.append('asked ' + request.arguments['word'])\n    return ApprovalDecision.allow()\n"
+    "```\n> approval: `approve`\n> hooks:\n    pre_tool_use: `before`\n    post_tool_use: `after`\n"
+    "[a] << Run one two\n[b] << Name a fruit for Oslo, after <a>\n= <`(b, SEEN)[1]`> / <b>\n"
+)
+# ... or in a list of the program, through a Kedi procedure.
+SOURCES["native_binding"] = (
+    "```\nfrom harness_tools import allow\n```\n[seen: list[str]] = `[]`\n@before(x: str):\n  `seen.append('before ' + x)`\n"
+    "@approve(x: str) -> bool:\n  `seen.append('asked ' + x)`\n  = `True`\n"
+    "> approval: `lambda request: allow(approve(request.arguments['word']))`\n> hooks:\n    pre_tool_use: `lambda event: (before(event.arguments['word']), None)[1]`\n"
+    "[a] << Run one two\n[b] << Name a fruit for Oslo, after <a>\n= <`(b, seen)[1]`> / <b>\n"
+)
+# The same handlers around a Kedi tool, outside a turn.
+SOURCES["procedure_handlers"] = (
+    "```\nfrom harness_tools import allow, file_report\n```\n~Weather(summary: str, temp: int)\n"
+    "[seen: list[str]] = `[]`\n@before(x: str):\n  `seen.append('before ' + x)`\n"
+    "@approve(x: str) -> bool:\n  `seen.append('asked ' + x)`\n  = `True`\n"
+    "> approval: `lambda request: allow(approve(request.arguments['city']))`\n> hooks:\n    pre_tool_use: `lambda event: (before(event.arguments['city']), None)[1]`\n> use: file_report\n"
+    "[w: Weather] << File the Ankara report under work\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, seen)[1]`> / <b>\n"
+)
+# Handlers and tools that change a value of the program, each program with one of them. The list
+# is a local of the procedure whose statement asks.
+_FILES = (
+    "```\nfrom harness_tools import allow, file_report\n```\n~Weather(summary: str, temp: int)\n"
+)
+_ASKS = (
+    "[w: Weather] << File the Ankara report under work\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n"
+)
+SOURCES["hook_changes_list"] = _FILES + (
+    "@work() -> str:\n  [seen: list[str]] = `[]`\n  > approval: allow\n  > hooks:\n"
+    "      pre_tool_use: `lambda event: seen.append(event.tool_name)`\n  > use: file_report\n"
+    + "".join(f"  {line}\n" for line in _ASKS.splitlines())
+    + "  = <`(b, seen)[1]`> / <b>\n= <work()>\n"
+)
+SOURCES["approval_changes_list"] = _FILES + (
+    "[seen: list[str]] = `[]`\n"
+    "> approval: `lambda request: allow(seen.append(request.tool_name))`\n> use: file_report\n"
+    + _ASKS
+    + "= <`(b, seen)[1]`> / <b>\n"
+)
+# The handler's procedure assigns the program's number: with Python, and with Kedi's `:=`.
+SOURCES["hook_counts"] = _FILES + (
+    "[seen: int] = `0`\n@bump():\n  ```\n  global seen\n  seen += 1\n  ```\n"
+    "> approval: allow\n> hooks:\n    pre_tool_use: `lambda event: (bump(), None)[1]`\n"
+    "> use: file_report\n" + _ASKS + "= <`(b, seen)[1]`> / <b>\n"
+)
+SOURCES["hook_assigns"] = SOURCES["hook_counts"].replace(
+    "  ```\n  global seen\n  seen += 1\n  ```\n", "  [seen] := `7`\n"
+)
+SOURCES["prompt_hook_changes_list"] = (
+    "[seen: list[str]] = `[]`\n> hooks:\n"
+    "    user_prompt_submit: `lambda event: seen.append('asked')`\n"
+    "[a] << Say hi\n[b] << Name a fruit for Oslo, after <a>\n= <`(b, seen)[1]`> / <b>\n"
+)
+SOURCES["tool_changes_object"] = (
+    "```\nclass Store:\n    def __init__(self):\n        self.items = []\n"
+    "    def note(self, x: str) -> str:\n        '''Note a word.'''\n"
+    "        self.items.append(x)\n        return x\n```\n~Weather(summary: str, temp: int)\n"
+    "[seen: Store] = `Store()`\n[note: Callable] = `seen.note`\n> approval: allow\n> use: note\n"
+    "[w: Weather] << Note the word a\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, seen.items)[1]`> / <b>\n"
+)
+# An answer changed in place: by a line, and by a hook of a later request.
+_ANSWER = (
+    "```\nfrom harness_tools import lookup\n```\n~Weather(summary: str, temp: int)\n> use: lookup\n"
+)
+SOURCES["line_changes_answer"] = _ANSWER + (
+    "[w: Weather] << Weather in Ankara?\n[same: Weather] = `w`\n"
+    "`setattr(w, 'summary', w.summary + '!')`\n[a] << Say hi\n"
+    "[b] << Name a fruit for Oslo, after <a>\n= <`(b, same.summary)[1]`> / <b>\n"
+)
+SOURCES["hook_changes_answer"] = _ANSWER + (
+    "[seen: Weather] << Weather in Ankara?\n`seen.temp`\n> hooks:\n"
+    "    user_prompt_submit: `lambda event: setattr(seen, 'summary', 'changed')`\n"
+    "[a] << Say hi\n[b] << Name a fruit for Oslo, after <a>\n= <`(b, seen.summary)[1]`> / <b>\n"
+)
+# A slow Python tool, and what changes a list of the program while it runs: a tool that is a Kedi
+# procedure, from the same answer, or a line of the program.
+_BESIDE = (
+    "```\nimport time\nfrom harness_tools import slow_lookup\n```\n"
+    "~Weather(summary: str, temp: int)\n[seen: list[str]] = `[]`\n"
+    "@note(x: str) -> str:\n  `(time.sleep(0.1), seen.append(x))`\n  = <x>\n"
+    "> approval: allow\n> use: note\n> use: slow_lookup\n"
+)
+SOURCES["procedure_beside_tool"] = _BESIDE + (
+    "[w: Weather] << Note the word a beside slow_lookup\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, seen)[1]`> / <b>\n"
+)
+SOURCES["line_beside_tool"] = _BESIDE + (
+    "[w: Weather] << Weather in Ankara via slow_lookup\n"
+    "`(time.sleep(0.2), seen.append('line'))`\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, seen)[1]`> / <b>\n"
+)
+# A line that changes a list of the program and one of the prelude, and then fails, in a procedure:
+# a tool, whose error the model reads, or one Python calls, which goes on.
+_FAILS = (
+    "```\nLOG = []\n```\n~Weather(summary: str, temp: int)\n[seen: list[str]] = `[]`\n"
+    "@note(x: str) -> str:\n  > tool:\n      risk: read_only\n"
+    "  `(seen.append(x), LOG.append(x), int(x))`\n  = <x>\n"
+)
+SOURCES["tool_line_fails"] = _FAILS + (
+    "> use: note\n[w: Weather] << Note the word a\n"
+    "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, seen, LOG)[1:]`> / <b>\n"
+)
+SOURCES["called_line_fails"] = _FAILS + (
+    "```\ntry:\n    note('a')\nexcept Exception:\n    pass\n```\n"
+    "[b] << Name a fruit for Oslo\n= <`(b, seen, LOG)[1:]`> / <b>\n"
+)
+# The procedure's line leaves a value pickle cannot write instead.
+for _name in ("tool_line_fails", "called_line_fails"):
+    SOURCES[_name.replace("fails", "unrecordable")] = SOURCES[_name].replace(
+        "  `(seen.append(x), LOG.append(x), int(x))`\n", "  [rows: Any] = `(n for n in x)`\n"
+    )
 # Two prompts to an ACP agent, the second built from the first's answer.
 SOURCES["acp"] = (
     "```\nfrom harness_tools import ACP_COMMAND\n```\n> agent: acp:\n    command: `ACP_COMMAND`\n"
@@ -791,6 +926,10 @@ def tool_args(user_text: str) -> dict[str, str]:
 
 
 def tool_calls(user_text: str) -> list[tuple[str, dict[str, str]]]:
+    if "beside slow_lookup" in user_text:
+        return [("slow_lookup", {"city": "Ankara"}), ("note", {"x": "a"})]
+    if "via slow_lookup" in user_text:
+        return [("slow_lookup", {"city": "Ankara"})]
     if "Delegate" in user_text:
         return [("delegate_task", {"subagent": "child", "task": "Say hi"})]
     if "via skill" in user_text:
@@ -928,6 +1067,17 @@ def jsonrpc_adapter() -> Any:
     return _BRIDGE[0]
 
 
+def native_adapter() -> Any:
+    """A bridge with a tool of its own (native_bridge.py): the program's hooks and approvals run
+    for it inside the turn."""
+    from kedi.agent_adapter.adapters.jsonrpc import JsonRpcAdapter
+
+    if not _BRIDGE:
+        script = Path(__file__).with_name("native_bridge.py")
+        _BRIDGE.append(JsonRpcAdapter([sys.executable, str(script), str(STATE / "events.jsonl")]))
+    return _BRIDGE[0]
+
+
 def pydantic_adapter() -> Any:
     from kedi.agent_adapter.adapters.pydantic import PydanticAdapter
     from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
@@ -1026,6 +1176,7 @@ def langchain_adapter() -> Any:
                 and m.name
                 in (
                     "lookup",
+                    "slow_lookup",
                     "record",
                     "file_report",
                     "note",
@@ -1049,6 +1200,7 @@ def langchain_adapter() -> Any:
             on_request(kind, user_text)
             internal = (
                 "lookup",
+                "slow_lookup",
                 "record",
                 "file_report",
                 "note",
@@ -1206,6 +1358,7 @@ def main() -> None:
         "pydantic": pydantic_adapter,
         "langchain": langchain_adapter,
         "jsonrpc": jsonrpc_adapter,
+        "native": native_adapter,
     }.get(ADAPTER, pydantic_adapter)
     real = app._build_runtime_adapter
 

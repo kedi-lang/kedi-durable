@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
-from kedi_durable import codec
-from kedi_durable.hooks import DurableHook, _python_label, _python_record
+from kedi_durable import bindings, codec
+from kedi_durable.hooks import DurableHook, _python_label
 
 
 class Runtime:
@@ -92,28 +92,79 @@ def test_a_pending_promise_is_left_alone_by_a_snapshot_and_resolved_in_a_record(
     assert codec.state([KediPromise(pending, "a")], Runtime({})) is None
 
 
+class Line:
+    """A Python line of a program, as Kedi hands it over: the names in it, and the bindings."""
+
+    runtime = None
+
+    def __init__(self, held: dict[str, Any], *names: str) -> None:
+        self.held = held
+        self._names = frozenset(names)
+
+    def names(self) -> frozenset[str]:
+        return self._names
+
+    def bindings(self) -> dict[str, Any]:
+        return dict(self.held)
+
+    def rebind(self, rebound: dict[str, Any], changed: dict[str, Any]) -> None:
+        self.held.update({**rebound, **changed})
+
+
 def test_a_record_keeps_assignments_changes_and_shared_objects() -> None:
     shared: list[str] = ["a"]
     other: list[str] = []
-    before = {"out": shared, "y": 1, "keep": other, "b": None}
-    snapshots = {"out": codec.snapshot(shared, None), "y": codec.SKIP}
+    line = Line({"out": shared, "y": 1, "keep": other, "b": None}, "out", "y")
+    watch = bindings.Watch(line)
     shared.append("b")  # in place: the code named "out"
-    after = {"out": shared, "y": 2, "keep": other, "b": other}  # and it ran `b = keep`
-    record = _python_record(before, snapshots, other, after, None)
+    line.held.update(y=2, b=other)  # and it ran `b = keep`
+    watch.left()
+    record = watch.record(other)
     assert record["rebound"] == {"y": 2}
     # What each assigned binding held before: 1, and None.
     assert record["rebound_from"] == {"y": codec.state(1, None), "b": codec.state(None, None)}
     assert record["shared"] == {"b": "keep"}  # assigned an object "keep" holds: kept by name
     assert record["changed"] == {"out": ["a", "b"]}
     assert record["result"] is None and record["result_alias"] == "keep"
-    fresh = _python_record(before, {}, ["new"], {**after, "z": ["new"]}, None)
-    assert fresh["rebound"]["z"] == ["new"] and fresh["result_alias"] is None
+    again = bindings.Watch(line)
+    line.held["z"] = ["new"]
+    again.left()
+    fresh = again.record(["new"])
+    assert fresh["rebound"] == {"z": ["new"]} and fresh["result_alias"] is None
+
+
+def answered(value: Any) -> Any:
+    """A binding that holds an answer which has come: Kedi keeps the promise there."""
+    from kedi.promise import KediPromise
+
+    future: Future[Any] = Future()
+    future.set_result({"w": value})
+    return KediPromise(future, "w")
+
+
+def test_an_answer_changed_in_place_is_recorded_and_changed_again() -> None:
+    line = Line({"w": answered({"temp": 21}), "same": None}, "w")
+    watch = bindings.Watch(line)
+    answer = codec.settled(line.held["w"])
+    answer["temp"] = 22
+    line.held["same"] = answer  # and it ran `same = w`
+    watch.left()
+    record = watch.record(answer)
+    assert record["changed"] == {"w": {"temp": 22}} and record["shared"] == {"same": "w"}
+    assert record["result_alias"] == "w"
+    # On a resume the answer is there again, as the model gave it.
+    resumed = Line({"w": answered({"temp": 21}), "same": None}, "w")
+    held = codec.settled(resumed.held["w"])
+    result = bindings.Replay(
+        resumed, codec.loads(codec.dumps(record, None, what="x"), None)
+    ).apply()
+    assert held == {"temp": 22} and result is held and resumed.held["same"] is held
 
 
 def test_a_change_in_place_keeps_the_object() -> None:
     from pydantic import BaseModel
 
-    from kedi_durable.hooks import _change_in_place
+    from kedi_durable.bindings import change_in_place
 
     class Model(BaseModel):
         n: int
@@ -126,13 +177,13 @@ def test_a_change_in_place_keeps_the_object() -> None:
         __slots__ = ("n",)
 
     items, table, members, model, plain = [1], {"a": 1}, {1}, Model(n=1), Plain(1)
-    assert _change_in_place(items, [1, 2]) and items == [1, 2]
-    assert _change_in_place(table, {"b": 2}) and table == {"b": 2}
-    assert _change_in_place(members, {3}) and members == {3}
-    assert _change_in_place(model, Model(n=5)) and model.n == 5
-    assert _change_in_place(plain, Plain(7)) and plain.n == 7
-    assert not _change_in_place(Slotted(), Slotted())
-    assert not _change_in_place(None, [1]) and not _change_in_place([1], (1,))
+    assert change_in_place(items, [1, 2]) and items == [1, 2]
+    assert change_in_place(table, {"b": 2}) and table == {"b": 2}
+    assert change_in_place(members, {3}) and members == {3}
+    assert change_in_place(model, Model(n=5)) and model.n == 5
+    assert change_in_place(plain, Plain(7)) and plain.n == 7
+    assert not change_in_place(Slotted(), Slotted())
+    assert not change_in_place(None, [1]) and not change_in_place([1], (1,))
 
 
 def test_a_python_label_names_the_line_and_the_code() -> None:
@@ -335,42 +386,3 @@ def test_an_artifact_handle_is_recorded_as_its_inventory_and_id(tmp_path: Any) -
         finally:
             _durability._uninstall()
             seam.deactivate(run)
-
-
-def test_the_guard_names_what_changed_and_leaves_what_a_python_unit_records() -> None:
-    """A tool's or a handler's change to a prelude value stops the run; a value a Python unit
-    wrote meanwhile is in that unit's record, and one pickle cannot write is made on every
-    attempt."""
-    import threading
-
-    from kedi_durable import prelude
-
-    namespace: dict[str, Any] = {
-        "notes": [],
-        "count": 0,
-        "client": None,
-        "table": {"a": 1},
-        "held": ["x"],
-        "lock": threading.Lock(),
-    }
-    runtime = Runtime(namespace)
-    guard = prelude.Guard(runtime)
-    assert guard.changed() == []
-    namespace["notes"].append("a")
-    namespace["count"] = 1
-    namespace["client"] = threading.Lock()
-    namespace["new"] = 1
-    del namespace["table"]
-    namespace["held"].append(threading.Lock())  # written before, and now it cannot be
-    namespace["lock"] = threading.Lock()  # never writable: not compared
-    assert guard.changed() == ["count", "held", "new", "notes", "table"]
-
-    guard = prelude.Guard(runtime)
-    with prelude.Watch(runtime, ["notes"]).running():
-        namespace["notes"].append("b")
-        namespace["made"] = 1
-        assert guard.changed() == []
-    assert guard.changed() == []
-    guard = prelude.Guard(runtime)
-    namespace["notes"].append("c")
-    assert guard.changed() == ["notes"]

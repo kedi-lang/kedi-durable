@@ -238,6 +238,29 @@ def test_a_tool_that_failed_after_writing_replays_up_to_its_failure(
     assert effects(harness, "a") == ["run"] and effects(harness, "step_a") == ["run"]
 
 
+@pytest.mark.parametrize("variant", ["tool_line_fails", "called_line_fails"])
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_what_a_line_changed_before_it_failed_is_changed_again(
+    harness: Harness, adapter: str, variant: str
+) -> None:
+    """The model reads a tool's error, or Python catches a procedure's, and the program goes on
+    with what the failing line had changed. The line's record held its error only: a resume went
+    on with ``[]``."""
+    crashed = harness.run(adapter, variant, CRASH="fruit")
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run(adapter, variant, PHASE="resume")
+    assert resumed.outcome.get("result") == '[["a"],["a"]] / fig-Oslo-resume', resumed.outcome
+
+
+@pytest.mark.parametrize("variant", ["tool_line_unrecordable", "called_line_unrecordable"])
+def test_a_value_a_procedures_line_cannot_record_stops_the_run(
+    harness: Harness, variant: str
+) -> None:
+    """Also when the program catches the error: it would go on without the value on a resume."""
+    stopped = harness.run("pydantic", variant)
+    assert "a durable run cannot record" in stopped.outcome.get("error", ""), stopped.outcome
+
+
 @pytest.mark.parametrize(
     ("adapter", "variant"),
     [

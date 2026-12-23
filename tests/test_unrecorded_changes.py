@@ -1,0 +1,73 @@
+"""A tool, a hook's handler or an approval handler that changes a value of the program: its record
+does not hold the change, so the run stops rather than lose it on a resume."""
+
+from __future__ import annotations
+
+import pytest
+from conftest import Harness
+
+ADAPTERS = ["pydantic", "langchain"]
+
+HANDLERS = [
+    "hook_changes_list",
+    "approval_changes_list",
+    "hook_counts",
+    "hook_assigns",
+    "prompt_hook_changes_list",
+    "tool_changes_object",
+    "hook_changes_answer",
+    "procedure_handlers",
+]
+
+
+@pytest.mark.parametrize("variant", HANDLERS)
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_a_handler_or_a_tool_that_changes_a_program_value_stops_the_run(
+    harness: Harness, adapter: str, variant: str
+) -> None:
+    """A probe saw a resumed run end with ``[]`` where the whole run ended with the entry a hook
+    appended, and no error: also through a procedure the handler calls, whose own lines are
+    recorded and never reached on a resume."""
+    for phase in ("run", "resume"):
+        stopped = harness.run(adapter, variant, PHASE=phase)
+        error = stopped.outcome.get("error", "")
+        assert "does not record that yet" in error, stopped.outcome
+        # A method of a program object: a resume makes the method again with an object of its own.
+        name = "note" if variant == "tool_changes_object" else "seen"
+        assert f"the program's '{name}'" in error, stopped.outcome
+
+
+@pytest.mark.parametrize("variant", ["native_prelude", "native_binding"])
+def test_a_handler_a_harness_runs_for_its_own_tool_stops_the_run(
+    harness: Harness, variant: str
+) -> None:
+    """The hooks and approvals of a harness's own tools run inside its turn, which replays whole:
+    what they changed was lost the same way."""
+    for phase in ("run", "resume"):
+        stopped = harness.run("native", variant, PHASE=phase)
+        error = stopped.outcome.get("error", "")
+        assert "does not record that yet" in error and "seen" in error.lower(), stopped.outcome
+        assert "pre_tool_use hooks of the rpc turn" in error, stopped.outcome
+
+
+@pytest.mark.parametrize("variant", ["procedure_beside_tool", "line_beside_tool"])
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_a_value_a_line_changes_beside_a_tool_does_not_stop_the_run(
+    harness: Harness, adapter: str, variant: str
+) -> None:
+    """The line's record holds the change, and the tool that runs meanwhile did not make it."""
+    crashed = harness.run(adapter, variant, CRASH="fruit")
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run(adapter, variant, PHASE="resume")
+    word = "line" if variant == "line_beside_tool" else "a"
+    assert resumed.outcome.get("result") == f'["{word}"] / fig-Oslo-resume', resumed.outcome
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_an_answer_a_line_changes_is_changed_again(harness: Harness, adapter: str) -> None:
+    """A binding holds the promise of an answer, and the line changes the answer: a probe saw the
+    change lost on a resume. Another binding given the same answer stays the same object."""
+    crashed = harness.run(adapter, "line_changes_answer", CRASH="fruit")
+    assert crashed.returncode == 17, crashed.outcome
+    resumed = harness.run(adapter, "line_changes_answer", PHASE="resume")
+    assert resumed.outcome.get("result") == "sunny! / fig-Oslo-resume", resumed.outcome

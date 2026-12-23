@@ -8,16 +8,10 @@ classes it reaches through them.
 
 Not seen: a value pickle cannot write (a connection, a lock), and what a closure or a module
 keeps to itself.
-
-What a *tool* or a hook's handler changes in the prelude is not recorded yet: its unit records
-its result only, so a resume would lose the change without an error. Until it is recorded,
-:class:`Guard` tells that it happened, and the run stops.
 """
 
 from __future__ import annotations
 
-import threading
-from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -33,6 +27,9 @@ from types import (
 from typing import Any
 
 from . import codec
+from .bindings import change_in_place
+from .engine import Divergence, DurableRun
+from .writes import Target
 
 
 @lru_cache(maxsize=4096)
@@ -111,23 +108,6 @@ _inner: ContextVar[dict[tuple[int, str], str] | None] = ContextVar(
 value's name, with the fingerprint each was changed from: the outer unit records them."""
 
 
-_lock = threading.Lock()
-_busy: Counter[tuple[int, str]] = Counter()
-"""The prelude values a Python unit that runs now may be changing, by the prelude's id and the
-value's name."""
-_written: Counter[tuple[int, str]] = Counter()
-"""How many Python units that could write each prelude value have ended, live or replayed."""
-_units = {"running": 0, "ended": 0}
-"""Python units running now, and ended so far: one may have given the prelude a new name."""
-
-
-def wrote(namespace: Any, names: Iterable[str]) -> None:
-    """A Python unit wrote these prelude values, or could have: its record holds what it did."""
-    with _lock:
-        _written.update((id(namespace), name) for name in names)
-        _units["ended"] += 1
-
-
 class Watch:
     """The prelude values one Python unit can change, as they were before it ran."""
 
@@ -138,41 +118,47 @@ class Watch:
             name: (value, codec.snapshot(value, runtime))
             for name, value in _reachable(self._namespace, names).items()
         }
+        self._after: dict[str, tuple[Any, Any]] = {}
         self._changes: dict[tuple[int, str], str] = {}
+
+    def found(self) -> dict[Target, tuple[Any, Any]]:
+        """The values, each with its mark, as they were."""
+        return {
+            ("prelude", id(self._namespace), name): (value, codec.marked(value, snap))
+            for name, (value, snap) in self._before.items()
+        }
+
+    def left(self) -> dict[Target, Any]:
+        """The line is over: the marks of the values as it left them."""
+        for name in self._before:
+            now = dict.get(self._namespace, name)
+            self._after[name] = now, codec.snapshot(now, self._runtime)
+        return {
+            ("prelude", id(self._namespace), name): codec.marked(now, snap)
+            for name, (now, snap) in self._after.items()
+        }
 
     @contextmanager
     def running(self) -> Iterator[None]:
         """While the line runs: units inside it report what they change in the prelude."""
-        keys = [(id(self._namespace), name) for name in self._before]
-        with _lock:
-            _busy.update(keys)
-            _units["running"] += 1
         token = _inner.set(self._changes)
         try:
             yield
         finally:
             _inner.reset(token)
-            with _lock:
-                _written.update(keys)
-                _busy.subtract(keys)
-                _units["running"] -= 1
-                _units["ended"] += 1
 
     def record(self) -> dict[str, tuple[Any, str]]:
         """What changed: each value now, and the fingerprint of the state it was changed from."""
         changed: dict[str, tuple[Any, str]] = {}
         for name, (value, snap) in self._before.items():
+            now, after = self._after[name]
             if not dict.__contains__(self._namespace, name):
                 continue
-            now = dict.__getitem__(self._namespace, name)
-            if snap is codec.OPAQUE or codec.snapshot(now, self._runtime) is codec.OPAQUE:
+            if snap is codec.OPAQUE or after is codec.OPAQUE:
                 continue  # pickle cannot write it: a client the prelude makes on first use
-            if snap is codec.SKIP:
-                if now is value or (type(now) is type(value) and now == value):
-                    continue
-                changed[name] = (now, codec.state(value, self._runtime) or "")
-            elif codec.snapshot(now, self._runtime) != snap:
-                changed[name] = (now, codec.fingerprint(snap))
+            if codec.marked(now, after) != codec.marked(value, snap):
+                start = codec.state(value, self._runtime) if snap is codec.SKIP else None
+                changed[name] = (now, start or codec.fingerprint(snap))
         for (owner, name), start in self._changes.items():
             if name in changed:
                 continue
@@ -186,6 +172,41 @@ class Watch:
         return changed
 
 
+class Replay:
+    """What a line's record did to the prelude's values, done again."""
+
+    def __init__(self, runtime: Any, changes: Mapping[str, tuple[Any, str]]) -> None:
+        self._runtime = runtime
+        self._namespace = runtime._prelude_env
+        self._changes = changes
+
+    def found(self) -> dict[Target, tuple[Any, Any]]:
+        now = {name: dict.get(self._namespace, name) for name in self._changes}
+        return {
+            ("prelude", id(self._namespace), name): (value, codec.mark(value, self._runtime))
+            for name, value in now.items()
+        }
+
+    def left(self) -> dict[Target, Any]:
+        return {target: mark for target, (_, mark) in self.found().items()}
+
+    def apply(self, run: DurableRun, label: str) -> None:
+        for name, (value, start) in self._changes.items():
+            now = dict.get(self._namespace, name)
+            if codec.state(now, self._runtime) != start:
+                raise run.stop(
+                    Divergence(
+                        f"{label} changed {name!r}, a value of the prelude, and on resume it is "
+                        "not in the state it was changed from: a tool changed it, which no record "
+                        "holds, or the prelude makes it differently now. The run stops rather "
+                        "than go on with another value."
+                    )
+                )
+            if not change_in_place(now, value):
+                dict.__setitem__(self._namespace, name, value)
+        report(self._namespace, {name: start for name, (_, start) in self._changes.items()})
+
+
 def report(namespace: Any, changed: Mapping[str, str]) -> None:
     """Tell the Python unit around this one what it changed: that unit replays without it."""
     outer = _inner.get()
@@ -194,71 +215,14 @@ def report(namespace: Any, changed: Mapping[str, str]) -> None:
             outer.setdefault((id(namespace), name), start)
 
 
-_CODE = (ModuleType, type, FunctionType, MethodType, BuiltinFunctionType)
+CODE = (ModuleType, type, FunctionType, BuiltinFunctionType)
+"""What a namespace holds besides its data."""
 
 
-def _data(namespace: Any) -> dict[str, Any]:
+def data(namespace: Any) -> dict[str, Any]:
     """The prelude's values that are not its code: what a tool or a handler could change."""
     return {
         name: value
         for name, value in list(dict.items(namespace))
-        if not name.startswith("__") and not isinstance(value, _CODE)
+        if not name.startswith("__") and not isinstance(value, CODE)
     }
-
-
-class Guard:
-    """Every value of the prelude, the program's and its imported modules', as it was before
-    Python ran that the run replays from a record without recording what it does to them: a
-    tool, or a hook's handlers."""
-
-    def __init__(self, runtime: Any) -> None:
-        runtimes = [runtime, *getattr(runtime, "_module_runtimes", {}).values()]
-        self._before: list[tuple[Any, Any, dict[str, tuple[Any, Any]], dict[str, int]]] = []
-        self._ended = _units["ended"]
-        seen: set[int] = set()
-        for owner in runtimes:
-            namespace = getattr(owner, "_prelude_env", None)
-            if not isinstance(namespace, dict) or id(namespace) in seen:
-                continue
-            seen.add(id(namespace))
-            values = {
-                name: (value, codec.snapshot(value, owner))
-                for name, value in _data(namespace).items()
-            }
-            with _lock:
-                written = {name: _written[(id(namespace), name)] for name in values}
-            self._before.append((owner, namespace, values, written))
-
-    def changed(self) -> list[str]:
-        """The values that differ now, by name. Left out: one a Python unit wrote meanwhile (its
-        record holds that), and one pickle could not write before (a connection), or that was a
-        plain value and is such an object now (a client made on first use)."""
-        names: list[str] = []
-        with _lock:
-            python_ran = bool(_units["running"]) or _units["ended"] != self._ended
-        for owner, namespace, values, written in self._before:
-            now = _data(namespace)
-            for name in values.keys() | now.keys():
-                key = (id(namespace), name)
-                with _lock:
-                    if _busy[key] or _written[key] != written.get(name, 0):
-                        continue
-                if name not in values or name not in now:
-                    if not python_ran:  # a name a Python unit made or removed is in its record
-                        names.append(name)
-                    continue
-                value, snap = values[name]
-                after = codec.snapshot(now[name], owner)
-                if snap is codec.OPAQUE or (after is codec.OPAQUE and snap is codec.SKIP):
-                    continue  # a client made on first use: every attempt makes its own
-                if after is codec.OPAQUE:
-                    names.append(name)  # a value that could be written, and now cannot
-                elif snap is codec.SKIP or after is codec.SKIP:
-                    same = now[name] is value or (
-                        type(now[name]) is type(value) and now[name] == value
-                    )
-                    if not same:
-                        names.append(name)
-                elif after != snap:
-                    names.append(name)
-        return sorted(names)
