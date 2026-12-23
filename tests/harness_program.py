@@ -64,10 +64,13 @@ def record(id: int, usage: str) -> str:
 
 
 @kedi.tool(risk="mutating")
-def file_report(city: str) -> str:
-    """File the weather report for a city in the work folder."""
+def file_report(city: str, day: str = "today") -> str:
+    """File the weather report for a city in the work folder. (The model never gives ``day``, so
+    the call that is approved has an argument the model's call had not.)"""
+    crash_at("report_before_effect")
     log("effect", tool="file_report", city=city)
     (STATE / "work" / "report.txt").write_text(f"{city}: sunny 21")
+    crash_at("report_after_effect")
     return f"filed {city}"
 
 
@@ -79,12 +82,33 @@ def flaky(city: str) -> str:
 
 
 def approve(request: Any) -> Any:
-    """An approval handler with an effect the tests count: it allows."""
+    """An approval handler with an effect the tests count: it allows, and in a resume answers
+    what SECOND names (deny; edit: another city, another word)."""
     from kedi.agent_adapter.approvals.policy import ApprovalDecision
 
     log("effect", tool="approve")
     crash_at("in_approval")
-    return ApprovalDecision.allow(reason="checked")
+    second = os.environ.get("SECOND") if PHASE != "run" else None
+    if second == "deny":
+        return ApprovalDecision.deny(reason="not any more")
+    if second == "edit":
+        other = {"x": "b"} if "x" in request.arguments else {"city": "Izmir"}
+        return ApprovalDecision.edit(other, reason="the other one")
+    return ApprovalDecision.allow(reason=f"checked in {PHASE}")
+
+
+class Remembering:
+    """An approval handler that keeps state, as Kedi's terminal handler does: a resume tells it
+    what a finished call was answered."""
+
+    def __call__(self, request: Any) -> Any:
+        return approve(request)
+
+    def restore(self, request: Any, decision: Any) -> None:
+        log("restored", tool=request.tool_name, decision=decision.decision)
+
+
+remember = Remembering()
 
 
 def refuse(request: Any) -> Any:
@@ -419,10 +443,25 @@ SOURCES = {
         "~Weather(summary: str, temp: int)\n> approval: `approve`\n> use: file_report\n"
         "[w: Weather] << File the Ankara report under work\n" + WORLD_END
     ),
+    "approval_remembered": (
+        "```\nfrom harness_tools import remember, file_report, report_saved\n```\n"
+        "~Weather(summary: str, temp: int)\n> approval: `remember`\n> use: file_report\n"
+        "[w: Weather] << File the Ankara report under work\n" + WORLD_END
+    ),
     "approval_denied": (
         "```\nfrom harness_tools import refuse, file_report, report_saved\n```\n"
         "~Weather(summary: str, temp: int)\n> approval: `refuse`\n> use: file_report\n"
         "[w: Weather] << File the Ankara report under work\n" + WORLD_END
+    ),
+    # The approved call is a Kedi procedure of two steps, each appending to an outer list; the
+    # list is read only after the crash.
+    "approved_procedure": (
+        "```\nfrom harness_tools import approve, counted, crash_at\n```\n"
+        "~Weather(summary: str, temp: int)\n[log: list[str]] = `[]`\n@note(x: str) -> str:\n"
+        "  `log.append(counted('first ' + x))`\n  [hi] << Say hi\n  `(hi, crash_at('note_' + x))`\n"
+        "  `log.append(counted('second ' + x))`\n  = noted\n"
+        "> approval: `approve`\n> use: note\n[w: Weather] << Note the word a\n"
+        "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, log)[1]`> / <b>\n"
     ),
     # Hooks: one sees every prompt, one edits the tool's arguments.
     "hooked": (
@@ -517,6 +556,9 @@ SOURCES["failing_note"] = (
     "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, log)[1]`> / <b>\n"
 )
 SOURCES["bridge_failing_note"] = SOURCES["failing_note"].replace(
+    "> use: note", "> history: enabled\n> use: note"
+)
+SOURCES["bridge_approved_procedure"] = SOURCES["approved_procedure"].replace(
     "> use: note", "> history: enabled\n> use: note"
 )
 # Python changes values the prelude defines: directly, and through a function that calls another.
@@ -1129,6 +1171,20 @@ def main() -> None:
             return handle
 
         ArtifactManager._store_serialized = slow  # type: ignore[method-assign]
+    if CRASH == "after_approval":
+        # The process dies with the approval on disk, before the call it decides starts.
+        from kedi_durable.engine import DurableRun
+
+        record = DurableRun._record
+
+        def recorded(self: Any, unit: Any, *a: Any) -> Any:
+            future = record(self, unit, *a)
+            if unit.kind == "approval":
+                future.result()
+                crash_at("after_approval")
+            return future
+
+        DurableRun._record = recorded  # type: ignore[method-assign]
     if CRASH == "after_artifact":
         # The process dies after Kedi wrote the artifact, before the unit that made it is recorded.
         from kedi.artifacts.manager import ArtifactManager

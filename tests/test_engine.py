@@ -92,6 +92,75 @@ def test_a_tool_that_raises_forgets_its_start(journal: Journal) -> None:
     assert journal.units("r") == {}
 
 
+def test_a_tool_that_raises_forgets_the_approval_it_ran_on(journal: Journal) -> None:
+    """The run may come back to the call (a caught error, a resume): it is asked about again."""
+    run = make_run(journal)
+    approval = run.name("approval", "d", "approval of t", site="s:c1", about="tool:s:c1")
+    other = run.name("approval", "d", "approval of u", site="s:c10", about="tool:s:c10")
+    for unit in (approval, other):
+        run.run(unit, lambda: b"allowed")
+
+    def fail() -> str:
+        raise ValueError("bad input")
+
+    with pytest.raises(ValueError):
+        run.run(run.name("tool", "d", "tool t()", call_id="c1"), fail)
+    assert journal.units("r").keys() == {"approval:s:c10#0"}
+
+
+class NeedsApproval(Exception):
+    """How a call says, before its body runs, that it needs an approval."""
+
+
+async def needs_approval() -> str:
+    raise NeedsApproval
+
+
+def test_a_call_that_waits_for_an_approval_is_not_started(
+    journal: Journal, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its trial start is no run of it: a resume does not warn about it, and lets it ask again
+    before it looks the approved call up."""
+    for _ in range(2):
+        run = make_run(journal, interrupted_tools="ask")
+        unit = run.name("tool", "d1", "tool t()", call_id="c1")
+        with pytest.raises(NeedsApproval):
+            asyncio.run(run.arun(unit, needs_approval, waits=(NeedsApproval,)))
+        approved = run.name("tool", "d2", "tool t()", call_id="c1")  # its approval edited it
+        assert run.run(approved, lambda: "ok") == "ok"
+        assert {k: r.status for k, r in journal.units("r").items()} == {
+            "wait:tool:s:c1": "done",
+            "tool:s:c1": "done",
+        }
+    assert run.counts.replayed == 1 and run.counts.live == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_a_call_that_no_longer_asks_stops_a_strict_run_and_goes_on_in_a_lenient_one(
+    journal: Journal,
+) -> None:
+    first = make_run(journal)
+    unit = first.name("tool", "d", "tool t()", call_id="c1")
+    with pytest.raises(NeedsApproval):
+        asyncio.run(first.arun(unit, needs_approval, waits=(NeedsApproval,)))
+    first.run(first.name("model", "d", "a model request"), lambda: "built from it")
+
+    async def ran() -> str:
+        return "ok"
+
+    strict = make_run(journal)
+    with pytest.raises(Divergence, match="ran without one now"):
+        unit = strict.name("tool", "d", "tool t()", call_id="c1")
+        asyncio.run(strict.arun(unit, ran, waits=(NeedsApproval,)))
+    with pytest.raises(Divergence):
+        strict.run(strict.name("model", "d", "a model request"), lambda: "not sent")
+    lenient = make_run(journal, divergence="lenient")
+    unit = lenient.name("tool", "d", "tool t()", call_id="c1")
+    assert asyncio.run(lenient.arun(unit, ran, waits=(NeedsApproval,))) == "ok"
+    assert lenient.run(lenient.name("model", "d", "a model request"), lambda: "new") == "new"
+    assert journal.units("r")["tool:s:c1"].status == "done"
+
+
 @pytest.mark.parametrize("stop", [KeyboardInterrupt, asyncio.CancelledError])
 def test_a_tool_stopped_by_ctrl_c_or_cancellation_keeps_its_start(
     journal: Journal, stop: type[BaseException]

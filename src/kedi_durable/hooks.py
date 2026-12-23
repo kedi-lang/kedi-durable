@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from pydantic import TypeAdapter
-from pydantic_ai.exceptions import ToolRetryError
+from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolRetryError
 from pydantic_ai.messages import ModelResponse
 from pydantic_core import to_jsonable_python
 
@@ -32,6 +32,8 @@ from .engine import Divergence, DurableError, DurableRun, ReplayedFailure, curre
 from .naming import call_path, canonical_langchain_messages, canonical_pydantic_messages, digest_of
 
 _RESPONSE = TypeAdapter(ModelResponse)
+_WAITS = (ApprovalRequired, CallDeferred)
+"""How a Pydantic AI call says that it needs an approval, before its body runs."""
 
 
 @dataclass
@@ -124,7 +126,7 @@ def _calls_of(run: DurableRun, turn: Any) -> list[tuple[str, Any]]:
     return sorted(
         (
             (key, record)
-            for key, record in run.recorded.items()
+            for key, record in list(run.recorded.items())  # other threads record meanwhile
             if key.startswith(prefix) and ">" not in key[len(prefix) :]
         ),
         key=lambda item: item[1].seq,
@@ -495,7 +497,7 @@ class DurableHook:
             live.append(outcome)
             return self._tool_record(outcome, attempts[0], unit.label)
 
-        payload = await run.arun(unit, execute)
+        payload = await run.arun(unit, execute, waits=() if call.settled else _WAITS)
         return self._tool_outcome(live, payload)
 
     def tool_call_sync(self, call: Any, send: Any) -> Any:
@@ -564,6 +566,12 @@ class DurableHook:
         """An approval is named by the tool call it is about, and counted there: several
         policies, or a second approval after an edit that raised the risk, ask in turn."""
         site = _site(call.frames)
+        outer = current_unit()
+        about = None
+        if outer is not None and outer.site == site:
+            about = outer.key  # a call of a harness turn, which its approval is asked inside
+        elif call.call_id is not None:
+            about = f"tool:{f'{outer.key}>' if outer is not None else ''}{site}:{call.call_id}"
         if call.call_id is not None:
             site = f"{site}:{call.call_id}"
         subject = {
@@ -571,10 +579,28 @@ class DurableHook:
             "arguments": to_jsonable_python(call.arguments, fallback=str),
             "risk": call.risk,
         }
-        return run.name("approval", digest_of(subject), f"approval of {call.tool}", site=site)
+        return run.name(
+            "approval",
+            digest_of(subject),
+            f"approval of {call.tool}",
+            site=site,
+            risk=call.risk,
+            about=about,
+        )
+
+    def _answer(self, run: DurableRun, unit: Any, call: Any, decision: Any) -> bytes:
+        """An approval's record. One asked again about a call that was cut may answer otherwise
+        than the first time (a denial, other arguments): then the call is another one."""
+        first = run.first_answer(unit)
+        if first is not None:
+            before = codec.loads(cast(bytes, first), self._runtime)
+            if _runs_with(before, call) != _runs_with(_decision_record(decision), call):
+                run.another_call(unit)
+        return codec.dumps(_decision_record(decision), self._runtime, what=unit.label)
 
     def approval(self, call: Any, decide: Any) -> Any:
-        """A decision of a dynamic approval handler: asked once, replayed after."""
+        """A decision of a dynamic approval handler: asked once for each run of the call it is
+        about, and replayed with a call that finished."""
         run = self._active()
         if run is None:
             return decide()
@@ -584,7 +610,7 @@ class DurableHook:
         def ask() -> bytes:
             with self._unrecorded(run, unit.label):
                 live.append(decide())
-            return codec.dumps(_decision_record(live[0]), self._runtime, what=unit.label)
+            return self._answer(run, unit, call, live[0])
 
         payload = run.run(unit, ask)
         return live[0] if live else _decision(codec.loads(payload, self._runtime))
@@ -599,7 +625,7 @@ class DurableHook:
         async def ask() -> bytes:
             with self._unrecorded(run, unit.label):
                 live.append(await decide())
-            return codec.dumps(_decision_record(live[0]), self._runtime, what=unit.label)
+            return self._answer(run, unit, call, live[0])
 
         payload = await run.arun(unit, ask)
         return live[0] if live else _decision(codec.loads(payload, self._runtime))
@@ -879,7 +905,14 @@ class DurableHook:
                 key = f"{prefix}{n}"
             state.reached.add(key)
             self._named_calls.add(key)
-        unit = run.unit_at(key, digest, label, risk=call.risk, reentrant=call.procedure)
+        unit = run.unit_at(
+            key,
+            digest,
+            label,
+            risk=call.risk,
+            reentrant=call.procedure,
+            site=_site(state.turn.frames),
+        )
         record = {
             "tool": call.tool,
             "arguments": call.arguments,
@@ -1086,6 +1119,14 @@ def _decision_record(decision: Any) -> dict[str, Any]:
         "edit_arguments": None if edit is None else dict(edit),
         "reason": decision.reason,
     }
+
+
+def _runs_with(record: dict[str, Any], call: Any) -> str | None:
+    """What an approval's answer lets the call run with: its arguments, or nothing (a denial)."""
+    if record["decision"] == "deny":
+        return None
+    edited = record["edit_arguments"]
+    return digest_of(to_jsonable_python(call.arguments if edited is None else edited, fallback=str))
 
 
 def _decision(record: dict[str, Any]) -> Any:

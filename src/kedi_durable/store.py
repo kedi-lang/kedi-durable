@@ -347,12 +347,15 @@ class Journal:
         key: str,
         unit: RecordedUnit,
         inventories: Sequence[tuple[str, str]] = (),
+        forget: Sequence[str] = (),
     ) -> Future[None]:
         """Record ``unit``, and in the same transaction the artifact inventories it leaves
-        (``(session, state)``): on disk both are there, or neither."""
+        (``(session, state)``) and without the units it makes void (``forget``, by key): on disk
+        all of it is there, or nothing."""
         now = time.time()
 
         def op(db: sqlite3.Connection) -> None:
+            _delete(db, run_id, forget)
             db.execute(
                 "INSERT OR REPLACE INTO units VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
@@ -387,11 +390,14 @@ class Journal:
 
         return self.submit(op).result()
 
-    def delete_unit(self, run_id: str, key: str) -> Future[None]:
-        def op(db: sqlite3.Connection) -> None:
-            db.execute("DELETE FROM units WHERE run_id = ? AND key = ?", (run_id, key))
+    def delete_units(self, run_id: str, keys: Sequence[str]) -> Future[None]:
+        return self.submit(lambda db: _delete(db, run_id, keys))
 
-        return self.submit(op)
+
+def _delete(db: sqlite3.Connection, run_id: str, keys: Sequence[str]) -> None:
+    db.executemany(
+        "DELETE FROM units WHERE run_id = ? AND key = ?", [(run_id, key) for key in keys]
+    )
 
 
 def _units(db: sqlite3.Connection, run_id: str) -> dict[str, RecordedUnit]:

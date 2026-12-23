@@ -116,10 +116,19 @@ the run's artifact lifetime): a journal an older kedi-durable wrote is refused, 
     the interrupted-tool policy (`ask` stops with `UnknownOutcome`).
   - The bridge's own steps inside a turn (its native tools' approvals and hooks, a judge's
     requests) are part of the turn.
-- **Approvals** a handler decides (a Python handler, a judge, the CLI's question) are units: a
-  resume replays the decision without asking again. An answer that allowed a tool for the rest
-  of the run still holds after a resume. A decision the run died in is asked again, as a hook
-  chain is.
+- **Approvals** a handler decides (a Python handler, a judge, the CLI's question) are units. An
+  approval covers one run of its call:
+  - **The call finished:** a resume replays the decision without asking again. An answer that
+    allowed a tool for the rest of the run still holds after a resume.
+  - **The call was cut** (it started and never finished), or it failed: the approval is asked
+    again before the call starts again. With `interrupted_tools="ask"` the run stops at the call
+    first, before the approval is asked.
+  - **The decision was given and the call had not started,** when the run died: it stands. A
+    decision the run died in is asked again, as a hook chain is.
+  - **The second answer decides.** The same answer lets a Kedi procedure go on after the steps it
+    finished. A denial, or other arguments, makes it another call: a procedure starts over, or
+    does not run, and what the cut one did to the program's values is not there. What a tool did
+    outside the program before it was cut (a file, a message) stays done.
 - **Tool calls** record their value, or the error the model read in its place (a `LookupError`
   the model can correct), and how many attempts they made. A replayed call charges those attempts
   against `tool_attempt_limit`, as a replayed request counts against `request_limit`.
@@ -261,7 +270,8 @@ would move with it.
     fallback, the two differ and the resume stops. This is tested on Pydantic AI; on LangChain
     the same rule is in place and has no test yet.
 - **A tool or Python started and never finished:** its outcome is unknown.
-  - `interrupted_tools="rerun"` (the default) runs it again with a warning.
+  - `interrupted_tools="rerun"` (the default) runs it again with a warning. A tool that needs an
+    approval is asked about again (see Approvals above).
   - `"ask"` asks on a terminal. Without a terminal it stops with `UnknownOutcome`.
   - Python waits for the answers it names before it counts as started, so a crash while it only
     waits is not an interrupted unit.
