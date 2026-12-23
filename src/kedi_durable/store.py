@@ -101,6 +101,14 @@ class RunInfo:
     updated_at: float
     artifact_lifetime: str | None = None  # "keep", seconds, or None: the durable default
 
+    @property
+    def state(self) -> str:
+        """``status``, or "stopped" for a run whose process died. A process on another host may
+        live."""
+        pid = self.owner_pid
+        died = pid is not None and self.owner_host == socket.gethostname() and not _alive(pid)
+        return "stopped" if self.status == "running" and died else self.status
+
 
 _STOP = object()
 
@@ -114,7 +122,7 @@ class Journal:
     """
 
     def __init__(self, path: str | os.PathLike[str], *, fullfsync: bool = True) -> None:
-        self.path = Path(path)
+        self.path = Path(path).absolute()  # the program may change directory
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._pid = os.getpid()
         self._queue: queue.SimpleQueue[Any] = queue.SimpleQueue()
@@ -130,7 +138,11 @@ class Journal:
 
     def _connect(self, fullfsync: bool) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=True)
-        db.execute("PRAGMA journal_mode=WAL")
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.DatabaseError as error:
+            db.close()
+            raise JournalError(f"{self.path} is not a journal: {error}") from error
         db.execute("PRAGMA synchronous=FULL")
         db.execute(f"PRAGMA fullfsync={'ON' if fullfsync else 'OFF'}")
         db.execute("PRAGMA busy_timeout=5000")

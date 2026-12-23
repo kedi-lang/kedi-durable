@@ -88,13 +88,6 @@ def refuse_unsupported(path: Path, texts: list[str]) -> None:
                 )
 
 
-def _release(store: Journal, before: RunInfo) -> None:
-    """Leave the run as it was: a resume that stops before it runs changes nothing."""
-    store.release_run(
-        before.run_id, status=before.status, result=before.result, error=before.error
-    ).result()
-
-
 def artifact_lifetime(keep: bool, expiry: str | float | None) -> str | None:
     """The run's artifact setting as the journal holds it: ``"keep"``, seconds, or None (the
     durable default)."""
@@ -192,162 +185,119 @@ def _imported_modules(path: Path) -> list[Path]:
     return found
 
 
-def run(
-    source: str | os.PathLike[str],
-    *,
-    run_id: str,
-    journal: Journal | str | os.PathLike[str] | None = None,
-    interrupted_tools: InterruptedTools | None = None,
-    divergence: DivergenceMode = "strict",
-    adapter: str = "pydantic",
-    model: str | None = None,
-    mode: str = "direct",
-    args: Mapping[str, Any] | None = None,
-    confirm: Callable[[str], bool] | None = None,
-    keep_artifacts: bool = False,
-    artifact_expiry: str | float | None = None,
-) -> Outcome:
-    """Run ``source`` under ``run_id``, resuming it if the journal already has that run.
-
-    ``interrupted_tools`` defaults to the policy the run recorded when it started (``rerun`` for a
-    new run); passing it on a resume replaces the recorded policy.
-
-    How long artifacts live (see the README's "Artifact lifetime"): by default only a ``ttl`` or
-    ``idle_ttl`` the program sets ends one. ``keep_artifacts`` keeps every artifact for the whole
-    run; ``artifact_expiry`` (``"24h"``, or seconds) ends each that long after it was made,
-    whatever the program set. Like ``interrupted_tools``, the run records the setting, and one
-    passed on a resume replaces it.
-    """
-    if interrupted_tools not in (None, "rerun", "ask"):
-        raise ValueError("interrupted_tools must be 'rerun' or 'ask'")
-    if adapter not in ("pydantic", "langchain"):
-        # A harness the program selects is durable turn by turn; as the run's default it is not.
-        selected = adapter in ("codex", "claude", "acp", "a2a", "rpc")
-        raise DurableError(
-            f"the {adapter} adapter is not durable yet as a run's default adapter; use pydantic "
-            "or langchain" + (f", and select {adapter} in the program with `> agent:`" * selected)
-        )
-    if divergence not in ("strict", "lenient"):
-        raise ValueError("divergence must be 'strict' or 'lenient'")
-    lifetime = artifact_lifetime(keep_artifacts, artifact_expiry)
-    path = Path(source).resolve()
-    owns_journal = not isinstance(journal, Journal)
-    store = (
-        journal
-        if isinstance(journal, Journal)
-        else Journal(journal or Path.cwd() / DEFAULT_JOURNAL)
-    )
-    try:
-        return _run(
-            store,
-            path,
-            run_id,
-            interrupted_tools,
-            divergence,
-            adapter,
-            model,
-            mode,
-            args,
-            confirm,
-            lifetime,
-        )
-    finally:
-        if owns_journal:
-            store.close()
-
-
-def _run(
-    store: Journal,
-    path: Path,
-    run_id: str,
-    interrupted_tools: InterruptedTools | None,
-    divergence: DivergenceMode,
-    adapter: str,
-    model: str | None,
-    mode: str,
-    args: Mapping[str, Any] | None,
-    confirm: Callable[[str], bool] | None,
-    lifetime: str | None,
-) -> Outcome:
+def _checked_texts(path: Path) -> list[str]:
+    """The text of each file the program is made of. A run stops here, before its first request,
+    when one of them uses something that is not durable yet."""
     files = program_files(path)
     for file in files:
         refuse_unsupported(file, [file.read_text(encoding="utf-8")])
         if file.suffix == ".kedi" and not file.name.endswith((".val.kedi", ".cache.kedi")):
             refuse_generation(file)
-    texts = [p.read_text(encoding="utf-8") for p in files]
-    digest = program_digest(*texts)
-    settings = {
+    return [file.read_text(encoding="utf-8") for file in files]
+
+
+def _identity(
+    adapter: str,
+    model: str | None,
+    mode: str,
+    args: Mapping[str, Any] | None,
+    forms: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """What a run starts with besides its program: a resume must have the same."""
+    return {
         "adapter": adapter,
         "model": model,
         "mode": mode,
-        "args": digest_of(dict(args or {})),
+        "arguments": digest_of(dict(args or {})),
+        "forms": digest_of({name: form.text for name, form in (forms or {}).items()}),
+        "versions": versions(),
     }
-    packages = versions()
+
+
+def _check_resume(
+    before: RunInfo, path: Path, digest: str, identity: dict[str, Any], divergence: DivergenceMode
+) -> None:
+    """A run's records answer the run it started as. A lenient resume reads them with other
+    package versions, and runs what changed in the program live."""
+    wrote = json.loads(before.identity)
+    changed = [
+        f"other {name}"
+        if name in ("arguments", "forms")
+        else f"{name} {wrote.get(name)!r} (now {now!r})"
+        for name, now in identity.items()
+        if name != "versions" and wrote.get(name) != now
+    ]
+    if changed:
+        raise RunChanged(
+            f"run {before.run_id!r} started with {', '.join(changed)}. Its records answer that run "
+            "only: resume it with the settings it started with, or start a new run id."
+        )
+    wrote_with = wrote.get("versions", {})
+    moved = ", ".join(
+        f"{name} {wrote_with.get(name, 'unknown')} (now {now})"
+        for name, now in identity["versions"].items()
+        if wrote_with.get(name) != now
+    )
+    if moved and divergence == "strict":
+        raise RunChanged(
+            f"run {before.run_id!r} started with {moved}. Its records hold objects those versions "
+            "wrote: resume it with them, or pass --lenient (divergence='lenient') to read them with "
+            "these."
+        )
+    if moved:
+        print(
+            f"kedi-durable: warning: run {before.run_id!r} started with {moved}; reading its "
+            "records with these",
+            file=sys.stderr,
+            flush=True,
+        )
+    if before.program_digest != digest and divergence == "strict":
+        raise ProgramChanged(
+            f"{path.name} changed since run {before.run_id!r} started. Resume it with the program "
+            "it started with, or pass --lenient (divergence='lenient') to run changed parts live."
+        )
+
+
+def _open(
+    store: Journal,
+    run_id: str,
+    path: Path,
+    digest: str,
+    identity: dict[str, Any],
+    interrupted_tools: InterruptedTools | None,
+    divergence: DivergenceMode,
+    lifetime: str | None,
+    confirm: Callable[[str], bool] | None,
+) -> tuple[DurableRun, bool]:
+    """Claim the run in the journal, with what it recorded; and whether it is resumed."""
+    policy = interrupted_tools or "rerun"
     before, recorded = store.claim_run(
         run_id,
         program=str(path),
         program_digest=digest,
-        identity=json.dumps({**settings, "versions": packages}, sort_keys=True),
-        policy=interrupted_tools or "rerun",
+        identity=json.dumps(identity, sort_keys=True),
+        policy=policy,
         artifact_lifetime=lifetime,
     )
-
     if before is not None:
-        started_with = json.loads(before.identity)
-        changed = [name for name in settings if started_with.get(name) != settings[name]]
-        if changed:
-            _release(store, before)
-            what = ", ".join(
-                f"{name} {started_with.get(name)!r} (now {settings[name]!r})" for name in changed
-            )
-            raise RunChanged(
-                f"run {run_id!r} started with {what}. Its records answer that run only: resume "
-                "it with the settings it started with, or start a new run id."
-            )
-        wrote = started_with.get("versions", {})
-        moved = [name for name in packages if wrote.get(name) != packages[name]]
-        if moved:
-            what = ", ".join(
-                f"{name} {wrote.get(name, 'unknown')} (now {packages[name]})" for name in moved
-            )
-            if divergence == "strict":
-                _release(store, before)
-                raise RunChanged(
-                    f"run {run_id!r} started with {what}. Its records hold objects those "
-                    "versions wrote: resume it with them, or pass divergence='lenient' to read "
-                    "them with these."
-                )
-            print(
-                f"kedi-durable: warning: run {run_id!r} started with {what}; reading its "
-                "records with these",
-                file=sys.stderr,
-                flush=True,
-            )
-    if before is None:
-        policy: InterruptedTools = interrupted_tools or "rerun"
-    elif interrupted_tools is None:
-        policy = before.policy  # type: ignore[assignment]
-    else:
-        policy = interrupted_tools
-        if policy != before.policy:
+        try:
+            _check_resume(before, path, digest, identity, divergence)
+        except DurableError:
+            # A resume that stops before it runs changes nothing.
+            store.release_run(
+                run_id, status=before.status, result=before.result, error=before.error
+            ).result()
+            raise
+        if before.program_digest != digest:
+            store.update_program(run_id, program_digest=digest).result()
+        if interrupted_tools is None:
+            policy = cast(InterruptedTools, before.policy)
+        elif policy != before.policy:
             store.update_policy(run_id, policy=policy).result()
-    if before is not None and before.program_digest != digest:
-        if divergence == "strict":
-            _release(store, before)
-            raise ProgramChanged(
-                f"{path.name} changed since run {run_id!r} started. Resume it with the program "
-                "it started with, or pass divergence='lenient' to run changed parts live."
-            )
-        store.update_program(run_id, program_digest=digest).result()
-
-    if before is not None:
         if lifetime is None:
             lifetime = before.artifact_lifetime
         elif lifetime != before.artifact_lifetime:
             store.update_artifact_lifetime(run_id, lifetime=lifetime).result()
-    install()
-    from kedi import app
-
     durable = DurableRun(
         store,
         run_id,
@@ -362,21 +312,19 @@ def _run(
             "default" if lifetime is None else "keep" if lifetime == "keep" else float(lifetime),
         ),
     )
+    return durable, before is not None
+
+
+def _recorded(store: Journal, durable: DurableRun, program: Callable[[], str]) -> str:
+    """Run the program while Kedi hands its units to ``durable``, and record how it ended."""
     activate(durable)
     attach()
     status, result, error = "failed", None, None
     try:
-        from kedi.utils import AttrDict
-
-        _, result = app.run_program_cli(
-            str(path),
-            adapter=adapter,
-            model=model,
-            mode=mode,  # type: ignore[arg-type]
-            runtime_args=AttrDict(dict(args or {}), default=None),
-        )
+        result = program()
         durable.raise_write_failure()
         status = "finished"
+        return result
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         raise
@@ -386,5 +334,88 @@ def _run(
     finally:
         detach()
         deactivate(durable)
-        store.release_run(run_id, status=status, result=result, error=error).result()
-    return Outcome(run_id, result or "", before is not None, durable.counts)
+        store.release_run(durable.run_id, status=status, result=result, error=error).result()
+
+
+def run(
+    source: str | os.PathLike[str],
+    *,
+    run_id: str,
+    journal: Journal | str | os.PathLike[str] | None = None,
+    interrupted_tools: InterruptedTools | None = None,
+    divergence: DivergenceMode = "strict",
+    adapter: str = "pydantic",
+    model: str | None = None,
+    mode: str = "direct",
+    args: Mapping[str, Any] | None = None,
+    forms: Mapping[str, Any] | None = None,
+    confirm: Callable[[str], bool] | None = None,
+    keep_artifacts: bool = False,
+    artifact_expiry: str | float | None = None,
+    started: Callable[[bool], None] | None = None,
+) -> Outcome:
+    """Run ``source`` under ``run_id``, resuming it if the journal already has that run.
+
+    ``interrupted_tools`` defaults to the policy the run recorded when it started (``rerun`` for a
+    new run); passing it on a resume replaces the recorded policy.
+
+    How long artifacts live (see the README's "Artifact lifetime"): by default only a ``ttl`` or
+    ``idle_ttl`` the program sets ends one. ``keep_artifacts`` keeps every artifact for the whole
+    run; ``artifact_expiry`` (``"24h"``, or seconds) ends each that long after it was made,
+    whatever the program set. Like ``interrupted_tools``, the run records the setting, and one
+    passed on a resume replaces it.
+
+    ``forms`` are the forms the program's groups run in (``kedi --forms``). ``started`` is called
+    once, just before the program runs, with whether the run is resumed.
+    """
+    if interrupted_tools not in (None, "rerun", "ask"):
+        raise ValueError("interrupted_tools must be 'rerun' or 'ask'")
+    if adapter not in ("pydantic", "langchain"):
+        # A harness the program selects is durable turn by turn; as the run's default it is not.
+        selected = adapter in ("codex", "claude", "acp", "a2a", "rpc")
+        raise DurableError(
+            f"the {adapter} adapter is not durable yet as a run's default adapter; use pydantic "
+            "or langchain" + (f", and select {adapter} in the program with `> agent:`" * selected)
+        )
+    if divergence not in ("strict", "lenient"):
+        raise ValueError("divergence must be 'strict' or 'lenient'")
+    lifetime = artifact_lifetime(keep_artifacts, artifact_expiry)
+    path = Path(source).resolve()
+    install()
+    from kedi.app import run_program_cli
+    from kedi.utils import AttrDict
+
+    def program() -> str:
+        _, result = run_program_cli(
+            str(path),
+            adapter=adapter,
+            model=model,
+            mode=cast(Any, mode),
+            runtime_args=AttrDict(dict(args or {}), default=None),
+            forms=forms,
+        )
+        return result
+
+    digest = program_digest(*_checked_texts(path))
+    identity = _identity(adapter, model, mode, args, forms)
+    owned = None if isinstance(journal, Journal) else Journal(journal or DEFAULT_JOURNAL)
+    store = owned or cast(Journal, journal)
+    try:
+        durable, resumed = _open(
+            store,
+            run_id,
+            path,
+            digest,
+            identity,
+            interrupted_tools,
+            divergence,
+            lifetime,
+            confirm,
+        )
+        if started is not None:
+            started(resumed)
+        result = _recorded(store, durable, program)
+        return Outcome(run_id, result, resumed, durable.counts)
+    finally:
+        if owned is not None:
+            owned.close()

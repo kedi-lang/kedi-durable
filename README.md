@@ -11,27 +11,54 @@ again, and the program continues live from where it stopped.
 
 ## Use
 
+```sh
+kedi report.kedi --durable --city Ankara
+```
+
+Kedi names the run and says, on standard error, how to continue it:
+
+```text
+Durable run report-20261223-091502-3fa2. If it stops, continue it with:
+  kedi report.kedi --durable --run-id report-20261223-091502-3fa2 --city Ankara
+```
+
+Standard output carries the program's result only. `--run-id ID` gives a run a name of your own;
+the name of a recorded run continues that run. It continues as it was started: with the same
+program, arguments, adapter, model, mode and forms, or it stops and says what differs.
+
+| Option | |
+| --- | --- |
+| `--run-id ID` | the run's name (default: a new one) |
+| `--journal PATH` | the journal file (default: `.kedi/durable.sqlite` in the working directory) |
+| `--interrupted-tools rerun\|ask` | a tool, or Python, the last attempt was cut in: run it again (the default), or ask first |
+| `--lenient` | run what changed since the run started live, instead of stopping |
+| `--keep-artifacts`, `--artifact-expiry 24h` | see [Artifact lifetime](#artifact-lifetime) |
+
+The run records `--interrupted-tools` and the artifact setting, so a resume needs them only to
+change them. A tool declared `read_only` runs again under either policy, with a line that says so.
+`--durable` is refused with `--test`, `--eval`, `--optimize`, `--parse`, `--idle`, `-c` and
+`--no-cache` (a resume needs the procedures `> auto:` generated).
+
+Look at the journal:
+
+```sh
+kedi durable --list
+kedi durable --show report-20261223-091502-3fa2
+```
+
+A run is `running`, `finished`, `failed`, `interrupted` (Ctrl-C), or `stopped`: its process died.
+
+From Python:
+
 ```python
 import kedi_durable
 
-outcome = kedi_durable.run("report.kedi", run_id="report-2026-12-20")
+outcome = kedi_durable.run("report.kedi", run_id="report-2026-12-20", args={"city": "Ankara"})
 print(outcome.result)
 ```
 
-Run it again with the same `run_id` after a crash, and it resumes. The command line does the same:
-
-```sh
-kedi-durable run report.kedi --run-id report-2026-12-20
-kedi-durable list
-kedi-durable show report-2026-12-20
-```
-
-Interrupted units: a `read_only` tool runs again with an info line under either policy; other
-tools, and Python, follow `interrupted_tools`.
-
-The journal is one SQLite file, `.kedi/durable.sqlite` in the working directory unless you
-pass `journal=` (or `--journal`). Its schema is version 7 (failed units, artifact inventories, and
-the run's artifact lifetime): a journal an older kedi-durable wrote is refused, so use a new journal file.
+The journal is one SQLite file. Its schema is version 7: a journal an older kedi-durable wrote is
+refused, so use a new journal file.
 
 ## What is recorded
 
@@ -243,10 +270,6 @@ An example. The artifact is made at 10:00 and the power goes at 10:20.
 | default, program sets `ttl: 1h` | readable | expired |
 | `--artifact-expiry 2h` | readable | expired |
 | `--keep-artifacts` | readable | readable |
-
-The setting is on `kedi_durable.run()` and `kedi-durable run` for now. A durable switch on the
-`kedi` command itself waits for the decision on how durability is exposed, and these settings
-would move with it.
 
 ## When a resume finds something different
 

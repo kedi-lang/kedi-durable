@@ -33,9 +33,6 @@ test = [
     "pytest-cov==7.1.0",
 ]
 
-[project.scripts]
-kedi-durable = "kedi_durable.cli:main"
-
 [tool.hatch.version]
 path = "src/kedi_durable/_version.py"
 
