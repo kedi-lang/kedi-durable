@@ -11,7 +11,6 @@ import sys
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
-from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
@@ -21,8 +20,12 @@ import pytest
 from kedi.promise import KediPromise
 
 from kedi_durable import codec
-from kedi_durable.contents import BUSY, OPAQUE, SKIP, contents, mark, snapshot, state
+from kedi_durable.contents import BUSY, OPAQUE, SKIP, look, mark, snapshot, state
 from kedi_durable.objects import fill, is_definition
+
+
+def contents(value: Any, runtime: Any, own: codec.Own = codec.NOTHING) -> Any:
+    return look(value, runtime, own).mark
 
 
 def runtime(**names: Any) -> SimpleNamespace:
@@ -73,7 +76,7 @@ def test_a_value_that_holds_itself() -> None:
 
 
 def test_what_a_value_shows_of_its_type() -> None:
-    assert not alike(1, True) and not alike(0.0, -0.0) and not alike([1], (1,))
+    assert not alike([1], [True]) and not alike([0.0], [-0.0]) and not alike([1], (1,))
     assert mark(0.0, runtime()) != mark(-0.0, runtime()) and mark(1, runtime()) != mark(1.0, None)
     assert snapshot("text", runtime()) is SKIP and mark("text", None) == mark("text", None)
     assert state("text", runtime()) == state("text", runtime()) != state("other", runtime())
@@ -108,7 +111,7 @@ class Guarded:
 
 def test_a_value_whose_lock_is_held_is_being_changed() -> None:
     held = Guarded()
-    own = codec.Own({id(held): (("main", "STORE", ""), held)})
+    own = codec.Own({id(held): ((0, ("main", "STORE"), 0), held)})
     with held.lock:
         assert contents([held], runtime()) is BUSY
         assert mark(held, runtime()) is OPAQUE and state(held, runtime()) is None
@@ -119,16 +122,20 @@ def test_a_value_whose_lock_is_held_is_being_changed() -> None:
 def test_a_preludes_object_and_function_go_by_their_names() -> None:
     log: list[str] = []
     first, second = (eval(f"lambda: {n}", {"__builtins__": {}}) for n in (1, 2))
+    functions = (first, "first"), (second, "second")
     own = codec.Own(
-        {id(log): (("main", "LOG", ""), log)},
-        {id(f): (("main", name, ""), f) for f, name in ((first, "first"), (second, "second"))},
+        {id(log): ((0, ("main", "LOG"), 0), log)},
+        {id(f): ((0, ("main", name), 0), f) for f, name in functions},
     )
     # A name can stand for the other one by now.
     program = runtime(LOG=log, first=second, second=second)
     before = contents([log, first], program, own)
     log.append("a")
     assert contents([log, first], program, own) == before != contents([log, second], program, own)
-    assert contents(log, program, replace(own, whole=log)) != before
+    found = look([log], program, own)
+    assert found.stops == {id(log)} and found.parts[1] == ("named", (0, ("main", "LOG"), 0))
+    inside = look(log, program, own, into=True)
+    assert inside.mark != contents(log, program, own) and inside.parts == [["a"]]
     data = codec.dumps([first, second], program, what="x", own=own)
     named = {reference: value for reference, value in own.defined.values()}
     assert codec.loads(data, program, named.__getitem__) == [first, second]

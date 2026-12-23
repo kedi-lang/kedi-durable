@@ -55,6 +55,7 @@ from .errors import (
     DurableError,
     UnknownOutcome,
 )
+from .known import Answer
 from .naming import around, within
 from .prelude import Preludes
 from .store import Journal, RecordedUnit
@@ -97,6 +98,7 @@ class Unit:
     about: str | None = None  # an approval: the key of the tool call it decides
     site: str | None = None  # a turn's call: the statement of its turn, where it is approved
     code: Any = None  # the program's code that runs, if known (reach.Values.reach); () for none
+    given: tuple[Any, ...] = ()  # what a line that replays put into the preludes (bindings.Replay)
 
 
 @dataclass
@@ -494,7 +496,7 @@ class DurableRun:
         """A finished call that replays ran no further than its finished units (a lenient run
         may have changed since, and runs what is new live)."""
         if _replaying.get() and self.divergence == "strict":
-            self.preludes.restore(unit.key)
+            self.preludes.restore(unit.key, unit.given)
             raise ReplayedFailure(
                 f"{unit.label} did not finish when the call around it ran, and a replay runs "
                 "nothing for real",
@@ -583,10 +585,12 @@ class DurableRun:
     def _replayed(self, unit: Unit) -> None:
         """The unit's record answers for it. A turn's own is done after its calls'."""
         if unit.kind != "turn":
-            self.preludes.restore(unit.key)
+            self.preludes.restore(unit.key, unit.given)
         self.counts.replayed += 1
 
-    def _record(self, unit: Unit, status: str, payload: str | bytes | None) -> Future[None]:
+    def _record(
+        self, unit: Unit, status: str, payload: str | bytes | Answer | None
+    ) -> Future[None]:
         with self.preludes.lock:  # what the unit did to the values, and its place in the order
             did, stale = None, []
             if unit.kind not in ("model", "wait"):
@@ -594,7 +598,9 @@ class DurableRun:
                     if status == "started":
                         did = self.preludes.began(unit.key)
                     else:
-                        did, stale = self.preludes.leaves(unit, done=status == "done")
+                        did, payload, stale = self.preludes.leaves(
+                            unit, payload, record=self._seq, done=status == "done"
+                        )
                 except DurableError as error:
                     raise self.stop(error) from error.__cause__
             nothing = status == "failed" and payload is None and did is None
@@ -607,8 +613,9 @@ class DurableRun:
                 if nothing:
                     future = self.journal.delete_units(self.run_id, void)
                 else:
+                    said = cast("str | bytes | None", payload)
                     record = RecordedUnit(
-                        unit.kind, status, unit.digest, payload, unit.label, self._seq, did
+                        unit.kind, status, unit.digest, said, unit.label, self._seq, did
                     )
                     self._seq += 1
                     self.recorded[unit.key] = record

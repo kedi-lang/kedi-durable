@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import types
 from concurrent.futures import Future
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from kedi.promise import KediPromise
 
 from kedi_durable import bindings, codec, contents
+from kedi_durable.errors import Divergence, Unrecordable
 from kedi_durable.hooks import DurableHook, _python_label
+from kedi_durable.known import Answer, Known
+from kedi_durable.store import RecordedUnit
 
 
 class Runtime:
@@ -102,26 +106,84 @@ class Line:
         self.held.update({**rebound, **changed})
 
 
+def recorded(answer: Answer) -> RecordedUnit:
+    data = answer.written(Known({}, lambda _: None), 7, {})
+    return RecordedUnit("python", "done", "d", data, "a line", 7)
+
+
+def replayed(line: Line, record: RecordedUnit) -> Any:
+    def stop(error: Exception) -> Exception:
+        return error
+
+    run: Any = SimpleNamespace(stop=stop, preludes=None)
+    replay = bindings.Replay(line, record)
+    replay.check(run, "a line")
+    return replay.apply(run)["result"]
+
+
 def test_a_record_keeps_assignments_changes_and_shared_objects() -> None:
-    shared: list[str] = ["a"]
-    other: list[str] = []
-    line = Line({"out": shared, "y": 1, "keep": other, "b": None}, "out", "y")
+    def program() -> Line:
+        return Line({"out": ["a"], "y": 1, "keep": [], "b": None}, "out", "y")
+
+    line = program()
     watch = bindings.Watch(line)
-    shared.append("b")  # in place: the code named "out"
-    line.held.update(y=2, b=other)  # and it ran `b = keep`
-    watch.left()
-    record = watch.record(other)
-    assert record["rebound"] == {"y": 2}
-    # What each assigned binding held before: 1, and None.
-    assert record["rebound_from"] == {"y": contents.state(1, None), "b": contents.state(None, None)}
-    assert record["shared"] == {"b": "keep"}  # assigned an object "keep" holds: kept by name
-    assert record["changed"] == {"out": ["a", "b"]}
-    assert record["result"] is None and record["result_alias"] == "keep"
-    again = bindings.Watch(line)
-    line.held["z"] = ["new"]
-    again.left()
-    fresh = again.record(["new"])
-    assert fresh["rebound"] == {"z": ["new"]} and fresh["result_alias"] is None
+    line.held["out"].append("b")  # in place: the code named "out"
+    line.held.update(y=2, b=line.held["keep"], z=["new"])  # and it ran `b = keep`
+    record = recorded(watch.record("a line", line.held["keep"]))
+    again = program()
+    out, keep = again.held["out"], again.held["keep"]
+    assert replayed(again, record) is keep and again.held["b"] is keep
+    assert again.held["out"] is out == ["a", "b"]
+    assert (again.held["y"], again.held["z"]) == (2, ["new"])
+    for other in ({"y": 5}, {"b": 0}, {"out": ["z"]}):
+        strayed = program()
+        strayed.held.update(other)
+        with pytest.raises(Divergence, match="is not in the state it"):
+            replayed(strayed, record)
+
+
+def test_every_object_that_a_line_changes_stays_the_object_it_is() -> None:
+    """The line changes a row of a list, and what a set holds; it takes the row out, puts it into
+    another list, and returns a part of it."""
+
+    def program() -> Line:
+        rows = [{"n": [1]}, {"n": [2]}]
+        return Line({"rows": rows, "first": rows[0], "seen": {1}, "to": []}, "rows", "seen", "to")
+
+    line = program()
+    watch = bindings.Watch(line)
+    rows, seen, to = (line.held[name] for name in ("rows", "seen", "to"))
+    rows[0]["n"].append(5)
+    rows[0]["to"] = to
+    to.append(rows.pop(0))
+    seen.add(2)
+    record = recorded(watch.record("a line", to[0]["n"]))
+    again = program()
+    held = dict(again.held)
+    first, second = held["rows"]
+    assert replayed(again, record) is first["n"] and first["n"] == [1, 5]
+    assert again.held["rows"] is held["rows"] and held["rows"] == [second]
+    assert again.held["first"] is first and held["to"][0] is first and first["to"] is held["to"]
+    assert held["seen"] == {1, 2}
+
+
+def test_an_iterator_that_only_a_binding_holds_gives_way_to_its_later_self() -> None:
+    """It cannot be given its later state in place. Where something else holds it too, that one
+    would keep the old state: the run stops."""
+    import itertools
+
+    def program(**more: Any) -> Line:
+        return Line({"numbers": itertools.count(1), **more}, "numbers")
+
+    line = program()
+    watch = bindings.Watch(line)
+    record = recorded(watch.record("a line", next(line.held["numbers"])))
+    again = program(other=[1])
+    assert replayed(again, record) == 1 and next(again.held["numbers"]) == 2
+    held = program()
+    held.held["other"] = [held.held["numbers"]]
+    with pytest.raises(Unrecordable, match=r"changed an object \(count\) that cannot be given"):
+        replayed(held, record)
 
 
 def answered(value: Any) -> Any:
@@ -137,54 +199,81 @@ def test_an_answer_changed_in_place_is_recorded_and_changed_again() -> None:
     answer = codec.settled(line.held["w"])
     answer["temp"] = 22
     line.held["same"] = answer  # and it ran `same = w`
-    watch.left()
-    record = watch.record(answer)
-    assert record["changed"] == {"w": {"temp": 22}} and record["shared"] == {"same": "w"}
-    assert record["result_alias"] == "w"
+    record = recorded(watch.record("a line", answer))
     # On a resume the answer is there again, as the model gave it.
     resumed = Line({"w": answered({"temp": 21}), "same": None}, "w")
     held = codec.settled(resumed.held["w"])
-    result = bindings.Replay(
-        resumed, codec.loads(codec.dumps(record, None, what="x"), None)
-    ).apply()
+    result = replayed(resumed, record)
     assert held == {"temp": 22} and result is held and resumed.held["same"] is held
 
 
 def test_a_value_holds_a_preludes_object_by_its_name() -> None:
-    log, runtime = ["a"], Runtime({})
-    own = codec.Own({id(log): (("main", "LOG", ""), log)})
+    log, runtime, name = ["a"], Runtime({}), (0, ("main", "LOG"), 0)
+    own = codec.Own({id(log): (name, log)})
     mine = {"log": log, "n": 2}
     data, before = codec.dumps(mine, runtime, what="x", own=own), contents.state(mine, runtime, own)
     log.append("b")
     assert contents.state(mine, runtime, own) == before  # what became of LOG is told for LOG
     again: list[str] = []
-    assert codec.loads(data, runtime, {("main", "LOG", ""): again}.get)["log"] is again
-    whole = codec.dump_own([log], runtime, own, [log])
-    assert codec.loads(whole, runtime) == ["a", "b"]
+    assert codec.loads(data, runtime, {name: again}.get)["log"] is again
+    with pytest.raises(Unrecordable, match="an object of the prelude's"):
+        codec.loads(data, runtime)
 
 
-def test_the_values_of_a_prelude_keep_what_they_share() -> None:
-    log, notes = [], []  # type: ignore[var-annotated]
-    first, second = {"log": log, "notes": notes}, [notes]
-    own = codec.Own(
-        {id(log): (("main", "LOG", ""), log), id(first): (("main", "FIRST", ""), first)}
+def test_a_record_names_what_the_reader_has_and_holds_what_is_new() -> None:
+    """``known`` objects are only names. One of ``whole`` is there as it was, too, for a reader
+    that has another one like it."""
+    log, kept, new = ["a"], {"n": [1]}, ["new"]
+    value = [log, kept, new, (new, log)]
+    written = codec.write(
+        value,
+        Runtime({}),
+        known=[((0, "log", 0), log)],
+        whole=[((3, "kept", 1), kept)],
+        kinds=[list],
     )
-    data = codec.dump_own([first, second], Runtime({}), own, [first])
-    loaded, other = codec.load_own(data, Runtime({}), lambda name: name)
-    assert loaded["log"] == ("main", "LOG", "")
-    assert loaded["notes"] is other[0]
+    asked: list[Any] = []
+
+    def find(name: Any, kind: type | None) -> Any:
+        asked.append((name, kind))
+        return mine
+
+    mine, theirs = [], {}  # type: ignore[var-annotated]
+    read = codec.read(written.data, Runtime({}), find, lambda name, copy: theirs)
+    assert asked == [((0, "log", 0), list)] and read.copies == [{"n": [1]}]
+    first, second, third, (again, log_again) = read.value
+    assert first is mine and second is theirs and log_again is mine
+    assert third is again == ["new"]
+    assert read.known == [((0, "log", 0), mine)] and read.whole == [((3, "kept", 1), theirs)]
+    # An object has one number for the one who wrote it and for the one who reads it.
+    assert read.numbers[written.numbers()[id(new)][0]] is third
 
 
 def test_what_a_value_holds() -> None:
     log: list[str] = []
     answered: Future[Any] = Future()
     answered.set_result({"w": [log]})
-    here = {id(log): log}
-    assert codec.holds({"deep": [(log,)]}, here) and codec.holds(KediPromise(answered, "w"), here)
-    assert not codec.holds(log, here)  # it does not hold itself
-    assert not codec.holds([["other"]], here) and not codec.holds({"log": log}, {})
+    here, deep = {id(log): log}, {"deep": [(log,)]}
+    for value in (deep, KediPromise(answered, "w"), log):
+        assert codec.held_in([value], {}, here) == here
+    assert codec.held_in([deep], here, {id(deep): deep}) == {id(deep): deep}  # and no further
+    assert not codec.held_in([["other"]], here) and not codec.held_in([deep], {})
     pending: Future[Any] = Future()
-    assert not codec.holds([KediPromise(pending, "x")], here)
+    assert not codec.held_in([KediPromise(pending, "x")], here)
+    error = ValueError(log)
+    try:
+        raise error
+    except ValueError:  # it holds a traceback now, and that the whole program
+        assert codec.held_in([error, (i for i in ())], here) == here
+
+
+def test_what_a_record_waits_for() -> None:
+    import threading
+
+    future: Future[Any] = Future()
+    threading.Timer(0.05, future.set_result, [{"x": 1}]).start()
+    codec.settle([{"deep": [KediPromise(future, "x")]}])
+    assert future.done()
 
 
 def test_a_python_label_names_the_line_and_the_code() -> None:

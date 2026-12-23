@@ -12,18 +12,14 @@ import pytest
 
 from kedi_durable import codec
 from kedi_durable.errors import Divergence
+from kedi_durable.known import Answer
 from kedi_durable.prelude import Preludes
 from kedi_durable.store import RecordedUnit
 
 PRELUDE = """
-import sys, types
+import itertools, sys, types
 LOG = []
-class Numbers:  # pickle makes another one from what it holds
-    def __init__(self, *held):
-        self.held = held
-    def __reduce__(self):
-        return Numbers, self.held
-NUMBERS = Numbers()
+NUMBERS = itertools.count()  # it cannot get another state in place
 HOLDS = {"numbers": NUMBERS}
 def add(x):
     LOG.append(x)
@@ -31,7 +27,7 @@ def start(x):
     global LOG
     LOG = [x]
 def count(x):
-    NUMBERS.held += (x,)
+    next(NUMBERS)
 def nothing(x):
     pass
 box = types.SimpleNamespace(log=LOG)
@@ -60,6 +56,7 @@ class Attempt:
             _type_env_stack=[],
         )
         self.preludes.started(self.runtime)
+        self.seq = max((unit.seq for unit in journal.values()), default=0)
 
     def _conflict(self, message: str) -> None:
         if not self.lenient:
@@ -69,12 +66,17 @@ class Attempt:
     def begins(self, key: str, code: str) -> None:
         self.preludes.begins(key, self.space[code])
 
-    def ends(self, key: str, *, status: str = "done") -> None:
+    def answer(self, value: Any) -> Answer | None:
+        return None if value is None else Answer(value, self.runtime, "an answer")
+
+    def ends(self, key: str, *, status: str = "done", answer: Any = None) -> None:
         unit = SimpleNamespace(key=key, kind="tool", label=key)
-        left, _ = self.preludes.leaves(unit, done=status == "done")
-        seq = max((unit.seq for unit in self.journal.values()), default=0) + 1
-        self.journal[key] = RecordedUnit("tool", status, "d", None, key, seq, left)
-        self.preludes.recorded(key, seq)
+        self.seq += 1
+        left, said, _ = self.preludes.leaves(
+            unit, self.answer(answer), record=self.seq, done=status == "done"
+        )
+        self.journal[key] = RecordedUnit("tool", status, "d", said, key, self.seq, left)
+        self.preludes.recorded(key, self.seq)
 
     @contextmanager
     def unit(self, key: str, code: str, x: Any) -> Iterator[None]:
@@ -188,7 +190,7 @@ def test_a_recorded_value_finds_the_object_it_held(journal: dict[str, RecordedUn
     assert again.log == ["b"]
     assert codec.loads(mine, again.runtime, again.preludes.find) == [["a"]]
     lost = Attempt({})
-    with pytest.raises(Divergence, match="as a made it, which this attempt does not have"):
+    with pytest.raises(Divergence, match="holds an object of a unit that is not in the run's rec"):
         codec.loads(mine, lost.runtime, lost.preludes.find)
 
 
@@ -197,7 +199,7 @@ def test_an_object_that_cannot_change_in_place_and_that_another_value_holds(
 ) -> None:
     Attempt(journal).runs("a", "count", 1)
     again = Attempt(journal)
-    with pytest.raises(Divergence, match=r"in place \(Numbers\), and another value .* holds it"):
+    with pytest.raises(Divergence, match=r"in place \(count\), and something else holds it"):
         again.replays("a")
 
 

@@ -279,7 +279,7 @@ def test_a_class_that_cannot_load_what_it_wrote_is_told_when_it_is_recorded() ->
     with pytest.raises(codec.Unrecordable, match=r"pickle writes Amount, and cannot load it"):
         codec.dumps([Amount("1", "kg")], runtime(), what="a tool")
     log: list[int] = []
-    own = codec.Own({id(log): (("main", "LOG", ""), log)})
+    own = codec.Own({id(log): ((0, ("main", "LOG"), 0), log)})
     kept = Client()
     kept.asked = log  # type: ignore[assignment]
     assert codec.dumps(kept, runtime(), what="a tool", own=own)  # tried with the prelude's own

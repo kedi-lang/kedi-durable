@@ -23,6 +23,7 @@ from types import (
     CodeType,
     FrameType,
     FunctionType,
+    MappingProxyType,
     MethodType,
     ModuleType,
     TracebackType,
@@ -51,12 +52,19 @@ class Line:
 
 class Values:
     """The preludes' values at one moment. ``modules``: the runtime of each Kedi module (the main
-    program is one) by its name. ``known``: names that had a value before."""
+    program is one) by its name. ``known``: names that had a value before. ``shown``: the values
+    that hold an object, by its id: code that reaches the object reaches all of them."""
 
-    def __init__(self, modules: Mapping[str, Any], known: Iterable[Name] = ()) -> None:
+    def __init__(
+        self,
+        modules: Mapping[str, Any],
+        known: Iterable[Name] = (),
+        shown: Mapping[int, tuple[Name, ...]] = MappingProxyType({}),
+    ) -> None:
         # A module that is being imported has no prelude yet.
         modules = {m: owner for m, owner in modules.items() if isinstance(owner._prelude_env, dict)}
         self.modules = modules
+        self.shown = shown
         self.now: dict[Name, Any] = {}
         self.spaces = {id(owner._prelude_env): module for module, owner in modules.items()}
         self.named: dict[int, set[Name]] = {}  # the names of an object that code can change
@@ -109,6 +117,7 @@ class Values:
         for level in levels(roots, skip=_holds_nothing, held=walk.held):
             for ident in level.keys() & self.named.keys():
                 found |= self.named[ident]
+            found.update(*map(self.shown.__getitem__, level.keys() & self.shown.keys()))
         return found
 
 

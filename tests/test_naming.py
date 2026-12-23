@@ -13,10 +13,12 @@ from pydantic_ai.messages import (
 from pydantic_core import to_jsonable_python
 
 from kedi_durable.naming import (
+    around,
     call_path,
     canonical_langchain_messages,
     canonical_pydantic_messages,
     digest_of,
+    within,
 )
 
 
@@ -103,3 +105,18 @@ class Frame:
 def test_call_path_names_kind_procedure_label_and_offset() -> None:
     frames = [Frame("procedure", "main", None), Frame("invoke", "raw invoke x", Span(42), "main")]
     assert call_path(frames) == "procedure::main@>invoke:main:raw invoke x@42"
+
+
+def test_a_unit_is_found_inside_every_unit_around_it() -> None:
+    """A line in a procedure that a tool calls, which a line in another procedure of a tool did."""
+    program = "program::main@"
+    line = f"python:{program}>python_inline::x@7#0"
+    call = f"tool:{line}>model::ask@9:call-1"
+    turn = f"turn:{call}>agent::a@3#0"
+    ended = f"tool:{turn}>0123456789abcdef#0"
+    inner = f"python:{ended}>procedure:p:p@1>python_inline::y@2#1"
+    units = [line, call, turn, ended, inner]
+    for place, key in enumerate(units):
+        assert [unit for unit in around(key) if unit in units] == units[:place]
+        assert [unit for unit in units if within(key, unit)] == units[:place]
+    assert not around("model:program::main@#0")

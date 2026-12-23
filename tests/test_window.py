@@ -74,7 +74,7 @@ def test_a_binding_that_is_or_holds_a_preludes_object_did_not_change_with_it() -
     program = Program()
     log: list[str] = []
     program.scope.update(log=log, table={"log": log})
-    window = program.window(own=codec.Own({id(log): (("main", "LOG", ""), log)}))
+    window = program.window(own=codec.Own({id(log): ((0, ("main", "LOG"), 0), log)}))
     log.append("a")
     assert window.changed() == []
     program.scope["table"]["other"] = 1

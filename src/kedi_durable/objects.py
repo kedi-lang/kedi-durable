@@ -1,9 +1,9 @@
-"""What an object is made of, by its class: taken apart, made again, and filled in place.
+"""What an object is made of, by its class: taken apart, made again, and given its contents.
 
 An object's *own contents* are its items and its attributes, with the objects among them as they
 are: what those hold is theirs. A class that pickles in a way of its own is asked for that.
 
-Filling an object keeps which object it is, so whatever else holds it sees the new contents. The
+An object that is given contents stays the object it is, so whatever else holds it sees them. The
 container methods that a class overrides are not called: a dict that drops its oldest item on an
 assignment gets the items it had.
 """
@@ -363,6 +363,13 @@ def taker(kind: type) -> Callable[[Any], Any]:
     return _variables if plain and kind.__dictoffset__ else _state
 
 
+@lru_cache(maxsize=2048)
+def is_plain(kind: type) -> bool:
+    """Whether pickle writes all that an object of the class holds, and nothing else."""
+    parts = container(kind) is not None or _is_its_attributes(kind)
+    return is_view(kind) or (parts and kind.__getstate__ is object.__getstate__)
+
+
 def _variables(obj: Any) -> dict[str, Any]:
     return vars(obj).copy()
 
@@ -454,12 +461,19 @@ def _give_parts(obj: Any, parts: tuple[Any, Any, Any]) -> None:
     if attributes == _ITEMS:
         obj.__dict__ = obj
     elif attributes is not None:
-        state = attributes if isinstance(attributes, dict) else attributes[0]
-        if hasattr(obj, "__setstate__"):
-            obj.__setstate__(state)
-        else:
-            both = state if isinstance(state, tuple) else (state, None)
-            _give_attributes(obj, {**(both[0] or {}), **(both[1] or {})})
+        _give_state(obj, attributes)
+
+
+def _give_state(obj: Any, attributes: Any) -> None:
+    """Give a new object what :func:`_state` took, as pickle does."""
+    state = attributes if isinstance(attributes, dict) else attributes[0]
+    if state is None:
+        return
+    if hasattr(obj, "__setstate__"):
+        obj.__setstate__(state)
+        return
+    both = state if isinstance(state, tuple) else (state, None)
+    _give_attributes(obj, {**(both[0] or {}), **(both[1] or {})})
 
 
 def _give_items(obj: Any, items: Any) -> None:
@@ -490,15 +504,44 @@ def _give_attributes(obj: Any, attributes: dict[str, Any]) -> None:
         vars(obj).update(attributes)
 
 
-# Filled in place ---------------------------------------------------------------------------------
+# Given contents ----------------------------------------------------------------------------------
 
 
-def fill(target: Any, value: Any, data: dict[str, Any] | None = None) -> bool:
-    """Give ``target`` the contents of ``value``, an object nothing else uses, so that it stays the
-    object it is. False when it cannot be.
+@lru_cache(maxsize=2048)
+def comes_in_parts(kind: type) -> bool:
+    """Whether an object of the class can be made without contents, and be given its own ones then
+    (:func:`give`): a list, or what is no more than its attributes."""
+    base = container(kind)
+    return _is_its_attributes(kind) if base is None else base is not frozenset
 
-    What the class of ``target`` leaves out of what it writes stays as it is. ``data``: the plain
+
+def made_empty(kind: type) -> Any:
+    """A new object of a class that :func:`comes_in_parts`."""
+    base = container(kind)
+    return (kind if base is None else base).__new__(kind)
+
+
+def give(obj: Any, parts: Any, data: dict[str, Any] | None = None) -> bool:
+    """Give the object these own contents, as :func:`taker` took them from one like it. False when
+    it cannot be. What its class leaves out of what it writes stays as it is. ``data``: the plain
     data among that is known, and is this."""
+    kind = type(obj)
+    if kind is list or kind is dict:
+        _give_items(obj, parts)
+    elif taker(kind) is _variables:
+        _give_attributes(obj, dict(parts))
+    else:
+        made = made_empty(kind)
+        if container(kind) is None:
+            _give_state(made, parts)
+        else:
+            _give_parts(made, parts)
+        return fill(obj, made, data)
+    return True
+
+
+def fits(target: Any, value: Any) -> bool:
+    """Whether :func:`fill` can give ``target`` the contents of ``value``."""
     kind = type(target)
     if target is value:
         return True
@@ -509,15 +552,31 @@ def fill(target: Any, value: Any, data: dict[str, Any] | None = None) -> bool:
     if is_view(kind):  # it holds the same objects for ever: those are filled
         held, now = gc.get_referents(target), gc.get_referents(value)
         named = getattr(target, "__name__", None) == getattr(value, "__name__", None)
-        return named and len(held) == len(now) and all(map(fill, held, now))
+        return named and len(held) == len(now) and all(map(fits, held, now))
+    base = container(kind)
+    if base is None and not _is_its_attributes(kind):
+        return _array_fits(target, value) if _is_array(target) else _reduced_fits(target, value)
+    if base is frozenset:
+        return bool(frozenset.__eq__(target, value))
+    return not isinstance(target, deque) or target.maxlen == value.maxlen
+
+
+def fill(target: Any, value: Any, data: dict[str, Any] | None = None) -> bool:
+    """Give ``target`` the contents of ``value``, an object nothing else uses, so that it stays the
+    object it is. False when it cannot be. ``data``: see :func:`give`."""
+    kind = type(target)
+    if target is value:
+        return True
+    if not fits(target, value):
+        return False
+    if is_leaf(kind):
+        return True
+    if is_view(kind):
+        return all(map(fill, gc.get_referents(target), gc.get_referents(value)))
     base = container(kind)
     if base is None and not _is_its_attributes(kind):
         return _fill_array(target, value) if _is_array(target) else _fill_reduced(target, value)
-    if base is frozenset and not frozenset.__eq__(target, value):
-        return False
     if base is not None and base is not frozenset:
-        if isinstance(target, deque) and target.maxlen != value.maxlen:
-            return False
         if isinstance(target, defaultdict):
             target.default_factory = value.default_factory
         _give_items(target, _container_parts(value)[0])
@@ -537,21 +596,44 @@ def _fill_attributes(target: Any, value: Any, data: dict[str, Any] | None) -> No
     _give_attributes(target, {**stays, **now})
 
 
-def _fill_reduced(target: Any, value: Any) -> bool:
-    """For a class that is more than its attributes. What it was made from has to be the same."""
+@lru_cache(maxsize=2048)
+def _holds_no_more(kind: type) -> bool:
+    """Whether an object of the class has no place for anything but attributes, however the class
+    writes it: one written in Python, that derives from no class with a state in C."""
+    places = len(_slots(kind)) + (kind.__dictoffset__ > 0) + (kind.__weakrefoffset__ > 0)
+    return kind.__basicsize__ == object.__basicsize__ + 8 * places
+
+
+def _reduced_fits(target: Any, value: Any) -> bool:
+    """For a class that is more than its attributes: what made the object has to be the same."""
+    if _holds_no_more(type(target)):
+        return True
     try:
-        make, args, state, items, pairs = _reduced(value)
+        make, args, _, items, pairs = _reduced(value)
         made, given, *_ = _reduced(target)
-        if make != made or len(args) != len(given) or items or pairs:
-            return False
-        if not all(map(fill, given, args)):
-            return False
-        if state is not None and hasattr(target, "__setstate__"):
-            if not isinstance(target, BaseException):
-                target.__setstate__(state)
-                return True
-    except Exception:  # noqa: BLE001 - it cannot be told, or takes no such state
+    except Exception:  # noqa: BLE001 - it cannot be told
         return False
+    return (
+        make == made
+        and len(args) == len(given)
+        and not items
+        and not pairs
+        and all(map(fits, given, args))
+    )
+
+
+def _fill_reduced(target: Any, value: Any) -> bool:
+    if not _holds_no_more(type(target)):
+        try:
+            _, args, state, *_ = _reduced(value)
+            if not all(map(fill, _reduced(target)[1], args)):
+                return False
+            if state is not None and hasattr(target, "__setstate__"):
+                if not isinstance(target, BaseException):
+                    target.__setstate__(state)
+                    return True
+        except Exception:  # noqa: BLE001 - it takes no such state
+            return False
     _fill_attributes(target, value, None)
     return True
 
@@ -561,15 +643,73 @@ def _is_array(obj: Any) -> bool:
     return isinstance(obj, array) or (numpy is not None and isinstance(obj, numpy.ndarray))
 
 
+def _array_fits(target: Any, value: Any) -> bool:
+    if isinstance(target, array):
+        return target.typecode == value.typecode
+    return (target.shape, target.dtype) == (value.shape, value.dtype) and target.flags.writeable
+
+
 def _fill_array(target: Any, value: Any) -> bool:
     """An array gets the numbers where they are, for another can be a view of them."""
     if isinstance(target, array):
-        if target.typecode != value.typecode:
-            return False
         target[:] = value
-        return True
-    same = (target.shape, target.dtype) == (value.shape, value.dtype)
-    if same and target.flags.writeable:
+    else:
         target[...] = value
+    return True
+
+
+# Compared ----------------------------------------------------------------------------------------
+
+
+def holds_the_same(kind: type, was: Any, now: Any) -> bool:
+    """Whether two takings of the own contents of an object of the class (:func:`taker`) hold the
+    same objects, and equal atoms. False where that is not known."""
+    take = taker(kind)
+    if take is _container_parts:
+        (items, made_with, attributes), (items_now, made_with_now, attributes_now) = was, now
+        if issubclass(kind, (set, frozenset)):  # in any order
+            same = set(map(_token, items)) == set(map(_token, items_now))
+        else:
+            same = _are_the_same(items, items_now)
+        same = same and _is_the_same(made_with, made_with_now)
+        return same and _has_the_same_state(kind, attributes, attributes_now)
+    if take is _state:
+        return _has_the_same_state(kind, was, now)
+    if take is _reduced:
+        return all(map(_are_the_same, was, now))
+    return _are_the_same(was, now)
+
+
+def _token(value: Any) -> Any:
+    return (type(value), repr(value)) if type(value) in ATOMS else id(value)
+
+
+def _has_the_same_state(kind: type, was: Any, now: Any) -> bool:
+    """For what :func:`_state` took: a dict of the attributes, or one item that holds the slots."""
+    if type(was) is tuple and type(now) is tuple and kind.__getstate__ is object.__getstate__:
+        (was,), (now,) = was, now
+        if type(was) is tuple and type(now) is tuple:  # the attributes, and the slots
+            return all(map(_are_the_same, was, now))
+    return _are_the_same(was, now)
+
+
+def _are_the_same(was: Any, now: Any) -> bool:
+    if type(was) is not type(now) or type(was) not in (list, dict):
+        return _is_the_same(was, now)
+    if len(was) != len(now):
+        return False
+    pairs = [(was, now)] if type(was) is list else [(was, now), (was.values(), now.values())]
+    return all(all(map(operator.is_, a, b)) or all(map(_is_the_same, a, b)) for a, b in pairs)
+
+
+def _is_the_same(was: Any, now: Any) -> bool:
+    if was is now:
         return True
-    return False
+    kind = type(was)
+    if kind is not type(now):
+        return False
+    if kind is tuple:
+        return len(was) == len(now) and all(map(_is_the_same, was, now))
+    if kind not in ATOMS:
+        return False
+    return repr(was) == repr(now) if kind in (float, complex) else bool(was == now)

@@ -6,7 +6,8 @@ object that is held twice from two that are alike, and a value that holds itself
 
 The same state gives the same bytes in every process: the objects are numbered as they are met,
 the items of a set are put in an order that is not the hash seed's, and what the program defines
-goes by its name.
+goes by its name. So the number of an object in one attempt finds it in another too, where the value
+is in the same state.
 """
 
 from __future__ import annotations
@@ -15,7 +16,8 @@ import gc
 import hashlib
 import io
 import operator
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import compress
 from typing import Any
@@ -27,7 +29,7 @@ from .codec import NOTHING, Naming, Own, held_by
 from .objects import ATOMS, Waits, can_be_function, is_definition, is_leaf, is_view, taker
 
 SKIP = object()
-"""A snapshot of a value whose identity tells whether it changed (an immutable value)."""
+"""The mark of a value whose identity tells whether it changed (an immutable value)."""
 
 OPAQUE = object()
 """What stands for the contents of a value that pickle cannot write, or that holds a pending
@@ -38,12 +40,38 @@ BUSY = object()
 it, and that is held now."""
 
 
-def snapshot(value: Any, runtime: Any, own: Own = NOTHING) -> Any:
-    """What a binding holds, to tell later whether code changed it in place. Never resolves a
-    promise. A prelude's object in it counts by its name (``own``)."""
+@dataclass(frozen=True)
+class Look:
+    """One look at a value. ``mark`` tells its state from any other (a digest), or is :data:`SKIP`,
+    :data:`OPAQUE` or :data:`BUSY`. ``met``: the objects that can change by their ids, each with its
+    number, ``parts``: the own contents of each, by the numbers, and ``stops``: those among them
+    that have a name (``own``), which were not looked into."""
+
+    mark: Any
+    met: Mapping[int, tuple[int, Any]] = field(default_factory=dict)
+    parts: Sequence[Any] = ()
+    stops: frozenset[int] = frozenset()
+
+
+def look(value: Any, runtime: Any, own: Own = NOTHING, *, into: bool = False) -> Look:
+    """Take a value apart. Never resolves a promise. ``into``: look into the value though it has a
+    name itself."""
     if type(value) in ATOMS:
-        return SKIP
-    found = contents(value, runtime, own)
+        return Look(SKIP)
+    walk = _Walk(runtime, own, id(value) if into else None)
+    try:
+        mark: Any = hashlib.sha256(walk.written(value)).digest()
+    except Waits:
+        mark = BUSY
+    except Exception:  # noqa: BLE001 - not picklable, or a pending promise
+        mark = OPAQUE
+    return Look(mark, walk.met, walk.parts, frozenset(walk.stops))
+
+
+def snapshot(value: Any, runtime: Any, own: Own = NOTHING) -> Any:
+    """What a binding holds, to tell later whether code changed it in place. An object that has a
+    name in it counts by that (``own``)."""
+    found = look(value, runtime, own).mark
     return OPAQUE if found is BUSY else found
 
 
@@ -62,36 +90,37 @@ def atom(value: Any) -> tuple[type, Any]:
 def state(value: Any, runtime: Any, own: Own = NOTHING) -> str | None:
     """The fingerprint of what ``value`` holds now, to tell on replay whether a binding is in the
     state a unit found it in. None when that cannot be told."""
-    found = contents(value, runtime, own)
-    return fingerprint(found) if isinstance(found, bytes) else None
+    if type(value) in ATOMS:
+        return fingerprint(hashlib.sha256(repr(atom(value)).encode()).digest())
+    return fingerprint(snapshot(value, runtime, own))
 
 
-def fingerprint(snap: bytes) -> str:
-    return hashlib.sha256(snap).hexdigest()[:24]
-
-
-def contents(value: Any, runtime: Any, own: Own = NOTHING) -> Any:
-    """Bytes that tell what ``value`` holds from anything else, :data:`BUSY` or :data:`OPAQUE`."""
-    try:
-        return _Walk(runtime, own).written(value)
-    except Waits:
-        return BUSY
-    except Exception:  # noqa: BLE001 - not picklable, or a pending promise
-        return OPAQUE
+def fingerprint(snap: Any) -> str | None:
+    return snap.hex()[:24] if isinstance(snap, bytes) else None
 
 
 class _Walk:
-    """``sorting``: the sets whose items are being put in order, by their ids."""
+    """``into``: the object that is looked into though it has a name. ``sorting``: the sets whose
+    items are being put in order, by their ids."""
 
-    def __init__(self, runtime: Any, own: Own, sorting: frozenset[int] = frozenset()) -> None:
+    def __init__(
+        self,
+        runtime: Any,
+        own: Own,
+        into: int | None = None,
+        sorting: frozenset[int] = frozenset(),
+    ) -> None:
         self._runtime = runtime
         self._own = own
+        self._into = into
         self._sorting = sorting
+        self.met: dict[int, tuple[int, Any]] = {}
+        self.parts: list[Any] = []
+        self.stops: set[int] = set()
 
     def written(self, value: Any) -> bytes:
-        met: dict[int, tuple[int, Any]] = {}  # each object, by its id, with its number
+        met, parts = self.met, self.parts
         kinds: list[type] = []
-        parts: list[Any] = []
         level = _changeable([value])
         while level:
             fresh = dict(zip(map(id, level), level))
@@ -99,9 +128,9 @@ class _Walk:
                 del fresh[known]
             if not fresh:
                 break
+            taken = self._taken(fresh)
             met.update(zip(fresh, enumerate(fresh.values(), len(met))))
             kinds += map(type, fresh.values())
-            taken = self._taken(fresh)
             parts += taken
             level = _changeable(gc.get_referents(*taken))
         numbers = {kind: number for number, kind in enumerate(dict.fromkeys(kinds))}
@@ -116,8 +145,9 @@ class _Walk:
         """The own contents of each object. Of one that has a name, only that."""
         takers = {kind: self._taker(kind) for kind in set(map(type, objects.values()))}
         names = self._own.names
-        named = objects.keys() & names.keys() - {id(self._own.whole)}
+        named = objects.keys() & names.keys() - {self._into}
         if named:
+            self.stops |= named
             return [
                 ("named", names[ident][0]) if ident in named else takers[type(item)](item)
                 for ident, item in objects.items()
@@ -148,8 +178,10 @@ class _Walk:
                 return sorted(items)
             except TypeError:  # of several types
                 pass
-        alone = _Walk(self._runtime, self._own, self._sorting | {id(owner)})
-        return sorted(items, key=alone.written)
+        sorting = self._sorting | {id(owner)}
+        return sorted(
+            items, key=lambda item: _Walk(self._runtime, self._own, None, sorting).written(item)
+        )
 
 
 def _changeable(items: list[Any]) -> list[Any]:

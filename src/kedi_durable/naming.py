@@ -81,8 +81,17 @@ def within(key: str, outer: str) -> bool:
     return f":{outer}>" in key
 
 
+_KINDS = frozenset({"approval", "hook", "model", "python", "tool", "turn"})
+"""The kinds of units."""
+
+
 def around(key: str) -> list[str]:
-    """The keys of the units that ``key`` can have run inside of, the outermost first. A call path
-    is written with the same ``>``, so not each of them is a unit's."""
-    site = key.partition(":")[2]
-    return [site[:index] for index, char in enumerate(site) if char == ">"]
+    """The keys of the units that ``key`` can have run inside of, the outermost first: those that
+    :func:`within` finds, if they are units. (A call path is written with the same ``>``.) A key
+    begins with the kinds of all of them."""
+    found: list[list[str]] = []
+    kind, _, site = key.partition(":")
+    while kind in _KINDS:
+        found.append([site[:index] for index, char in enumerate(site) if char == ">"])
+        kind, _, site = site.partition(":")
+    return [outer for level in reversed(found) for outer in level]
