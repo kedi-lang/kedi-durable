@@ -4,7 +4,6 @@ the same settings. A fallback model that served a request does not change what i
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -132,15 +131,11 @@ def test_writes_two_tool_calls_made_together_never_replay_in_another_order(
     harness: Harness, adapter: str
 ) -> None:
     """One model response calls a procedure tool twice; both calls append to one list and assign
-    one variable. Whichever order they wrote in, a resume either writes in that order again or
-    stops: it never ends with the values the other order gives."""
+    one variable. Whichever order they wrote in, a resume writes in that order again."""
     crashed = harness.run(adapter, "two_notes", CRASH="fruit")
     assert crashed.returncode == 17
     order = [row["tool"] for row in harness.events("run", "effect")]
     assert sorted(order) == ["a", "b"]
     resumed = harness.run(adapter, "two_notes", PHASE="resume")
-    same_order = f"{json.dumps(order)} / {order[-1]} / fig-Oslo-resume"
-    assert (
-        "is not in the state it" in resumed.outcome.get("error", "")  # the Divergence's text
-        or resumed.outcome.get("result") == same_order
-    ), resumed.outcome
+    same_order = f'["{order[0]}","{order[1]}"] / {order[-1]} / fig-Oslo-resume'
+    assert resumed.outcome.get("result") == same_order, resumed.outcome
