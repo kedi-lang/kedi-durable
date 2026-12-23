@@ -34,13 +34,15 @@ import hashlib
 import pickle
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from math import inf
 from typing import Any, cast
 
 from . import codec
+from .contents import BUSY, OPAQUE, atom, contents
 from .errors import Unrecordable
 from .naming import around, within
+from .objects import ATOMS, fill, is_changeable, is_data, is_definition, left_out
 from .reach import GONE, Name, Values
 from .store import RecordedUnit
 
@@ -54,6 +56,8 @@ class _Held:
     made: str = ""  # the unit that gave the name this object ("": the prelude)
     order: int = 0  # of the last state of an earlier attempt in it
     live: bool = False  # units of this attempt recorded a change since
+    left: dict[str, Any] = field(default_factory=dict)
+    """What the value's class left out of what it writes, when the name got this object."""
 
 
 @dataclass(eq=False)
@@ -102,6 +106,7 @@ class Preludes:
         self._now = Values({})
         self._held: dict[Name, _Held] = {}
         self._objects: dict[codec.Reference, Any] = {}  # those that a state can name
+        self._defined: dict[int, tuple[codec.Reference, Any]] = {}  # classes and functions
         self._restoring: dict[int, Any] = {}  # handlers that are told of recorded answers
         self._running: dict[str, _Running] = {}  # and those that were cancelled
         # What earlier attempts recorded, and this one has not undone:
@@ -129,10 +134,14 @@ class Preludes:
             self._look()
             names = [name for name in self._now.now if name[0] in modules]
             for name in names:
-                value, held = self._now.now[name], self._held.get(name, _Held())
+                value, held = self._now.now[name], self._as_held(name)
                 if value is not held.value:
-                    self._held[name] = _Held(value, None, "", held.order, held.live)
+                    self._held[name] = _Held(
+                        value, None, "", held.order, held.live, _left_out(value)
+                    )
                     self._objects[(*name, "")] = value
+                    if is_definition(value) and not nested:
+                        self._defined.setdefault(id(value), ((*name, ""), value))
             self._mark_again(names)
 
     # The values as they are -------------------------------------------------------------------
@@ -146,43 +155,52 @@ class Preludes:
     def _as_held(self, name: Name) -> _Held:
         return self._held.get(name) or _Held()
 
-    def _mark(self, name: Name, references: dict[int, codec.Reference]) -> Any:
+    def _mark(self, name: Name, own: codec.Own) -> Any:
         """What tells one state of a value from another. Another prelude value in it counts by its
         name: what became of that one is a state of its own."""
         value = self._value(name)
-        if _fixed(value):
-            return type(value), value
-        own = codec.Own(references, whole=value)
-        found = codec.contents(value, self._now.modules[name[0]], own)
-        return found if found is codec.OPAQUE else hashlib.sha256(found).digest()
+        if value is GONE or is_definition(value):
+            return type(value), id(value)
+        if type(value) in ATOMS:
+            return atom(value)
+        found = contents(value, self._now.modules[name[0]], replace(own, whole=value))
+        return hashlib.sha256(found).digest() if isinstance(found, bytes) else found
 
     def _mark_again(self, names: Iterable[Name]) -> None:
-        references = self._references()
+        own = self._own()
         for name in names:
-            self._held[name].mark = self._mark(name, references)
+            self._held[name].mark = self._mark(name, own)
 
-    def _references(self, but: Iterable[Name] = ()) -> dict[int, codec.Reference]:
-        """The preludes' objects as the records hold them, by their ids, for a value that holds
-        one. ``but``: without these."""
+    def _own(self, but: Iterable[Name] = ()) -> codec.Own:
+        """The preludes' objects as the records hold them, for a value that holds one. ``but``:
+        without these."""
         without = set(but)
-        return {
-            id(held.value): (*name, held.made)
+        names = {
+            id(held.value): ((*name, held.made), held.value)
             for name, held in reversed(self._held.items())
             if name not in without and _named(held.value) and self._value(name) is held.value
         }
+        return codec.Own(names, self._defined)
 
     def own(self, ending: str | None = None) -> codec.Own:
         """The preludes' objects, for the record of a value that holds one. ``ending``: the unit
         whose record it is, which gave a name the object it stands for now, if none did before."""
         with self.lock:
             self._look()
-            references = self._references()
-            if ending is not None:
-                for name, value in self._now.now.items():
-                    if value is not self._as_held(name).value and _named(value):
-                        if self._mark(name, references) is not codec.OPAQUE:  # it is recorded
-                            references.setdefault(id(value), (*name, ending))
-            return codec.Own(references, tuple(self._now.now.values()))
+            own = self._own()
+            if ending is None:
+                return own
+            names = dict(own.names)
+            for name, value in self._now.now.items():
+                if value is not self._as_held(name).value and _named(value):
+                    if self._mark(name, own) is not OPAQUE:  # it is recorded
+                        names.setdefault(id(value), ((*name, ending), value))
+            return codec.Own(names, self._defined)
+
+    def known(self, reference: codec.Reference) -> Any:
+        """The object that a record names, where nothing reads one that is not known yet."""
+        with self.lock:
+            return self._objects.get(reference)
 
     def find(self, reference: codec.Reference) -> Any:
         """The object that a record names."""
@@ -190,7 +208,7 @@ class Preludes:
         with self.lock:
             if reference not in self._objects and self._recorded_by(made) is not None:
                 # The value was given a later state only: nothing needed this one before.
-                for name, how, value in self._recorded_values(made):
+                for name, how, value, _ in self._recorded_values(made):
                     if how == "assigned":
                         self._objects.setdefault((*name, made), value)
             found = self._objects.get(reference)
@@ -201,16 +219,16 @@ class Preludes:
             )
         return found
 
-    def _changes(self, names: Iterable[Name]) -> dict[Name, bool]:
-        """The values that are not as the records hold them, and whether pickle can write them."""
-        references = self._references()
+    def _changes(self, names: Iterable[Name]) -> dict[Name, Any]:
+        """The values that are not as the records hold them, with their marks now."""
+        own = self._own()
         changed = {}
         for name in names:
             held, value = self._as_held(name), self._value(name)
             if id(value) not in self._restoring:
-                mark = self._mark(name, references)
+                mark = self._mark(name, own)
                 if _differs(held.value, held.mark, value, mark):
-                    changed[name] = mark is not codec.OPAQUE
+                    changed[name] = mark
         return changed
 
     def _holders(self, changed: Iterable[Name]) -> list[Name]:
@@ -226,7 +244,7 @@ class Preludes:
             for name, value in self._now.now.items()
             if moved
             and name not in changed
-            and self._as_held(name).mark is not codec.OPAQUE
+            and self._as_held(name).mark is not OPAQUE
             and codec.holds(value, moved)
         ]
 
@@ -280,10 +298,8 @@ class Preludes:
         """The values, each with its mark: see :meth:`changed_since`."""
         with self.lock:
             self._look()
-            references = self._references()
-            return {
-                name: (self._value(name), self._mark(name, references)) for name in self._now.names
-            }
+            own = self._own()
+            return {name: (self._value(name), self._mark(name, own)) for name in self._now.names}
 
     def changed_since(self, before: Mapping[Name, tuple[Any, Any]], code: Any) -> list[str]:
         """The values that ``code``, which ran since then, can have changed: it reaches them, or no
@@ -293,7 +309,8 @@ class Preludes:
             changed = [
                 name
                 for name, value in now.items()
-                if _differs(*before.get(name, (GONE, _Held.mark)), *value)
+                if value[1] is not BUSY  # the unit that changes it now records it
+                and _differs(*before.get(name, (GONE, _Held.mark)), *value)
             ]
             reached, theirs = self._now.reach(code), self._runs()
             return sorted(self._said(n) for n in changed if n in reached or n not in theirs)
@@ -344,8 +361,8 @@ class Preludes:
             return tuple(key for key, names in units.items() if anyone or name in names)
 
         said: dict[Name, _Said] = {}
-        for name, writable in changes.items():
-            if name not in reached and name in runs:
+        for name, mark in changes.items():
+            if name in runs and (name not in reached or mark is BUSY):
                 continue  # the change of one that runs on: its record will hold it
             if name[0] in self._nested:
                 raise Unrecordable(
@@ -353,7 +370,12 @@ class Preludes:
                     "this one, and a durable run does not record that yet: a resume would go on "
                     "without it"
                 )
-            if not writable:
+            if mark is BUSY:
+                raise Unrecordable(
+                    f"{unit.label} ended, and a lock that {self._said(name)} takes to be written "
+                    "is still held: what it holds cannot be recorded"
+                )
+            if mark is OPAQUE:
                 raise Unrecordable(
                     f"{unit.label} left {self._said(name)} with something in it that pickle "
                     "cannot write, so a resume could not have it again. Make a value like that on "
@@ -369,13 +391,14 @@ class Preludes:
             return None, stale
         place = self._place(unit, said)
         for name, (how, *_) in said.items():
-            held = self._as_held(name)
+            held, value = self._as_held(name), self._value(name)
             self._held[name] = _Held(
-                self._value(name),
+                value,
                 None,
                 unit.key if how == "assigned" else held.made,
                 held.order if place is None else place,
                 held.live or place is None,
+                _left_out(value) if how == "assigned" else held.left,
             )
         self._mark_again(said)
         self._changed_before[unit.key] = list(said)
@@ -421,26 +444,37 @@ class Preludes:
     def _dumped(self, unit: Any, said: Mapping[Name, _Said]) -> dict[str, Any]:
         """The values, those of one module in one pickle: an object that two of them hold stays
         one. One that is new is written where it is met first, so what is new comes first."""
-        references = self._references(
-            [name for name, (how, *_) in said.items() if how != "changed"]
-        )
+        own = self._own([name for name, (how, *_) in said.items() if how != "changed"])
+        names_now = dict(own.names)
+        own = replace(own, names=names_now)
         dumped = {}
         for module in dict.fromkeys(module for module, _ in said):
             owner = self._now.modules[module]
             names = [n for n, (how, *_) in said.items() if n[0] == module and how != "deleted"]
             names.sort(key=lambda name: said[name][0] != "assigned")
-            values = [(self._value(name), said[name][0] == "changed") for name in names]
+            values = [self._value(name) for name in names]
+            changed = [self._value(name) for name in names if said[name][0] == "changed"]
+            data = {name: self._data(name) for name in names if said[name][0] == "changed"}
             try:
-                dumped[module] = names, codec.dump_own(values, owner, references)
+                dumped[module] = names, codec.dump_own([data, *values], owner, own, changed)
             except Exception as error:  # what another unit put in one just now
                 raise Unrecordable(
                     f"{unit.label} left a value of the prelude that a durable run cannot record: "
                     f"{error}"
                 ) from error
             for name in names:  # a value of another module can hold a new one too
-                if said[name][0] == "assigned" and _named(self._value(name)):
-                    references.setdefault(id(self._value(name)), (*name, unit.key))
+                value = self._value(name)
+                if said[name][0] == "assigned" and _named(value):
+                    names_now.setdefault(id(value), ((*name, unit.key), value))
         return dumped
+
+    def _data(self, name: Name) -> dict[str, Any] | None:
+        """The plain data that a value's class leaves out of what it writes. None when a client
+        that it leaves out is another than it was: the data can be about that."""
+        left, was = left_out(self._value(name)), self._as_held(name).left
+        if any(not is_data(value) and was.get(key) is not value for key, value in left.items()):
+            return None
+        return {key: value for key, value in left.items() if is_data(value)}
 
     # A unit that replays ----------------------------------------------------------------------
 
@@ -497,11 +531,11 @@ class Preludes:
         if not due:
             return
         self._look()
-        beside, references = self._beside(key), self._references()
+        beside, own = self._beside(key), self._own()
         for name in due:
             held = self._as_held(name)
             others = [other for other, names in beside.items() if name in names]
-            now = self._value(name), self._mark(name, references)
+            now = self._value(name), self._mark(name, own)
             if others and _differs(held.value, held.mark, *now):
                 self._conflict(
                     f"{self._said(name)} gets the state that {self._label(due[name].unit)} left it "
@@ -509,27 +543,31 @@ class Preludes:
                     "lost"
                 )
         for unit in sorted({state.unit for state in due.values()}, key=self._ended.__getitem__):
-            for name, how, value in self._recorded_values(unit):
+            for name, how, value, data in self._recorded_values(unit):
                 if name in due and due[name].unit == unit:
-                    self._give(name, due[name], value)
+                    self._give(name, due[name], value, data)
                 elif how == "assigned":  # another value can hold it
                     self._objects.setdefault((*name, unit), value)
         self._look()
         self._mark_again(due)
 
-    def _recorded_values(self, unit: str) -> Iterator[tuple[Name, str, Any]]:
-        """The values the unit left, and how: those that are new objects first."""
+    def _recorded_values(self, unit: str) -> Iterator[tuple[Name, str, Any, Any]]:
+        """The values the unit left, how, and the data that their classes leave out (see
+        :meth:`_data`): those that are new objects first."""
         _, said, dumped = pickle.loads(cast("bytes", self._recorded_by(unit)))
-        yield from ((name, how, GONE) for name, (how, *_) in said.items() if how == "deleted")
-        for module, (names, data) in dumped.items():
-            values = codec.load_own(data, self._now.modules[module], self.find)
-            yield from ((name, said[name][0], value) for name, value in zip(names, values))
+        yield from ((name, how, GONE, None) for name, (how, *_) in said.items() if how == "deleted")
+        for module, (names, written) in dumped.items():
+            values = codec.load_own(written, self._now.modules[module], self.find)
+            data = next(values)
+            for name, value in zip(names, values):
+                yield name, said[name][0], value, data.get(name)
 
-    def _give(self, name: Name, state: _State, value: Any) -> None:
+    def _give(self, name: Name, state: _State, value: Any, data: dict[str, Any] | None) -> None:
         held, now = self._as_held(name), self._value(name)
         passed = [s for s in self._waiting(name) if s.order <= state.order]
         made = next((s.unit for s in reversed(passed) if s.how == "assigned"), None)
-        if value is GONE or made is not None or not codec.change_in_place(now, value):
+        left = held.left
+        if value is GONE or made is not None or not fill(now, value, data):
             shared = (
                 made is None and _named(now) and codec.holds(self._others(name), {id(now): now})
             )
@@ -540,9 +578,9 @@ class Preludes:
                     "would keep the old state"
                 )
             _set(self._now.modules, name, value)
-            now = value
+            now, left = value, _left_out(value)
         made = held.made if made is None else made
-        self._held[name] = _Held(now, None, made, state.order, held.live)
+        self._held[name] = _Held(now, None, made, state.order, held.live, left)
         if _named(now):
             self._objects[(*name, made)] = now
 
@@ -655,14 +693,19 @@ _Said = tuple[str, tuple[str, ...], tuple[str, ...]]
 
 
 def _fixed(value: Any) -> bool:
-    """Whether nothing in the value can change."""
-    return value is GONE or isinstance(value, codec.IMMUTABLE)
+    """Whether nothing in the value can change (that of a class or a function is a value of its
+    own)."""
+    return value is GONE or type(value) in ATOMS or is_definition(value)
 
 
 def _named(value: Any) -> bool:
     """Whether another value that holds this object is written with its name: it must hold the same
     object after a resume."""
-    return not _fixed(value) and codec.changeable(value)
+    return not _fixed(value) and is_changeable(type(value))
+
+
+def _left_out(value: Any) -> dict[str, Any]:
+    return {} if value is GONE else left_out(value)
 
 
 def _differs(before: Any, was: Any, now: Any, mark: Any) -> bool:
@@ -670,18 +713,22 @@ def _differs(before: Any, was: Any, now: Any, mark: Any) -> bool:
     if mark == was and (now is before or _fixed(now)):
         return False
     # A client, made by the prelude or on its first use, is never recorded.
-    return not (mark is codec.OPAQUE and (was is codec.OPAQUE or _fixed(before)))
+    return not (mark is OPAQUE and (was is OPAQUE or _fixed(before)))
 
 
 def _set(modules: Mapping[str, Any], name: Name, value: Any) -> None:
     """Give a name of a prelude, or an attribute of a class or function of it, another object."""
-    namespace, (owner, dot, attribute) = modules[name[0]]._prelude_env, name[1].partition(".")
-    if not dot:
+    namespace, (owner, *path) = modules[name[0]]._prelude_env, name[1].split(".")
+    if not path:
         if value is GONE:
             dict.pop(namespace, owner, None)
         else:
             dict.__setitem__(namespace, owner, value)
-    elif value is GONE:
-        delattr(dict.get(namespace, owner), attribute)
+        return
+    keeper = dict.get(namespace, owner)
+    for nested in path[:-1]:
+        keeper = getattr(keeper, nested)
+    if value is GONE:
+        delattr(keeper, path[-1])
     else:
-        setattr(dict.get(namespace, owner), attribute, value)
+        setattr(keeper, path[-1], value)

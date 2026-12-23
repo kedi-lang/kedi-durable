@@ -23,7 +23,7 @@ Target = tuple[str, int]
 
 @dataclass(eq=False)
 class Write:
-    """One value a Python line could change while it ran (see :func:`kedi_durable.codec.mark` for
+    """One value a Python line could change while it ran (see :func:`kedi_durable.contents.mark` for
     what tells one state from another)."""
 
     target: Target

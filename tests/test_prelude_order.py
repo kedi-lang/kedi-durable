@@ -81,13 +81,14 @@ def test_a_tool_that_leaves_a_value_alone_runs_again_beside_one_that_changed_it(
     assert resumed(harness, adapter, source) == ["a"]
 
 
+TWO = "note a, slow b"
 TWICE = tools(note="time.sleep(0.2); add(x)", slow="add(x); time.sleep(0.6); crash_at('slow')")
 """``slow`` changes the value and is cut, after ``note`` ended: what that left holds both."""
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
 def test_a_change_that_would_be_made_twice_stops_the_run(harness: Harness, adapter: str) -> None:
-    source = program(TWICE, "note a, slow b")
+    source = program(TWICE, TWO)
     cut(harness, adapter, source, "slow")
     for _ in range(2):
         stopped = harness.run(adapter, "tools", PROGRAM=source, PHASE="resume")
@@ -96,6 +97,18 @@ def test_a_change_that_would_be_made_twice_stops_the_run(harness: Harness, adapt
     goes_on = harness.run(adapter, "tools", PROGRAM=source, PHASE="resume", DIVERGENCE="lenient")
     assert "warning" in goes_on.stderr and "'LOG'" in goes_on.stderr
     assert shown(goes_on, "resume") == ["b", "a", "b"]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_what_a_library_keeps_to_itself_is_no_value_of_the_prelude(
+    harness: Harness, adapter: str
+) -> None:
+    """``randint`` is a method of an object of the module ``random``: two tools that draw a number
+    leave nothing that a resume would do twice."""
+    draws = tools(note="time.sleep(0.2); dice()", slow="dice(); time.sleep(0.6); crash_at('slow')")
+    source = program(f"from random import randint\ndice = lambda: randint(1, 6)\n{draws}", TWO)
+    cut(harness, adapter, source, "slow")
+    assert resumed(harness, adapter, source) == []
 
 
 @pytest.mark.parametrize("asks", ["note a, slow b", "slow b, note a"])

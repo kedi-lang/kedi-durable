@@ -17,8 +17,6 @@ import hashlib
 import importlib.util
 import os
 import re
-import site
-import sysconfig
 import textwrap
 import warnings
 from collections.abc import Iterable, Iterator
@@ -29,6 +27,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from .errors import DurableError
+from .objects import is_installed
 
 
 def program_files(path: Path) -> dict[str, str]:
@@ -145,16 +144,6 @@ def _refuse_generation(path: Path, program: Any) -> None:
 _KEDI = frozenset({"kedi", "kedi_durable"})
 """A run records their versions (``runner.versions``), also when they run from a checkout."""
 
-_INSTALLED = tuple(
-    Path(folder).resolve()
-    for folder in {
-        *(sysconfig.get_path(name) for name in ("stdlib", "platstdlib", "purelib", "platlib")),
-        *site.getsitepackages(),
-        site.getusersitepackages(),
-    }
-)
-"""Where the interpreter keeps its own modules and the installed packages."""
-
 
 def _code(node: Any) -> Iterator[str]:
     """The Python in a parsed program: its prelude, blocks and lines, wherever they stand."""
@@ -207,12 +196,7 @@ def _found(name: str, specs: dict[str, ModuleSpec | None], folder: Path) -> Modu
             spec = None
         # A prelude can put its own folder on the path, which it is not on yet.
         spec = spec or PathFinder.find_spec(name, [str(folder)])
-    if spec is None or spec.origin in ("built-in", "frozen"):
-        return None
-    installed = spec.origin is not None and any(
-        Path(spec.origin).resolve().is_relative_to(root) for root in _INSTALLED
-    )
-    return None if installed else spec
+    return None if spec is None or is_installed(spec.origin) else spec
 
 
 def _imported(code: str | bytes, package: str) -> Iterator[str]:

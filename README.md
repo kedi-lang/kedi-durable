@@ -208,8 +208,9 @@ refused, so use a new journal file.
   and looked up in the program again. A value pickle cannot write (a generator, an open
   connection) stops the first attempt, naming the statement: keep it in the prelude, or make it
   data (`list(...)`). A class or function the run cannot find by name (a lambda, a `~Type`
-  private to an imported module) is refused the same way. A journal holds pickles: load only
-  journals you wrote.
+  private to an imported module) is refused the same way. So is a value of a class that pickle
+  writes and cannot load again: the first object of a class with a pickling of its own is loaded
+  back once to tell. A journal holds pickles: load only journals you wrote.
 - **The prelude's values:** the prelude runs again on every attempt, so a list it defines starts
   empty again. What the program does to such a value is recorded with the unit that did it: a
   Python line, a tool, a hook's or an approval's handler, a harness's turn (its own tools' hooks
@@ -220,6 +221,10 @@ refused, so use a new journal file.
   - A prelude value that holds another one still holds that object after a resume, and so does a
     binding that is one (`` [log: Any] = `LOG` ``) or a method of one (`` `STORE.note` ``). One
     that nothing can change (a run's id, a date) keeps the first attempt's value in a binding.
+    An object inside a prelude value is another matter: see *An object in two places* below.
+  - A name that is given another function, class or module of the program (`PICK = fast`, a
+    module imported on first use) stands for that one after a resume. A function the program
+    makes while it runs (a lambda) has no name to be found by, and stops the run.
   - **Tools at the same time:** a recorded state holds the work of every tool that had touched the
     value by then. If one of those was cut, it runs again and would do its part twice: a strict
     run stops with `Divergence`, and `--lenient` warns and goes on. Two approvals asked at the
@@ -233,8 +238,14 @@ refused, so use a new journal file.
   - A record holds the whole value, so a log of a thousand lines is written a thousand times.
   - A value that pickle can no longer write (a line put a lock into it) stops the attempt, naming
     it. One that never could be written (a connection, a client) is not recorded: every attempt
-    starts with what the prelude makes. A class can leave such a part out of what its
-    `__getstate__` returns.
+    starts with what the prelude makes.
+  - A class can leave a part out of what its `__getstate__` returns. A client or a lock it leaves
+    out is every attempt's own. Text, numbers and plain containers of them (a cached count) are
+    recorded with the rest, as they were then, unless a client that is left out was replaced:
+    they can be about that one. A change of what is left out, alone, is not recorded.
+  - A class can take a lock in its `__getstate__`. When that lock is held as a unit ends, by a
+    line that calls a procedure under it, the line records the value when it ends. A lock that no
+    running unit accounts for stops the run.
   - A program that runs inside another (one the prelude compiled and a line runs) and changes a
     value of its own prelude stops the run.
 - **How units are named:** by the Kedi statement that made them (its call path in the source,
@@ -386,11 +397,25 @@ Known gaps:
 - **Tool calls at the same time:** two calls of a tool that is a Kedi procedure, made by one
   model response, run together. If both write one value, a resume may replay the writes in
   another order, and then stops with `Divergence`.
-- **Shared objects:** an object two bindings share stays shared on replay when one was assigned
-  from the other, or when the code changed it in place. Sharing deeper inside values recorded by
-  different units is not kept: a value Python took out of another (`` `report.sections` ``, or
-  `` `STATE["items"]` `` of a prelude value) replays as a copy, so a later change through it does
-  not reach the original.
+- **An object in two places** can come apart on a resume, with no error. A record holds a value
+  with what is inside it, and only a prelude value goes by a name, so an object inside two values
+  that different units recorded, or that the prelude made and a line then took, is two objects
+  after a resume. A later change through one does not reach the other:
+
+  ```
+  [rows: Any] = `[{"n": 0}, {"n": 0}]`
+  [first: Any] = `rows[0]`
+  [answer] << ...
+  `(answer, first.update(n=1))`
+  = <`rows`>
+  ```
+
+  After a crash at the request, this gives `[{"n": 0}, {"n": 0}]`. The same for a list and an
+  index of its items (`USERS` and `BY_NAME`), an object that knows the one that holds it, a bound
+  method (`` [add: Any] = `rows.append` ``), and an item handed to a Kedi procedure. It stays one
+  object when both names stand for the whole value and one was assigned from the other, or the
+  same line changed it in place. To be safe, change a value through the one name that holds it
+  (`` `rows[0].update(n=1)` ``), or keep keys in place of objects (`BY_NAME = {"ann": 0}`).
 - **Secrets:** the journal holds what units recorded, in the clear: a model's answers, tool
   results, and the values Python computed, a directive's value included (a computed
   `extra_headers` with a key in it). So only you can open it: a run closes the journal, SQLite's
@@ -419,7 +444,10 @@ Known gaps:
   crash the harness goes on with that turn, and does not make the finished steps again. (On a
   JSON-RPC bridge the turn is sent again, so there it is recorded.)
 - **What Python keeps to itself:** what an imported Python module holds, a closure's variables, a
-  function's cache. A resume starts from what the program makes again.
+  function's cache. A resume starts from what the program makes again. That goes for the module
+  `random` too, whose functions (`random.choice`) share one generator: after `random.seed(42)` in
+  the prelude, a resume draws the first numbers again. A generator the prelude makes
+  (`DICE = random.Random(42)`) goes on where it was.
 - **Cost:** a Python line, a tool, a hook's handlers and an approval handler read the prelude's
   values their code reaches, before and after they run; all but a line also read the values the
   program binds. For a table of 200,000 numbers that takes about 30 ms each time, for one of

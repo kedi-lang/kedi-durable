@@ -141,6 +141,125 @@ CLIENT = Client()
         "[CLIENT.send('q'), CLIENT.sent]",
         '["q",["p","q"]]',
     ),
+    # Its class takes a lock to be written, and the units inside a line end while the line has it.
+    "lock_held_by_the_line": (
+        """
+import threading
+class Store:
+    def __init__(self):
+        self.lock, self.items = threading.Lock(), []
+    def __getstate__(self):
+        with self.lock:
+            return {'items': list(self.items)}
+    def fill(self, ask, x):
+        with self.lock:
+            self.items.append(ask(x))
+STORE = Store()
+""",
+        "@ask(x: str) -> str:\n  [a] << Say hi, <x>\n  [n: int] = `len(STORE.items)`\n  = <x> <n>\n"
+        "`STORE.fill(ask, 'p')`\n`STORE.fill(ask, 'q')`",
+        "STORE.items",
+        '["p 0","q 1"]',
+    ),
+    # What that class leaves out can be a number that it works out again from the rest.
+    "stale_cache": (
+        """
+from functools import cached_property
+class Doc:
+    def __init__(self, words):
+        self.words = words
+    @cached_property
+    def count(self):
+        return len(self.words)
+    def add(self, word):
+        self.words.append(word)
+        self.__dict__.pop('count', None)
+        return word
+    def __getstate__(self):
+        return {'words': self.words}
+DOC = Doc(['zero'])
+FIRST = DOC.count
+""",
+        "[p: str] = `DOC.add('p')`\n[a] << Say hi, <p>",
+        "DOC.count",
+        "2",
+    ),
+    # Objects that hold their parts for ever, or that others are a view of.
+    "tuple_with_attributes": (
+        "from collections import namedtuple\nclass State(namedtuple('State', 'log')):\n    pass\n"
+        "STATE = State([])",
+        "[p: str] = `STATE.log.append('p') or 'p'`\n[a] << Say hi, <p>",
+        "[STATE.log.append('q'), STATE.log]",
+        '[null,["p","q"]]',
+    ),
+    "namespace_and_view": (
+        "from types import MappingProxyType, SimpleNamespace\nCONFIG = {'n': 0}\n"
+        "SHOWN = MappingProxyType(CONFIG)\nSTATE = SimpleNamespace(n=0)\n"
+        "def bump():\n    CONFIG['n'] += 1\n    STATE.n += 1\n    return SHOWN['n'] + STATE.n",
+        "[state: Any] = `STATE`\n[p: int] = `bump()`\n[a] << Say hi, <p>",
+        "[bump(), state.n]",
+        "[4,2]",
+    ),
+    # A class whose objects are their own attributes, or that pickle cannot make again.
+    "own_attributes": (
+        "class Settings(dict):\n    def __init__(self, **items):\n        super().__init__(items)\n"
+        "        self.__dict__ = self\nCONFIG = Settings(n=1)\nBOX = [Settings(n=5)]\n"
+        "def bump():\n    CONFIG.n += 1\n    BOX.append(Settings(n=BOX[-1].n + 1))\n    return 'p'",
+        "[p: str] = `bump()`\n[a] << Say hi, <p>",
+        "[bump(), CONFIG['n'], [b['n'] for b in BOX]]",
+        '["p",3,[5,6,7]]',
+    ),
+    "made_with_arguments": (
+        """
+from collections import OrderedDict
+class Missing(Exception):
+    def __init__(self, name, code):
+        super().__init__(f'{name} is missing')
+        self.name, self.code = name, code
+class Cache(OrderedDict):
+    def __init__(self, size):
+        super().__init__()
+        self.size = size
+CACHE, FAILED = Cache(2), []
+def put(key):
+    CACHE[key] = 1
+    FAILED.append(Missing(key, 404))
+    return key
+""",
+        "[p: str] = `put('p')`\n[a] << Say hi, <p>",
+        "[put('q'), list(CACHE), CACHE.size, [e.code for e in FAILED]]",
+        '["q",["p","q"],2,[404,404]]',
+    ),
+    # A name that stands for a module, a function or a method, and a class inside a class.
+    "module_on_first_use": (
+        "js = None\ndef text(x):\n    global js\n    if js is None:\n        import json as js\n"
+        "    return js.dumps(x)",
+        "[p: str] = `text(1)`\n[a] << Say hi, <p>",
+        "text(2)",
+        "2",
+    ),
+    "function_chosen": (
+        "PICK = None\ndef fast(x):\n    return 'fast ' + x\ndef slow(x):\n    return 'slow ' + x\n"
+        "PICK = slow\ndef choose():\n    global PICK\n    PICK = fast\n    return 'p'",
+        "[p: str] = `choose()`\n[a] << Say hi, <p>",
+        "PICK('1')",
+        "fast 1",
+    ),
+    "class_inside_a_class": (
+        "class Config:\n    class Limits:\n        used = 0\n"
+        "def use():\n    Config.Limits.used += 1\n    return 'p'",
+        "[p: str] = `use()`\n[a] << Say hi, <p>",
+        "[use(), Config.Limits.used]",
+        '["p",2]',
+    ),
+    # The same contents, held in another way.
+    "held_twice_from_now_on": (
+        "STATE = {'default': [], 'current': []}\ndef use_default():\n"
+        "    STATE['current'] = STATE['default']\n    return 'p'",
+        "[p: str] = `use_default()`\n[a] << Say hi, <p>",
+        "[STATE['current'].append('q'), STATE]",
+        '[null,{"default":["q"],"current":["q"]}]',
+    ),
     # A binding of a prelude value that nothing can change keeps the first attempt's.
     "id_of_the_run": (
         "import os\nfrom uuid import NAMESPACE_DNS, uuid5\n"

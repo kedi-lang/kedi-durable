@@ -17,9 +17,13 @@ from kedi_durable.store import RecordedUnit
 
 PRELUDE = """
 import sys, types
-from array import array
 LOG = []
-NUMBERS = array("i")
+class Numbers:  # pickle makes another one from what it holds
+    def __init__(self, *held):
+        self.held = held
+    def __reduce__(self):
+        return Numbers, self.held
+NUMBERS = Numbers()
 HOLDS = {"numbers": NUMBERS}
 def add(x):
     LOG.append(x)
@@ -27,7 +31,7 @@ def start(x):
     global LOG
     LOG = [x]
 def count(x):
-    NUMBERS.append(x)
+    NUMBERS.held += (x,)
 def nothing(x):
     pass
 box = types.SimpleNamespace(log=LOG)
@@ -193,7 +197,7 @@ def test_an_object_that_cannot_change_in_place_and_that_another_value_holds(
 ) -> None:
     Attempt(journal).runs("a", "count", 1)
     again = Attempt(journal)
-    with pytest.raises(Divergence, match=r"in place \(array\), and another value .* holds it"):
+    with pytest.raises(Divergence, match=r"in place \(Numbers\), and another value .* holds it"):
         again.replays("a")
 
 

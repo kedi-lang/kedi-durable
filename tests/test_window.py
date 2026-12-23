@@ -9,7 +9,7 @@ from typing import Any
 
 from kedi.promise import KediPromise
 
-from kedi_durable import codec
+from kedi_durable import codec, contents
 from kedi_durable.window import Window, open_windows
 from kedi_durable.writes import Target, Writes
 
@@ -21,10 +21,10 @@ class Values:
         self.objects = objects
 
     def found(self) -> dict[Target, tuple[Any, Any]]:
-        return {("object", id(o)): (o, codec.mark(o, None)) for o in self.objects}
+        return {("object", id(o)): (o, contents.mark(o, None)) for o in self.objects}
 
     def left(self) -> dict[Target, Any]:
-        return {("object", id(o)): codec.mark(o, None) for o in self.objects}
+        return {("object", id(o)): contents.mark(o, None) for o in self.objects}
 
 
 class Program:
@@ -74,7 +74,7 @@ def test_a_binding_that_is_or_holds_a_preludes_object_did_not_change_with_it() -
     program = Program()
     log: list[str] = []
     program.scope.update(log=log, table={"log": log})
-    window = program.window(own=codec.Own({id(log): ("main", "LOG", "")}))
+    window = program.window(own=codec.Own({id(log): (("main", "LOG", ""), log)}))
     log.append("a")
     assert window.changed() == []
     program.scope["table"]["other"] = 1

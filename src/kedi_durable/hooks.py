@@ -573,6 +573,10 @@ class DurableHook:
     def _loads(self, run: DurableRun, payload: Any) -> Any:
         return codec.loads(cast(bytes, payload), self._runtime, run.preludes.find)
 
+    def _notes_of(self, run: DurableRun, record: Any) -> dict[str, Any]:
+        """What a call's record says beside its value, which nothing reads yet."""
+        return codec.loads(cast(bytes, record.payload), self._runtime, run.preludes.known)
+
     def _tool_unit(self, run: DurableRun, call: Any) -> Any:
         if call.mode == "direct":
             raise run.stop(
@@ -667,7 +671,7 @@ class DurableHook:
         record = run.recorded.get(unit.key)
         if run.stopped is not None or record is None or record.status != "done":
             return None
-        data = codec.loads(cast(bytes, record.payload), self._runtime)
+        data = self._notes_of(run, record)
         return _Outcome(retry=ToolRetryError(data["retry"])) if "retry" in data else None
 
     def _tool_outcome(self, run: DurableRun, live: list[_Outcome], payload: bytes) -> Any:
@@ -910,15 +914,15 @@ class DurableHook:
         earlier = [(key, record) for key, record in calls if key not in self._named_calls]
         state = _TurnState(unit, turn, earlier, {key for key, _ in calls} & self._named_calls)
         self._turns[id(turn.notes)] = state
-        turn.notes.earlier = tuple(self._earlier_call(record) for _, record in earlier)
+        turn.notes.earlier = tuple(self._earlier_call(run, record) for _, record in earlier)
         return state
 
-    def _earlier_call(self, record: Any) -> Any:
+    def _earlier_call(self, run: DurableRun, record: Any) -> Any:
         """A call an earlier attempt of a turn made, for the harness that goes on with the turn."""
         call = record.label.partition("turn's tool ")[2]
         if record.status == "started":
             return _durability()._EarlierCall(call, "cut")
-        data = codec.loads(cast(bytes, record.payload), self._runtime)
+        data = self._notes_of(run, record)
         if record.status == "failed":
             return _durability()._EarlierCall(call, "failed", data["said"])
         return _durability()._EarlierCall(call, "returned", data["said"])
@@ -949,7 +953,7 @@ class DurableHook:
             if key in state.reached:
                 continue
             if record.status != "started":
-                data = codec.loads(cast(bytes, record.payload), self._runtime)
+                data = self._notes_of(run, record)
                 reads = data["risk"] == "read_only" and not data["procedure"]
                 if (record.status == "failed" or reads) and not run.preludes.left_something(key):
                     continue
@@ -966,7 +970,7 @@ class DurableHook:
     def _replay_unit(
         self, run: DurableRun, key: str, record: Any, turn: Any
     ) -> tuple[Any, dict[str, Any]]:
-        data = codec.loads(cast(bytes, record.payload), self._runtime)
+        data = self._notes_of(run, record)
         self._named_calls.add(key)
         unit = run.unit_at(
             key,
@@ -1223,7 +1227,7 @@ class DurableHook:
                 unsaid = recorded(None, error=None)
             try:
                 data = recorded(None, error=error)
-                codec.loads(data, runtime)
+                codec.loads(data, runtime, run.preludes.find)
             except Exception:  # noqa: BLE001 - an error class can take arguments it does not keep
                 return unsaid
             return data

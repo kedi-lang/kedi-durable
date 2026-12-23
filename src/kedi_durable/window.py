@@ -27,6 +27,8 @@ from typing import Any
 from kedi.promise import KediPromise
 
 from . import codec
+from .contents import OPAQUE, mark
+from .objects import ATOMS
 from .writes import Target, Writes
 
 _open: ContextVar[tuple[Window, ...]] = ContextVar("kedi_durable_windows", default=())
@@ -70,9 +72,9 @@ class Window:
                 value = codec.settled(raw)
                 target = "object", id(value)
                 # A value that cannot change in place can only be assigned over: see `assigned`.
-                if target in self._values or id(value) in own.names or isinstance(value, _FIXED):
+                if target in self._values or id(value) in own.names or _is_fixed(value):
                     continue
-                self._values[target] = _Value(name, owner, value, codec.mark(value, owner, own))
+                self._values[target] = _Value(name, owner, value, mark(value, owner, own))
         self._opened = writes.moment()
 
     @contextmanager
@@ -95,16 +97,16 @@ class Window:
         """The names of the values the code in the window changed."""
         closing = self._writes.moment()
         now = {
-            target: codec.mark(value.value, value.runtime, self._own)
+            target: mark(value.value, value.runtime, self._own)
             for target, value in self._values.items()
         }
         closed = self._writes.moment()
         found = set(self._assigned)
         for target, value in self._values.items():
-            mark = now[target]
-            if value.value is self._handler or value.mark is codec.OPAQUE:
+            was, left = value.mark, now[target]
+            if value.value is self._handler or was is OPAQUE:
                 continue
-            if mark != value.mark and not self._recorded(target, value.mark, mark, closing, closed):
+            if left != was and not self._recorded(target, was, left, closing, closed):
                 found.add(value.name)
         return sorted(found)
 
@@ -122,8 +124,7 @@ class Window:
         return covered > closing or state == now
 
 
-_FIXED = (
-    *codec.IMMUTABLE,
-    *(ModuleType, type, FunctionType, BuiltinFunctionType),
-    KediPromise,
-)
+def _is_fixed(value: Any) -> bool:
+    return type(value) in ATOMS or isinstance(
+        value, (ModuleType, type, FunctionType, BuiltinFunctionType, KediPromise)
+    )

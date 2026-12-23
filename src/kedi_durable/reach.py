@@ -19,7 +19,6 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from types import (
-    BuiltinFunctionType,
     CellType,
     CodeType,
     FrameType,
@@ -31,6 +30,7 @@ from types import (
 from typing import Any
 
 from . import codec
+from .objects import ATOMS, importable, inside, levels
 
 Name = tuple[str, str]
 """A value of a prelude: its module, and its name there. What a class or a function of the prelude
@@ -63,26 +63,36 @@ class Values:
         self.kept: dict[int, set[Name]] = {}  # the values a class or a function keeps, by its id
         for module, owner in modules.items():
             for name, value in list(dict.items(owner._prelude_env)):
-                if name.startswith("__") or isinstance(value, (ModuleType, BuiltinFunctionType)):
-                    continue
-                if not isinstance(value, (type, FunctionType)):
+                if not name.startswith("__"):
                     self._add((module, name), value)
-                elif not codec.importable(value):
-                    for attribute, held in attributes(value).items():
-                        kept = (module, f"{name}.{attribute}")
-                        self.kept.setdefault(id(value), set()).add(kept)
-                        self._add(kept, held)
+                    self._keep(module, (name,), (value,))
         self.names = {*self.now, *known}
         for module, name in self.names - self.now.keys():
-            owner, _, attribute = name.partition(".")
-            if attribute:  # deleted from its class or function
-                keeper = dict.get(modules[module]._prelude_env, owner)
+            owner, *path = name.split(".")
+            keeper = dict.get(modules[module]._prelude_env, owner)
+            for attribute in path:  # deleted from its class or function
                 self.kept.setdefault(id(keeper), set()).add((module, name))
+                keeper = getattr(keeper, attribute, None)
 
     def _add(self, name: Name, value: Any) -> None:
         self.now[name] = value
-        if not isinstance(value, codec.IMMUTABLE):
+        if type(value) not in ATOMS:
             self.named.setdefault(id(value), set()).add(name)
+
+    def _keep(self, module: str, path: tuple[str, ...], owners: tuple[Any, ...]) -> None:
+        """What the last of ``owners`` keeps in its attributes, if the prelude defines it: a
+        function, a class, or a class inside that one."""
+        owner = owners[-1]
+        if not isinstance(owner, (type, FunctionType)) or importable(owner):
+            return
+        for attribute, value in list(vars(owner).items()):
+            if _is_inside(value, owner, attribute):
+                self._keep(module, (*path, attribute), (*owners, value))
+        for attribute, value in attributes(owner).items():
+            kept = (module, ".".join((*path, attribute)))
+            self._add(kept, value)
+            for keeper in owners:
+                self.kept.setdefault(id(keeper), set()).add(kept)
 
     def reach(self, code: Any) -> set[Name]:
         """The values ``code`` can reach: a function or another callable, several of them, or a
@@ -96,10 +106,16 @@ class Values:
             roots = walk.line(code)
         else:
             roots = code if isinstance(code, (list, tuple)) else [code]
-        for level in codec.levels(roots, skip=_holds_nothing, held=walk.held):
+        for level in levels(roots, skip=_holds_nothing, held=walk.held):
             for ident in level.keys() & self.named.keys():
                 found |= self.named[ident]
         return found
+
+
+def _is_inside(value: Any, owner: Any, name: str) -> bool:
+    """Whether ``value`` is a class that the class ``owner`` defines."""
+    nested = isinstance(value, type) and isinstance(owner, type)
+    return nested and value.__qualname__ == f"{owner.__qualname__}.{name}"
 
 
 def attributes(owner: Any) -> dict[str, Any]:
@@ -120,7 +136,7 @@ def attributes(owner: Any) -> dict[str, Any]:
 def _holds_nothing(kind: type) -> bool:
     """Whether objects of that type hold nothing of a program's: plain data, and Kedi's own."""
     return (
-        kind in codec.ATOMS
+        kind in ATOMS
         or issubclass(kind, (ModuleType, CodeType, FrameType, TracebackType))
         or codec.of_kedi(kind.__module__)
     )
@@ -166,7 +182,7 @@ class _Walk:
         """What the objects of a level hold, and what the code among them names."""
         kinds = {k for k in set(map(type, level.values())) if issubclass(k, (type, FunctionType))}
         if not kinds:
-            return codec.inside(level)
+            return inside(level)
         held = gc.get_referents(*[i for i in level.values() if type(i) not in kinds])
         for item in level.values():
             if type(item) in kinds:
@@ -197,7 +213,7 @@ class _Walk:
     def _in_class(self, item: type) -> list[Any]:
         held: list[Any] = []
         for base in item.__mro__:
-            if base is not object and not codec.importable(base):
+            if base is not object and not importable(base):
                 self._found |= self._values.kept.get(id(base), set())
                 held += [m for n, m in list(vars(base).items()) if not n.startswith("__pydantic")]
         return [member for member in held if not isinstance(member, type)]

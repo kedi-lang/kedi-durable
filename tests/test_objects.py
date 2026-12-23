@@ -1,0 +1,360 @@
+"""Objects of every kind, given other contents where they are, and made again from a record."""
+
+from __future__ import annotations
+
+import io
+import random
+import threading
+import uuid
+from array import array
+from collections import Counter, OrderedDict, defaultdict, deque, namedtuple
+from collections.abc import Callable
+from contextlib import nullcontext
+from datetime import datetime
+from enum import Enum
+from functools import cached_property, partial
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
+from typing import Any
+
+import pytest
+from pydantic import BaseModel
+
+from kedi_durable import codec
+from kedi_durable.objects import Waits, fill, is_changeable, is_data, left_out, taker
+
+
+def runtime(**names: Any) -> SimpleNamespace:
+    return SimpleNamespace(_prelude_env=names, _import_env={}, _type_env_stack=[])
+
+
+class Model(BaseModel):
+    n: int
+    items: list[int] = []
+
+
+class Plain:
+    def __init__(self, n: int = 0) -> None:
+        self.n = n
+
+
+class Slotted:
+    __slots__ = ("n", "other")
+
+
+class Words(list):  # type: ignore[type-arg]
+    name = ""
+
+
+class Text(str):
+    pass
+
+
+class Row(namedtuple("Row", "log seen")):
+    pass
+
+
+class Bounded(OrderedDict):  # type: ignore[type-arg]
+    """It drops its oldest item, and is made with an argument that pickle does not know."""
+
+    def __init__(self, size: int) -> None:
+        super().__init__()
+        self.size = size
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        super().__setitem__(key, value)
+        if len(self) > self.size:
+            self.popitem(last=False)
+
+
+class Attributes(dict):  # type: ignore[type-arg]
+    def __init__(self, **items: Any) -> None:
+        super().__init__(**items)
+        self.__dict__ = self
+
+
+class Missing(Exception):
+    def __init__(self, name: str, code: int) -> None:
+        super().__init__(f"{name} is missing")
+        self.name, self.code = name, code
+
+
+class Refused(OSError):
+    def __init__(self, path: str) -> None:
+        super().__init__(13, "refused", path)
+
+
+def copied(value: Any) -> Any:
+    """What a resume loads from the record of ``value``."""
+    return codec.loads(codec.dumps(value, runtime(), what="x"), runtime())
+
+
+CHANGES: dict[str, tuple[Callable[[], Any], Callable[[Any], object], Callable[[Any], object]]] = {
+    # An object, what code does to it, and what it shows.
+    "list": (lambda: [1], lambda o: o.append(2), list),
+    "dict": (lambda: {"a": 1}, lambda o: (o.pop("a"), o.update(b=2)), lambda o: [*o.items()]),
+    "set": (lambda: {1}, lambda o: o.add(2), sorted),
+    "bytearray": (lambda: bytearray(b"a"), lambda o: o.extend(b"b"), bytes),
+    "deque": (lambda: deque([1], maxlen=2), lambda o: o.extend((2, 3)), list),
+    "defaultdict": (lambda: defaultdict(list), lambda o: o["a"].append(1), dict),
+    "counter": (Counter, lambda o: o.update("aab"), dict),
+    "ordered": (lambda: OrderedDict(a=1, b=2), lambda o: o.move_to_end("a"), list),
+    "bounded": (lambda: Bounded(2), lambda o: o.update(a=1, b=2, c=3), lambda o: [*o, o.size]),
+    "list with attributes": (
+        lambda: Words([1]),
+        lambda o: (o.append(2), setattr(o, "name", "w")),
+        lambda o: (list(o), o.name),
+    ),
+    "its own attributes": (
+        lambda: Attributes(n=1),
+        lambda o: setattr(o, "n", 2),
+        lambda o: (o["n"], o.n, vars(o) is o),
+    ),
+    "instance": (Plain, lambda o: setattr(o, "n", 5), lambda o: o.n),
+    "slots": (Slotted, lambda o: setattr(o, "other", 5), lambda o: getattr(o, "other", None)),
+    "model": (lambda: Model(n=1), lambda o: o.items.append(3), lambda o: o.model_dump()),
+    "namespace": (lambda: SimpleNamespace(n=1), lambda o: vars(o).update(m=2), vars),
+    "text with attributes": (lambda: Text("a"), lambda o: setattr(o, "seen", 1), vars),
+    "tuple": (lambda: ([], {}), lambda o: o[0].append(1), list),
+    "named tuple": (
+        lambda: Row([], {}),
+        lambda o: (o.log.append(1), setattr(o, "note", "n")),
+        lambda o: (o.log, vars(o)),
+    ),
+    "method": (lambda: [].append, lambda o: o(1), lambda o: o.__self__),
+    "method of an instance": (
+        lambda: SimpleNamespace(m=[1].count).__dict__["m"],
+        lambda o: o.__self__.append(1),
+        lambda o: o(1),
+    ),
+    "partial": (lambda: partial(print, []), lambda o: o.args[0].append(1), lambda o: o.args),
+    "mapping": (lambda: {"a": 1}, lambda o: o.update(b=1), dict),
+    "random": (lambda: random.Random(7), lambda o: o.random(), lambda o: o.getstate()),
+    "stream": (lambda: io.BytesIO(b"a"), lambda o: o.write(b"xyz"), lambda o: o.getvalue()),
+    "array": (lambda: array("i", [1]), lambda o: o.append(2), list),
+    "exception": (lambda: Missing("a", 1), lambda o: setattr(o, "code", 2), lambda o: o.code),
+}
+
+
+@pytest.mark.parametrize("case", CHANGES)
+def test_an_object_gets_other_contents_and_stays_the_object(case: str) -> None:
+    make, change, shows = CHANGES[case]
+    target, changed = make(), make()
+    change(changed)
+    assert fill(target, copied(changed)), case
+    assert shows(target) == shows(changed) and shows(target) != shows(make())
+
+
+def test_what_else_holds_a_part_of_an_object_sees_its_new_contents() -> None:
+    """The view and the array that others are made of were replaced, and the others kept the old
+    one."""
+    numpy = pytest.importorskip("numpy")
+    settings, changed = {"n": 0}, {"n": 1}
+    shown = MappingProxyType(settings)
+    assert fill(shown, MappingProxyType(changed)) and settings == {"n": 1}
+    grid = numpy.zeros((2, 2), int)
+    row = grid[0]
+    assert fill(row, copied(numpy.array([1, 2]))) and grid.tolist() == [[1, 2], [0, 0]]
+    held: list[int] = []
+    assert fill((held, 1), ([5], 1)) and held == [5]
+
+
+def test_an_object_that_cannot_get_the_contents_is_told() -> None:
+    numpy = pytest.importorskip("numpy")
+    for target, value in (
+        *((None, [1]), ([1], (1,)), ((1,), (2,)), ((1,), (1, 2)), ("a", "b")),
+        *((frozenset({1}), frozenset({2})), (ValueError("a"), ValueError()), (Plain(), Client())),
+        *((deque([1], 2), deque([1], 3)), (array("i", [1]), array("d", [1]))),
+        *((numpy.zeros(2), numpy.zeros(3)), ([].append, [].pop), (Text("a"), Text("b"))),
+    ):
+        assert not fill(target, value), (target, value)
+    same = object()
+    assert fill(same, same) and fill(frozenset({1}), frozenset({1})) and fill("a", "a")
+
+
+def test_which_object_a_value_is_matters_when_code_can_change_it() -> None:
+    class Colour(Enum):
+        RED = 1
+
+    changeable = ([], {}, set(), deque(), Plain, object(), Colour.RED)
+    assert all(is_changeable(type(value)) for value in changeable if value is not Plain)
+    fixed = [(1,), frozenset({1}), uuid.uuid4(), datetime.now(), Path("a")]
+    assert not any(is_changeable(type(value)) for value in fixed)
+
+
+# What a class leaves out of what it writes --------------------------------------------------------
+
+
+class Client:
+    """It leaves out its connection, and a number it works out from what it asked."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+        self.connection: Any = threading.Lock()
+
+    @cached_property
+    def count(self) -> int:
+        return len(self.asked)
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"asked": self.asked}
+
+
+class SlottedClient:
+    __slots__ = ("asked", "connection")
+
+    def __getstate__(self) -> tuple[None, dict[str, Any]]:
+        return None, {"asked": self.asked}
+
+
+class Packed:
+    """Its state is no attributes: only the class can read it."""
+
+    def __init__(self, *rows: int) -> None:
+        self.rows, self.lock = list(rows), threading.Lock()
+
+    def __getstate__(self) -> str:
+        return ",".join(map(str, self.rows))
+
+    def __setstate__(self, state: str) -> None:
+        self.rows = [int(row) for row in state.split(",")]
+
+
+def test_what_a_class_leaves_out_stays_and_the_data_among_it_is_as_recorded() -> None:
+    client, asked = Client(), Client()
+    connection = client.connection
+    assert client.count == 0
+    asked.asked.append("a")
+    assert set(left_out(client)) == {"connection", "count"} and left_out(Plain()) == {}
+    assert left_out(Model(n=1)) == {}
+    assert fill(client, copied(asked)) and client.connection is connection
+    assert client.count == 0  # nothing is known of it
+    assert fill(client, copied(asked), {}) and client.connection is connection
+    assert client.count == 1  # it had none then: the class works it out again
+    assert fill(client, copied(asked), {"count": 7}) and client.count == 7
+    slotted, other = SlottedClient(), SlottedClient()
+    slotted.asked, slotted.connection, other.asked = 1, connection, 2
+    assert fill(slotted, copied(other))
+    assert (slotted.asked, slotted.connection) == (2, connection)
+    packed, lock = Packed(1), None
+    lock = packed.lock
+    assert fill(packed, copied(Packed(1, 2))) and packed.rows == [1, 2] and packed.lock is lock
+
+
+def test_plain_data() -> None:
+    assert all(map(is_data, (1, "a", None, [1, {"a": (2.0, {3})}], frozenset())))
+    assert not any(map(is_data, (object(), [Plain()], {"a": threading.Lock()}, [print])))
+
+
+# Records that load -------------------------------------------------------------------------------
+
+
+def test_a_class_that_pickle_would_call_with_other_arguments_is_made_again() -> None:
+    cache = Bounded(2)
+    cache.update(a=1, b=2)
+    cache.note = "n"  # type: ignore[attr-defined]
+    again = copied([cache])[0]
+    assert (type(again), list(again), again.size, again.note) == (Bounded, ["a", "b"], 2, "n")
+    settings = copied({"at": Attributes(n=1)})["at"]
+    settings.n = 2
+    assert settings["n"] == 2  # still its own attributes: pickle makes two of it
+    for error in (Missing("a.txt", 404), Refused("a.txt"), ValueError("a", 1)):
+        error.__notes__ = ["seen"]  # type: ignore[attr-defined]
+        found = copied(error)
+        assert (type(found), found.args, vars(found)) == (type(error), error.args, vars(error))
+    assert copied(Refused("a.txt")).filename == "a.txt"
+
+
+class Amount(str):
+    """Pickle hands ``__new__`` the text only."""
+
+    def __new__(cls, text: str, unit: str) -> Amount:
+        made = super().__new__(cls, text)
+        made.unit = unit  # type: ignore[attr-defined]
+        return made
+
+
+def test_a_class_that_cannot_load_what_it_wrote_is_told_when_it_is_recorded() -> None:
+    """A resume is too late: that run could never go on."""
+    with pytest.raises(codec.Unrecordable, match=r"pickle writes Amount, and cannot load it"):
+        codec.dumps([Amount("1", "kg")], runtime(), what="a tool")
+    log: list[int] = []
+    own = codec.Own({id(log): (("main", "LOG", ""), log)})
+    kept = Client()
+    kept.asked = log  # type: ignore[assignment]
+    assert codec.dumps(kept, runtime(), what="a tool", own=own)  # tried with the prelude's own
+
+
+# A lock that writing the object would wait for ---------------------------------------------------
+
+GUARD = threading.Lock()
+
+
+class Guarded:
+    lock: Any = threading.Lock()
+
+    def __init__(self) -> None:
+        self.items = [1]
+
+    def __getstate__(self) -> dict[str, Any]:
+        with self.lock:
+            return {"items": self.items}
+
+
+class GuardedByAnother(Guarded):
+    """Another method takes the lock, and a function the module's."""
+
+    def __getstate__(self) -> dict[str, Any]:
+        return self._state()
+
+    def _state(self) -> dict[str, Any]:
+        guard()
+        self.lock.acquire()
+        self.lock.release()
+        return {"items": self.items}
+
+
+def guard() -> None:
+    with GUARD:
+        pass
+
+
+class Reads(Guarded):
+    def __getstate__(self) -> dict[str, Any]:
+        return {"items": self.items, "held": self.lock.locked()}
+
+
+@pytest.mark.parametrize("make", [threading.Lock, threading.RLock, threading.Condition])
+@pytest.mark.parametrize("kind", [Guarded, GuardedByAnother])
+def test_an_object_is_not_written_while_its_lock_is_held(
+    kind: type[Guarded], make: Callable[[], Any]
+) -> None:
+    held = kind()
+    held.lock = lock = make()
+    free = threading.Event()
+    taken = threading.Event()
+
+    def hold() -> None:
+        with lock:
+            taken.set()
+            free.wait()
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    taken.wait()
+    try:
+        with pytest.raises(Waits):
+            taker(kind)(held)
+        assert taker(Reads)(Reads())  # it takes no lock
+    finally:
+        free.set()
+        holder.join()
+    assert taker(kind)(held) == {"items": [1]}
+    with lock if isinstance(lock, type(threading.RLock())) else nullcontext():
+        assert taker(kind)(held)  # this thread can take it again
+
+
+def test_a_lock_of_the_class_or_the_module_counts() -> None:
+    for lock in (Guarded.lock, GUARD):
+        with lock, pytest.raises(Waits):
+            taker(GuardedByAnother)(GuardedByAnother())

@@ -14,9 +14,10 @@ from typing import Any, cast
 
 from kedi.promise import KediPromise, force
 
-from . import codec
+from . import codec, contents
 from .engine import DurableRun
 from .errors import Divergence
+from .objects import ATOMS, fill
 from .writes import Target
 
 _inner: ContextVar[dict[int, tuple[Any, str]] | None] = ContextVar(
@@ -61,7 +62,8 @@ class Watch:
         }
         self._named = {name: v for name, v in named.items() if id(v) not in own.names}
         self._found = {
-            name: codec.snapshot(value, self._runtime, own) for name, value in self._named.items()
+            name: contents.snapshot(value, self._runtime, own)
+            for name, value in self._named.items()
         }
         self._left: dict[int, Any] = {}
         self._inner: dict[int, tuple[Any, str]] = {}
@@ -71,14 +73,14 @@ class Watch:
         return {
             ("object", id(value)): (value, self._found[name])
             for name, value in self._named.items()
-            if self._found[name] is not codec.SKIP
+            if self._found[name] is not contents.SKIP
         }
 
     def left(self) -> dict[Target, Any]:
         """The line is over: the marks of the objects it names, as it left them."""
         for name, value in self._named.items():
-            if self._found[name] is not codec.SKIP and id(value) not in self._left:
-                self._left[id(value)] = codec.snapshot(value, self._runtime, self._own)
+            if self._found[name] is not contents.SKIP and id(value) not in self._left:
+                self._left[id(value)] = contents.snapshot(value, self._runtime, self._own)
         return {("object", ident): snap for ident, snap in self._left.items()}
 
     @contextmanager
@@ -115,9 +117,9 @@ class Watch:
             snap = self._found.get(name)
             before = codec.settled(self._before[name])
             if isinstance(snap, bytes):
-                rebound_from[name] = codec.fingerprint(snap)
-            elif isinstance(before, codec.IMMUTABLE):
-                rebound_from[name] = cast("str", codec.state(before, self._runtime))
+                rebound_from[name] = contents.fingerprint(snap)
+            elif type(before) in ATOMS:
+                rebound_from[name] = cast("str", contents.state(before, self._runtime))
         changed: dict[str, Any] = {}
         changed_from: dict[str, str] = {}
         for name, value in self._named.items():
@@ -126,7 +128,7 @@ class Watch:
                 continue
             if self._left[id(value)] != snap:
                 changed[name] = value
-                changed_from[name] = codec.fingerprint(snap)
+                changed_from[name] = contents.fingerprint(snap)
         for name, value in after.items():
             held = self._inner.get(id(value))
             if held is not None and name not in rebound and name not in changed:
@@ -134,7 +136,7 @@ class Watch:
                 changed_from[name] = held[1]
 
         def holder(value: Any) -> str | None:
-            if isinstance(value, codec.IMMUTABLE):
+            if type(value) in ATOMS:
                 return None
             return next(
                 (name for name, held in after.items() if held is value and name not in rebound),
@@ -179,13 +181,13 @@ class Replay:
 
     def found(self) -> dict[Target, tuple[Any, Any]]:
         return {
-            ("object", id(value)): (value, codec.mark(value, self._runtime, self._own))
+            ("object", id(value)): (value, contents.mark(value, self._runtime, self._own))
             for value in self._changing()
         }
 
     def left(self) -> dict[Target, Any]:
         return {
-            ("object", id(value)): codec.mark(value, self._runtime, self._own)
+            ("object", id(value)): contents.mark(value, self._runtime, self._own)
             for value in self._changing()
         }
 
@@ -196,8 +198,8 @@ class Replay:
         """Before a write, its value must be in the state the write found it in."""
         for did, start in (("changed", "changed_from"), ("assigned", "rebound_from")):
             for name, expected in self._record[start].items():
-                now = self._current.get(name, codec.OPAQUE)
-                if now is codec.OPAQUE or self._state(now) != expected:
+                now = self._current.get(name, contents.OPAQUE)
+                if now is contents.OPAQUE or self._state(now) != expected:
                     raise run.stop(
                         Divergence(
                             f"{label} {did} {name!r}, and on resume {name!r} is not in the state "
@@ -209,7 +211,7 @@ class Replay:
                     )
 
     def _state(self, value: Any) -> str | None:
-        return codec.state(value, self._runtime, self._own)
+        return contents.state(value, self._runtime, self._own)
 
     def apply(self) -> Any:
         """Make the writes; the line's result."""
@@ -217,7 +219,7 @@ class Replay:
         replaced = {
             name: value
             for name, value in record["changed"].items()
-            if not codec.change_in_place(self._current.get(name), value)
+            if not fill(self._current.get(name), value)
         }
         _report(
             {name: self._current[name] for name in record["changed"] if name not in replaced},
