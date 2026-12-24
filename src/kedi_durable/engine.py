@@ -128,8 +128,10 @@ class Unit:
     site: str | None = None  # a turn's call: the statement of its turn, where it is approved
     code: Any = None  # the program's code that runs, if known (reach.Values.reach); () for none
     given: tuple[Any, ...] = ()  # what a line that replays put into the preludes (bindings.Replay)
-    # A line's: its turn has come (it had to wait for that); it runs now, after it waited for lines
-    # beside it; what a replay does to the bindings.
+    # A line's: it is where it began, before a unit that ended beside it; its turn has come (it had
+    # to wait for that); it runs now, after it waited for lines beside it; what a replay does to the
+    # bindings.
+    begins: Callable[[], None] = lambda: None
     comes: Callable[[bool], None] = lambda waited: None
     runs: Callable[[], None] = lambda: None
     again: Callable[[], None] = lambda: None
@@ -638,6 +640,12 @@ class DurableRun:
         return started
 
     @_own_work
+    def _came_to_its_start(self, unit: Unit) -> None:
+        self._raise_if_stopped()
+        unit.begins()
+        self.order.has_begun(unit.key)
+
+    @_own_work
     def _begins(self, unit: Unit) -> None:
         """What the values hold that the unit's code can reach. (A model request has none.)"""
         if unit.kind != "model":
@@ -680,8 +688,13 @@ class DurableRun:
                     future = self.journal.delete_units(self.run_id, void)
                 else:
                     said = cast("str | bytes | None", payload)
+                    start = self.recorded.get(unit.key)
+                    if status == "started":
+                        began: int | None = self._seq
+                    else:
+                        began = start.began if start and start.status == "started" else None
                     record = RecordedUnit(
-                        unit.kind, status, unit.digest, said, unit.label, self._seq, did
+                        unit.kind, status, unit.digest, said, unit.label, self._seq, did, began
                     )
                     self._seq += 1
                     self.recorded[unit.key] = record
@@ -953,7 +966,10 @@ class DurableRun:
     ) -> Any:
         failed = True
         try:
-            unit.comes(self.order.comes(unit, live=not self._only_replays()))
+            began = self.order.begins(unit)
+            if began:
+                self._came_to_its_start(unit)
+            unit.comes(self.order.comes(unit, live=not self._only_replays()) or began)
             replay = self._before(unit)
             if replay is _REENTER:
                 token, replays = _current_unit.set(unit), _replaying.set(True)

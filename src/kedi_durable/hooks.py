@@ -1286,6 +1286,14 @@ class DurableHook:
         runtime = python.runtime
         inputs = bindings.settled_inputs(python)
         did: list[dict[str, Any]] = []
+        began: list[bindings.Replay] = []
+
+        def begins() -> None:
+            """The units that ended beside it know what it put into the preludes' values by the names
+            that its record has for that."""
+            bindings.settled_inputs(python)
+            began.append(bindings.Replay(python, run.recorded[unit.key], run.preludes.own()))
+            run.preludes.has(unit.key, began[0].given)
 
         def comes(waited: bool) -> None:
             """Its turn has come: the bindings, and the preludes' values, are as those before it
@@ -1294,7 +1302,7 @@ class DurableHook:
             unit.code = Line(runtime, python.names(), names)
             record = run.recorded.get(unit.key)
             if record is not None and record.payload is not None:
-                replay = bindings.Replay(python, record, run.preludes.own())
+                replay = bindings.Replay(python, record, run.preludes.own(), *began)
 
                 def again() -> None:
                     with self._writes.line(open_windows(), replay):
@@ -1306,12 +1314,12 @@ class DurableHook:
         def runs() -> None:
             unit.code = Line(runtime, python.names(), python.bindings())
 
-        unit.comes, unit.runs = comes, runs
+        unit.begins, unit.comes, unit.runs = begins, comes, runs
         live: list[Any] = []
         watched: list[bindings.Watch] = []
 
         def call() -> Answer:
-            program = bindings.Watch(python, run.preludes.own())
+            program = run.preludes.watched(unit.key, partial(bindings.Watch, python))
             watched.append(program)
             with (
                 self._writes.line(open_windows(), program),

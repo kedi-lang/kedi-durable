@@ -12,6 +12,10 @@ unit waits for the lines before it:
   after it hold what it did);
 - one that did not, for all that ended: it goes on where they left the program.
 
+The record of a unit can also hold what a line was given that ran beside it, and ended later. So a
+line that other units ended beside comes twice: first where it began, to say which objects these
+are, and the units that ended after that wait for it to have come.
+
 It waits only for lines that this attempt comes to by itself. Those inside another line, a hook or
 an approval come with that one, or never, if it ended: it replays as a whole. Those inside a
 harness's turn come with the turn's calls: a finished turn makes them again. In one that was cut,
@@ -29,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field
@@ -38,7 +43,7 @@ from typing import Any
 from kedi.engine import waiting
 from kedi.promise import DependentFuture
 
-from .naming import around
+from .naming import around, within
 from .store import RecordedUnit
 
 LIMIT = 5.0
@@ -74,13 +79,17 @@ class Order:
         # runs again. The next one is the last.
         self._scopes: dict[str, list[str]] = {}
         self._inside: dict[str, list[str]] = {}  # and by all that they ran inside of
+        # The lines that others ended beside, and did not come yet to where they began; by scope,
+        # the next one last.
+        self._to_begin: set[str] = set()
+        self._starts: dict[str, list[str]] = {}
         self._here: set[str] = set()  # the units that run, or replay, now
         self._waiting: list[_Waiter] = []
         self._began: dict[str, int] = {}
         for key, unit in recorded.items():
             at, scope = place(key), self._comes_with(key)
             for outer in (key, *around(key)):
-                first = unit.seq if at is None else at
+                first = min(unit.seq if at is None else at, unit.began or inf)
                 self._began[outer] = min(first, self._began.get(outer, first))
             if at is None:
                 continue
@@ -91,8 +100,21 @@ class Order:
             self._scopes.setdefault(scope, []).append(key)
             for outer in around(key):
                 self._inside.setdefault(outer, []).append(key)
-        for keys in self._scopes.values():
+        ends = sorted(
+            (at, key)
+            for key, at in self._places.items()
+            if recorded[key].kind not in ("model", "wait")
+        )
+        for scope, keys in self._scopes.items():
             keys.sort(key=self._places.__getitem__, reverse=True)
+            beside = [key for key in keys if self._others_ended_beside(key, ends)]
+            self._to_begin.update(beside)
+            self._starts[scope] = sorted(beside, key=self._began.__getitem__, reverse=True)
+
+    def _others_ended_beside(self, key: str, ends: list[tuple[int, str]]) -> bool:
+        first = bisect_left(ends, (self._began[key], ""))
+        last = bisect_left(ends, (self._places[key], ""))
+        return any(not within(other, key) for _, other in ends[first:last])
 
     def _comes_with(self, key: str) -> str | None:
         scope, replays = "", False
@@ -133,10 +155,25 @@ class Order:
 
     # A unit's turn ------------------------------------------------------------------------------
 
+    def begins(self, line: Any) -> bool:
+        """Wait until it is where a line began, if others ended before the line did. Returns whether
+        that is so: they go on once it :meth:`has_begun`."""
+        if line.key not in self._to_begin:
+            return False
+        self._comes(self._arrives(line, self._began[line.key]))
+        return True
+
+    def has_begun(self, line: str) -> None:
+        with self._lock:
+            self._to_begin.discard(line)
+            self._wake()
+
     def comes(self, unit: Any, *, live: bool = True) -> bool:
         """Wait for the unit's turn. Returns whether it had to. ``live``: whether it can run. One
         that did not finish in a call that only replays fails there again, and does nothing."""
-        waiter = self._arrives(unit, live)
+        return self._comes(self._arrives(unit, inf if live else 0))
+
+    def _comes(self, waiter: _Waiter | None) -> bool:
         if waiter is None:
             return False
         try:
@@ -149,7 +186,7 @@ class Order:
         return True
 
     async def acomes(self, unit: Any, *, live: bool = True) -> None:
-        waiter = self._arrives(unit, live)
+        waiter = self._arrives(unit, inf if live else 0)
         if waiter is None:
             return
         come = asyncio.wrap_future(waiter.come)
@@ -184,8 +221,9 @@ class Order:
         with self._lock:
             self._drop(list(self._due))
 
-    def _arrives(self, unit: Any, live: bool) -> _Waiter | None:
-        """What waits for the unit's turn, or None if that has come."""
+    def _arrives(self, unit: Any, new: float) -> _Waiter | None:
+        """What waits for the unit's turn, or None if that has come. ``new``: its place if it has
+        none, or where it began."""
         if not self._due:
             return None
         with self._lock:
@@ -194,7 +232,8 @@ class Order:
                 outer = around(unit.key)
                 # What runs in a unit that has a place belongs there. An approval comes before
                 # its call, also if it was asked again when a part of that had run.
-                places = [self._places.get(unit.key, inf if live else 0)]
+                at = new if unit.key in self._to_begin else self._places.get(unit.key, new)
+                places = [at]
                 places += [self._places.get(key, inf) for key in outer]
                 places += [self._places.get(key, inf) for key in self._inside.get(unit.about, ())]
                 scopes = ("", *(key for key in outer if key in self._scopes))
@@ -207,18 +246,22 @@ class Order:
             return None
 
     def _before(self, waiter: _Waiter) -> Iterator[str]:
-        """The lines to come before the waiter."""
-        for scope in waiter.scopes:
-            keys = self._scopes.get(scope, [])
-            while keys and keys[-1] not in self._due:
-                keys.pop()
-            for key in reversed(keys):
-                if key not in self._due:
-                    continue
-                if self._places[key] >= waiter.until:
-                    break
-                if key not in waiter.around and not self._apart(waiter.key, key):
-                    yield key
+        """The lines to end, or to begin, before the waiter."""
+        for lines, due, at in (
+            (self._scopes, self._due, self._places),
+            (self._starts, self._to_begin, self._began),
+        ):
+            for scope in waiter.scopes:
+                keys = lines.get(scope, [])
+                while keys and keys[-1] not in due:
+                    keys.pop()
+                for key in reversed(keys):
+                    if key not in due:
+                        continue
+                    if at[key] >= waiter.until:
+                        break
+                    if key not in waiter.around and not self._apart(waiter.key, key):
+                        yield key
 
     def _is_next(self, waiter: _Waiter) -> bool:
         return next(self._before(waiter), None) is None
@@ -226,7 +269,11 @@ class Order:
     def _drop(self, keys: Iterable[str]) -> None:
         for key in keys:
             self._due.discard(key)
+            self._to_begin.discard(key)
             self._places.pop(key, None)
+        self._wake()
+
+    def _wake(self) -> None:
         for waiter in [waiter for waiter in self._waiting if self._is_next(waiter)]:
             waiter.come.set_result(None)
             self._came(waiter)
@@ -256,7 +303,7 @@ class Order:
 
 def _warn(waiter: str, missed: str) -> None:
     print(
-        f"kedi-durable: warning: {waiter} waited for {missed}, which ended before it in an earlier "
+        f"kedi-durable: warning: {waiter} waited for {missed}, which came before it in an earlier "
         "attempt, and this one has not come to that; going on without it",
         file=sys.stderr,
         flush=True,

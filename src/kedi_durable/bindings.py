@@ -128,12 +128,14 @@ class _LineAnswer(Answer):
     """What a line did. ``looks``: what the bindings it was given held, by their names, and
     ``others``: the names of those it was not, by the ids of what they hold. ``changed``: the
     objects among these that hold something else now. ``assigned``: the fingerprint of what each
-    binding that it assigned held before, where that can be told."""
+    binding that it assigned held before, where that can be told. ``called``: the names that units
+    beside the line gave to what it was given, each with where that was."""
 
     looks: Mapping[str, Look] = field(default_factory=dict)
     others: Mapping[int, str] = field(default_factory=dict)
     changed: tuple[Any, ...] = ()
     assigned: Mapping[str, str] = field(default_factory=dict)
+    called: tuple[tuple[Reference, Any, int], ...] = ()
 
     @property
     def changes(self) -> bool:
@@ -152,8 +154,8 @@ class _LineAnswer(Answer):
 
     def written(self, known: Known, record: int, before: Named) -> bytes:
         """The fingerprints of what the bindings must hold when this is done again, the objects of
-        theirs that the preludes' values have now, and a table of what the line did: its value, and
-        the objects that it changed."""
+        theirs that the preludes' values have now or had while the line ran, and a table of what the
+        line did: its value, and the objects that it changed."""
         names, places = known.names, self._places
 
         def named(ident: int, item: Any) -> tuple[Reference, Any]:
@@ -178,12 +180,7 @@ class _LineAnswer(Answer):
             known.takes(held)
             theirs |= {ident: named(ident, item) for ident, item in changed.items()}
             done = table(found, self.runtime, known.defined, theirs)
-        kept = [
-            (names[ident][0], place, each.met[ident][0])
-            for binding, look_at in self.looks.items()
-            for place, each in with_aside(_place(binding), look_at)
-            for ident in (each.met.keys() & names.keys()) - each.stops
-        ]
+        kept = list(dict.fromkeys([*self.called, *_called(names, self.looks)]))
         used = {name[1] for name, _ in theirs.values() if _is_given(name, record)}
         used |= {place for _, place, _ in kept}
         marks = {
@@ -200,6 +197,14 @@ class _LineAnswer(Answer):
             name: (mark, "assigned", aside.get(name)) for name, mark in self.assigned.items()
         }
         return pickle.dumps((expected, kept, done))
+
+
+def _called(names: Named, looks: Mapping[str, Look]) -> Iterator[tuple[Reference, Any, int]]:
+    """The names of the objects in the looks at some bindings, each with where the object is."""
+    for binding, look_at in list(looks.items()):
+        for place, each in with_aside(_place(binding), look_at):
+            for ident in (each.met.keys() & names.keys()) - each.stops:
+                yield names[ident][0], place, each.met[ident][0]
 
 
 def _shape(found: Look) -> str | None:
@@ -230,6 +235,7 @@ class Watch:
         for name in sorted(python.names() & self._held.keys()):
             self._meet(name)
         self._named = dict(self._looks)
+        self._called: list[tuple[Reference, Any, int]] = []
         self._ends: dict[int, Look] = {}
         self._owners: dict[str, list[Mapping[str, Any]]] = {}  # of what the line assigned
         self._outer = _running.get()
@@ -254,6 +260,10 @@ class Watch:
                 self._meet(self._others[id(value)])
         if self._outer is not None:
             self._outer.meets(values)
+
+    def named(self, names: Named) -> None:
+        """A unit that ended while the line runs gave these objects their names."""
+        self._called += _called(names, self._looks)
 
     def assigns(self, owner: Mapping[str, Any], name: str) -> None:
         self._owners.setdefault(name, []).append(owner)
@@ -313,6 +323,7 @@ class Watch:
             self._others,
             tuple(changed),
             self._assigned(rebound.keys() & self._before.keys()),
+            tuple(self._called),
         )
 
     def _assigned(self, names: Iterable[str]) -> dict[str, str]:
@@ -332,21 +343,26 @@ class Watch:
         holds any more."""
         changed: dict[int, Any] = {}
         for name, was in self._looks.items():
-            now = self._end(self._held[name])
-            _add_changed(changed, was, now)
-            if was.aside is None:
-                continue
-            _add_changed(changed, was.aside, now.aside or Look(None))
-            gone = [row[0] for ident, row in was.rows.items() if ident not in now.rows]
-            rows = {**now.rows, **(_look(gone, self._runtime, self._own).rows if gone else {})}
-            for ident, row in was.rows.items():
-                if ident not in rows or not holds_the_same(tuple, row, rows[ident]):
-                    changed[ident] = row[0]
+            changed |= _changed(was, self._end(self._held[name]), self._runtime, self._own)
         return [*changed.values()]
 
 
 def _look(value: Any, runtime: Any, own: codec.Own) -> Look:
     return look_aside(look(value, runtime, own), runtime, own)
+
+
+def _changed(was: Look, now: Look, runtime: Any, own: codec.Own) -> dict[int, Any]:
+    """The objects of one look that hold something else in another one, by their ids."""
+    changed: dict[int, Any] = {}
+    _add_changed(changed, was, now)
+    if was.aside is not None:
+        _add_changed(changed, was.aside, now.aside or Look(None))
+        gone = [row[0] for ident, row in was.rows.items() if ident not in now.rows]
+        rows = {**now.rows, **(_look(gone, runtime, own).rows if gone else {})}
+        for ident, row in was.rows.items():
+            if ident not in rows or not holds_the_same(tuple, row, rows[ident]):
+                changed[ident] = row[0]
+    return changed
 
 
 def _add_changed(changed: dict[int, Any], was: Look, now: Look) -> None:
@@ -363,13 +379,23 @@ def _add_changed(changed: dict[int, Any], was: Look, now: Look) -> None:
 
 class Replay:
     """A line's record, done to the program's bindings again. ``own``: see :class:`Watch`.
-    ``given``: the objects that the line put into the preludes' values, by their names."""
+    ``given``: the objects that the line put into the preludes' values, by their names. ``began``:
+    the same, where the line began, if other units ended before it did. What it was given is told
+    there, and here only that nobody but the preludes' values changed that."""
 
-    def __init__(self, python: Any, record: RecordedUnit, own: codec.Own = codec.NOTHING) -> None:
+    def __init__(
+        self,
+        python: Any,
+        record: RecordedUnit,
+        own: codec.Own = codec.NOTHING,
+        began: Replay | None = None,
+    ) -> None:
         self._python = python
         self._runtime = python.runtime
         self._own = own
         self._seq = record.seq
+        # (The line can have found a part there of what one beside it did, which has ended here.)
+        self._began = began if began is not None and began._strayed is None else None
         self._found, kept, self._done = pickle.loads(record.payload)  # type: ignore[arg-type]
         raw = python.bindings()
         _wait(raw[name] for name in self._found.keys() & raw.keys())  # that had come by then
@@ -381,7 +407,9 @@ class Replay:
         }
         self._inside: dict[Any, list[Any]] = {}  # the objects of each, by their numbers
         self.given: tuple[tuple[Reference, Any], ...] = ()
-        if self._strayed() is None:
+        # A binding that does not hold what it held when the line ran:
+        self._strayed = self._changed_since(began) if self._began else self._differs()
+        if self._strayed is None:
             self.given = tuple((name, self._object(*where)) for name, *where in kept)
         outer = _running.get()
         if outer is not None:
@@ -389,6 +417,8 @@ class Replay:
 
     def _object(self, place: Any, number: int) -> Any:
         """An object the line was given."""
+        if self._began is not None:
+            return self._began._object(place, number)
         binding = place[-2]
         if binding not in self._looks:
             return self._held[binding]
@@ -397,8 +427,8 @@ class Replay:
                 self._inside[at] = [item for _, item in found.met.values()]
         return self._inside[place][number]
 
-    def _strayed(self) -> str | None:
-        """A binding that does not hold what it held when the line ran."""
+    def _differs(self) -> str | None:
+        """A binding that is not as the record says."""
         for name, (expected, _, aside) in self._found.items():
             if name in self._looks:
                 now = contents.fingerprint(self._looks[name].mark)
@@ -407,6 +437,20 @@ class Replay:
                 now = contents.state(self._held[name], self._runtime) if here else None
             if now != expected or (aside is not None and _shape(self._looks[name]) != aside):
                 return name
+        return None
+
+    def _changed_since(self, began: Replay) -> str | None:
+        """A binding that was as the record says where the line began, and changed since. (An object
+        that a prelude's value shows by now has the state that the records give it there.)"""
+        for name in self._found:
+            value = self._held.get(name, GONE)
+            if value is not began._held.get(name, GONE):
+                return name
+            if name in began._looks:
+                now = _look(value, self._runtime, began._own)
+                changed = _changed(began._looks[name], now, self._runtime, began._own)
+                if changed.keys() - self._own.names.keys():
+                    return name
         return None
 
     def found(self) -> dict[Target, tuple[Any, Any]]:
@@ -423,7 +467,7 @@ class Replay:
 
     def check(self, run: DurableRun, label: str) -> None:
         """Before a write, its value must be in the state the write found it in."""
-        name = self._strayed()
+        name = self._strayed
         if name is not None:
             did = self._found[name][1]
             raise run.stop(

@@ -119,6 +119,7 @@ class _Running:
     found: dict[Name, _Found] = field(default_factory=dict)  # changed by the units around it
     cancelled: bool = False  # it left no record of what it did
     lost: list[Lost] = field(default_factory=list)  # what units inside it took out of the values
+    line: Any = None  # what watches the bindings of a Python line
 
 
 class Preludes:
@@ -314,6 +315,13 @@ class Preludes:
             reached = self._now.reach(code)
             self._catch_up(key, reached)
             self._running[key] = _Running(code, reached, self._finds(key, reached))
+
+    def watched(self, key: str, watch: Callable[[codec.Own], Any]) -> Any:
+        """The code of a Python line runs now. What ``watch`` makes looks at the objects that it is
+        given, and is told of the names that they get while it runs."""
+        with self.lock:
+            line = self._running[key].line = watch(self.own())
+            return line
 
     def step(self, turn: str, code: tuple[Any, ...]) -> None:
         """A step of a harness's own runs the program's ``code`` inside ``turn``: what it changes
@@ -566,6 +574,9 @@ class Preludes:
         names = self._known.names
         with codec.unrecordable(f"{unit.label} (in the prelude)"):
             dumped, lost, new = self._known.write(record, values, found, answer, fresh, later)
+        for running in self._running.values():
+            if running.line is not None:
+                running.line.named(new)
         around = [self._running[key] for key in self._around(unit.key)]
         names = {**self._known.lost, **names, **new}
         for each in lost if around else ():
@@ -637,13 +648,7 @@ class Preludes:
         """The unit replays: the values get the states that it and the units inside it left.
         ``given``: the objects it was given that have a name, as this attempt has them."""
         with self.lock:
-            for name, item in (*self._found_again(key), *given):
-                if not self._known.is_given(name, item):
-                    self._conflict(
-                        f"{self._label(key)} put a value of the program into one of a prelude, "
-                        "and a unit that ran beside it, and replayed before it, has that already: "
-                        "the two would not be one object any more"
-                    )
+            self.has(key, (*self._found_again(key), *given))
             due: dict[Name, _State] = {}
             units = (key, *self._inside.pop(key, ()))
             for unit in units:
@@ -667,6 +672,17 @@ class Preludes:
                     )
             if due:
                 self._put({**self._passed(max(s.order for s in due.values())), **due}, key)
+
+    def has(self, key: str, given: Iterable[tuple[codec.Reference, Any]]) -> None:
+        """The unit has these objects, by the names that the records have for them."""
+        with self.lock:
+            for name, item in given:
+                if not self._known.is_given(name, item):
+                    self._conflict(
+                        f"{self._label(key)} put a value of the program into one of a prelude, "
+                        "and a unit that ran beside it, and replayed before it, has that already: "
+                        "the two would not be one object any more"
+                    )
 
     def _found_again(self, key: str) -> Iterator[tuple[codec.Reference, Any]]:
         """The objects that the units around ``key``, which run again, put into the values before

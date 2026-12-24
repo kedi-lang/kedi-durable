@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 _SCHEMA = """
 CREATE TABLE runs (
@@ -56,6 +56,7 @@ CREATE TABLE units (
     label TEXT NOT NULL,
     updated_at REAL NOT NULL,
     prelude BLOB,
+    began INTEGER,
     PRIMARY KEY (run_id, key)
 );
 CREATE TABLE inventories (
@@ -89,6 +90,7 @@ class RecordedUnit:
     label: str
     seq: int = 0  # the order of the records of a run: a unit is recorded after its inputs
     prelude: bytes | None = None  # what it did to the preludes' values (prelude.Preludes)
+    began: int | None = None  # the ``seq`` of the record of its start, if it had one
 
 
 @dataclass(frozen=True)
@@ -388,7 +390,7 @@ class Journal:
         def op(db: sqlite3.Connection) -> None:
             _delete(db, run_id, forget)
             db.execute(
-                "INSERT OR REPLACE INTO units VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO units VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     key,
@@ -400,6 +402,7 @@ class Journal:
                     unit.label,
                     now,
                     unit.prelude,
+                    unit.began,
                 ),
             )
             db.executemany(
@@ -436,7 +439,7 @@ def _units(db: sqlite3.Connection, run_id: str) -> dict[str, RecordedUnit]:
     return {
         key: RecordedUnit(*unit)
         for key, *unit in db.execute(
-            "SELECT key, kind, status, digest, payload, label, seq, prelude FROM units "
+            "SELECT key, kind, status, digest, payload, label, seq, prelude, began FROM units "
             "WHERE run_id = ? ORDER BY seq",
             (run_id,),
         )

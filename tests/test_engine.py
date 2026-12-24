@@ -68,6 +68,29 @@ def test_an_interrupted_tool_reruns_with_a_warning(
     assert run.counts.rerun_interrupted == 1
 
 
+def test_a_record_tells_where_its_unit_began(journal: Journal) -> None:
+    """In the last attempt that ran it. A request has no record of its start."""
+
+    def attempt(cut: bool) -> dict[str, RecordedUnit]:
+        run = make_run(journal)
+
+        def asks() -> str:
+            run.run(run.name("model", "d", "a model request"), lambda: "answer")
+            if cut:
+                raise KeyboardInterrupt
+            return "ok"
+
+        with contextlib.suppress(KeyboardInterrupt):
+            run.run(run.name("tool", "d", "tool t()", call_id="c1", reentrant=True), asks)
+        return {key.partition(":")[0]: unit for key, unit in journal.units("r").items()}
+
+    units = attempt(cut=True)
+    assert units["tool"].status == "started" and units["tool"].seq < units["model"].seq
+    units = attempt(cut=False)
+    assert units["model"].began is None and units["tool"].began is not None
+    assert units["model"].seq < units["tool"].began < units["tool"].seq
+
+
 def test_ask_stops_an_interrupted_tool_unless_confirmed(journal: Journal) -> None:
     journal.put_unit(
         "r", "tool:s:c1", RecordedUnit("tool", "started", "d", None, "tool t()")

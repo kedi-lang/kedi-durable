@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -23,6 +24,18 @@ def recorded(*units: str, **status: str) -> dict[str, RecordedUnit]:
     }
 
 
+def journal(*records: str) -> dict[str, RecordedUnit]:
+    """The units by their records, in the order of these: of a start (``+python:a``) and an end."""
+    units: dict[str, RecordedUnit] = {}
+    for seq, record in enumerate(records, 1):
+        key = record.removeprefix("+")
+        status, began = ("started", seq) if key != record else ("done", None)
+        if key in units:
+            began = units.pop(key).began
+        units[key] = RecordedUnit(key.partition(":")[0], status, "", None, key, seq, began=began)
+    return units
+
+
 def order_of(units: dict[str, RecordedUnit], edited: int = 0) -> Order:
     ended = {key: unit.seq for key, unit in units.items() if unit.status != "started"}
     return Order(units, ended.get, edited)
@@ -38,8 +51,9 @@ def unit(key: str, *, procedure: bool = False, about: str | None = None) -> Any:
 class Flow:
     """A thread that comes to a unit."""
 
-    def __init__(self, order: Order, key: str, **told: Any) -> None:
-        self._thread = threading.Thread(target=order.comes, args=(unit(key, **told),), daemon=True)
+    def __init__(self, order: Order, key: str, *, starts: bool = False, **told: Any) -> None:
+        come = order.begins if starts else order.comes
+        self._thread = threading.Thread(target=come, args=(unit(key, **told),), daemon=True)
         self._thread.start()
 
     def came(self) -> bool:
@@ -76,6 +90,79 @@ def test_one_that_failed_has_its_old_place() -> None:
     assert not later.came()  # its record holds what the one that failed did
     order.ended("python:f")
     assert later.came()
+
+
+def test_a_line_that_others_ended_beside_comes_to_its_start_first() -> None:
+    order = order_of(journal("python:z", "+python:a", "+tool:b", "tool:b", "python:c", "python:a"))
+    start, beside = Flow(order, "python:a", starts=True), Flow(order, "tool:b")
+    assert not start.came() and not beside.came()
+    order.ended("python:z")
+    assert start.came() and not beside.came()  # its record can hold what the line was given
+    order.has_begun("python:a")
+    assert beside.came()
+    end = Flow(order, "python:a")
+    assert not end.came()
+    order.ended("python:c")
+    assert end.came()
+
+
+@pytest.mark.parametrize(
+    "beside",
+    [
+        [],
+        ["+python:python:a>>b", "python:python:a>>b"],
+        ["+tool:python:a>>b", "tool:python:a>>b"],
+        ["+model:m", "model:m", "+wait:w", "wait:w"],
+    ],
+    ids=["alone", "a line inside it", "a tool inside it", "requests"],
+)
+def test_a_line_that_no_unit_ended_beside_comes_once(beside: list[str]) -> None:
+    order = order_of(journal("+python:a", *beside, "python:a", "python:c"))
+    assert not order.begins(unit("python:a")) and not order.comes(unit("python:a"))
+
+
+def test_a_line_with_an_old_place_has_no_start_there() -> None:
+    """It ended first, and ran again after the others, when its flow was cut and started again."""
+    units = journal("python:a", "python:b", "+python:a", "python:c", "python:a")
+    units["python:a"] = replace(units["python:a"], began=3)
+    order = Order(units, {**{key: unit.seq for key, unit in units.items()}, "python:a": 1}.get)
+    assert not order.begins(unit("python:a")) and not order.comes(unit("python:a"))
+
+
+def test_two_lines_that_overlap_come_to_their_starts_in_turn() -> None:
+    order = order_of(journal("+python:a", "+python:b", "tool:c", "python:a", "python:b"))
+    second = Flow(order, "python:b", starts=True)
+    assert not second.came() and order.begins(unit("python:a"))
+    order.has_begun("python:a")
+    assert second.came()
+    first = Flow(order, "python:a")
+    assert not first.came()  # the other one had begun by then
+    order.has_begun("python:b")
+    assert first.came()
+
+
+def test_the_calls_of_a_turn_that_was_cut_wait_for_starts_beside_them() -> None:
+    x, y, z = (f"tool:turn:t>>{call}" for call in "xyz")
+    a, b, c = f"python:{x}>>a", f"python:{y}>>b", f"python:{z}>>c"
+    records = ["+turn:t", f"+{x}", f"+{y}", f"+{a}", f"+{b}", b, y, a, x, f"+{z}", f"+{c}", c]
+    order = order_of(journal(*records))
+    assert not order.comes(unit(c))
+    beside = Flow(order, b)
+    assert not beside.came()
+    order.begins(unit(a))
+    order.has_begun(a)
+    assert beside.came()
+
+
+@pytest.mark.waits_in_vain
+def test_a_unit_goes_on_without_a_start_that_stays_away(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(module, "LIMIT", 0.02)
+    order = order_of(journal("+python:a", "+tool:b", "tool:b", "python:a"))
+    assert order.comes(unit("tool:b"))
+    assert "waited for python:a, which came before it" in capsys.readouterr().err
+    assert not order.begins(unit("python:a")) and not order.comes(unit("python:a"))
 
 
 def test_what_replays_from_its_record_alone_holds_nothing_up() -> None:
@@ -234,7 +321,7 @@ def test_a_unit_goes_on_without_a_line_that_stays_away(
     last, third, second = (Flow(order, f"python:{key}") for key in "dcb")
     assert second.came() and not third.came() and not last.came()  # one after the other still
     said = capsys.readouterr().err
-    assert said.count("waited for python:a, which ended before it") == 1, said
+    assert said.count("waited for python:a, which came before it") == 1, said
     order.ended("python:b")
     assert third.came() and not last.came()
     order.ended("python:c")

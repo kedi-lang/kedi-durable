@@ -217,6 +217,14 @@ def test_an_inventory_row_is_written_with_its_unit_record(tmp_path: Path) -> Non
         assert journal.inventories("other") == []
 
 
+def test_the_record_of_a_units_end_tells_where_it_began(tmp_path: Path) -> None:
+    ended = RecordedUnit("python", "done", "d", b"", "x", 3, began=1)
+    with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
+        journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
+        journal.put_unit("r", "python:a", ended).result()
+        assert journal.units("r") == {"python:a": ended}
+
+
 def test_a_runs_artifact_lifetime_is_recorded_and_replaced(tmp_path: Path) -> None:
     with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
         journal.claim_run(
