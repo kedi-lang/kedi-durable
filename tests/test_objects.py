@@ -28,7 +28,9 @@ from kedi_durable.objects import (
     fill,
     give,
     has_a_say,
+    holds_the_same,
     is_changeable,
+    is_plain,
     left_out,
     made_empty,
     taker,
@@ -255,6 +257,39 @@ def test_which_object_a_value_is_matters_when_code_can_change_it() -> None:
     assert all(is_changeable(type(value)) for value in changeable if value is not Plain)
     fixed = [(1,), frozenset({1}), uuid.uuid4(), datetime.now(), Path("a")]
     assert not any(is_changeable(type(value)) for value in fixed)
+
+
+def test_a_change_is_told_by_the_objects_and_by_the_atoms() -> None:
+    inner: list[int] = []
+
+    def same(was: Any, now: Any) -> bool:
+        take = taker(type(was))
+        return holds_the_same(type(was), take(was), take(now))
+
+    nan = float("nan")
+    for value in ([1, "a", inner], {"k": inner}, {3, 1, "a"}, deque([1]), (1, (inner, 2.5)), [nan]):
+        assert same(value, value), value
+    assert same([10**20, (1, "ab")], [10**20, (1, "".join("ab"))])
+    assert same({1, 2, 9}, {9, 2, 1}) and same(frozenset("ab"), frozenset("ba"))
+    assert same({"a": 1, "b": 2}, {"a": 1, "b": 2})
+    for was, now in (
+        ([inner], [[]]),  # equal, but another object
+        ([1], [True]),
+        ([0.0], [-0.0]),
+        ([1], [1, 1]),
+        ([(1, inner)], [(1, [])]),
+        ({"a": 1, "b": 2}, {"b": 2, "a": 1}),  # a program can tell the order
+        ({"a": 1}, {"a": 2}),
+        ({1}, {1, 2}),
+        ({1, "a"}, {1, "b"}),
+        (deque([1], 2), deque([1], 3)),
+    ):
+        assert not same(was, now), (was, now)
+
+
+def test_pickle_writes_all_that_a_plain_class_holds() -> None:
+    assert all(map(is_plain, (list, dict, set, tuple, Plain, Words)))
+    assert not any(map(is_plain, (Client, SlottedClient, Packed)))
 
 
 # What a class leaves out of what it writes --------------------------------------------------------

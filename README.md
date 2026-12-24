@@ -97,6 +97,10 @@ refused, so use a new journal file.
     message stays in the conversation); a finished one that was never recorded gives its answer;
     nothing there, and the turn is sent as written. A first turn starts over on a new thread. The
     killed attempt's requests are not counted against the budget.
+  - A turn that met an error of Codex's (a usage limit) is continued the same way. One that Codex
+    finished though an error of Kedi's ended the run (a hook or an approval handler that failed)
+    leaves the thread, and is sent again: its answer was made without what failed. A program that
+    catches the error and asks again finds neither in the thread, as in a plain run.
 - **Claude:** each query to the Claude harness is a unit, and each Kedi tool it calls inside is
   a unit of its own, as for Codex. A finished turn replays without Claude, and the
   conversation's next turn goes on from its session.
@@ -130,8 +134,9 @@ refused, so use a new journal file.
     message is not sent again, so `ask` has nothing to ask. The same after a send that failed while
     its task went on: the connection was lost, or the task took longer than `task_timeout` (each
     attempt waits that long).
-  - A run that died before it heard of a task, and an agent that does not know the task any more,
-    meet the `interrupted_tools` policy: sent again, the message starts a second task.
+  - A run that died, or lost the connection, before it heard of a task, and an agent that does not
+    know the task any more, meet the `interrupted_tools` policy: sent again, the message starts a
+    second task.
   - A task that failed is asked for again, as a new one.
 - **A Kedi tool a turn calls** (a Python tool or a Kedi procedure) is a unit inside the turn's,
   named by its tool and arguments and their occurrence in the turn, and recorded when it
@@ -300,6 +305,10 @@ What runs on every attempt: what rebuilds the program in memory (the prelude, ty
 defaults, a judge's definition), and values that are functions or connections (a history
 processor, MCP servers, an agent's connection). Their effects outside the program repeat on
 resume, so they must be safe to repeat.
+
+What an MCP server keeps for its session (an open page, a transaction) is not in the journal. A
+resume starts the server anew and replays the finished calls without asking it, so the next call
+meets a fresh session.
 
 ## Artifact lifetime
 

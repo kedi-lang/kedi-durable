@@ -6,7 +6,12 @@ class User:
     def __init__(self, name):
         self.name, self.logins, self.tags = name, 0, []
 def wait(x):
-    time.sleep(0.2 * int(x))
+    """One call after the other, by their numbers, however slow the machine is."""
+    until = time.monotonic() + 5
+    while time.monotonic() < until:
+        time.sleep(0.01)
+        if x == '1' or LOG and str(int(x) - 1) in LOG[-1].get('seen', ()):
+            return
 def mark(x):
     for row in LOG:
         row.setdefault('seen', []).append(x)

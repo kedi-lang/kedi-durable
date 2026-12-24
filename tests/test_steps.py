@@ -95,6 +95,38 @@ def test_others_run_beside_a_long_line_and_it_waits_for_them_at_its_end(
     assert not at_it.begins("python:c")
 
 
+def test_a_line_that_ended_goes_before_the_next_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(steps, "MOMENT", 0.0)
+    at_it, order = Steps(), []
+    codes_end, waits = Event(), Event()
+
+    def long() -> None:
+        at_it.begins("python:long")
+        with at_it.code("python:long"):
+            codes_end.wait(5)
+            waits.set()
+        order.append("long")
+        at_it.ends("python:long")
+
+    def next_one(key: str) -> None:
+        at_it.begins(key)
+        order.append(key)
+        at_it.ends(key)
+
+    line = Beside(long)
+    while not at_it._until.get("python:long"):
+        time.sleep(0.001)
+    at_it.begins("python:short")
+    others = [Beside(lambda key=f"python:{n}": next_one(key)) for n in range(4)]
+    codes_end.set()
+    assert waits.wait(5)
+    while "python:long" not in at_it._ended:
+        time.sleep(0.001)
+    at_it.ends("python:short")
+    assert all(each.is_over() for each in [line, *others])
+    assert order[0] == "long" and len(order) == 5
+
+
 def test_what_runs_inside_a_line_does_not_wait_for_it(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(steps, "MOMENT", 60.0)
     at_it = Steps()

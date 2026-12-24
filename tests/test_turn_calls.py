@@ -7,7 +7,8 @@ replaying makes the write again without the effect."""
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
+import asyncio
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from functools import partial
@@ -138,7 +139,8 @@ class World:
         resume, the harness goes on with the earlier attempt (Codex continuing on its thread).
         ``swallow``: a call's error goes back to the model as text (a Codex tool callback).
         ``"die"`` as a word: the process dies there, after the calls before it; ``"503"``: the
-        turn fails there with an ordinary error; ``"step"``: a handler of the program leaves a
+        turn fails there with an ordinary error; ``"cut"``: a session's interrupt or a deadline ends
+        the harness's own wait; ``"step"``: a handler of the program leaves a
         request behind, around a tool of the harness's own."""
 
         def run_turn(interrupted: bool = False, name: str | None = None) -> Any:
@@ -151,6 +153,8 @@ class World:
                         raise Killed
                     if word == "503":
                         raise RuntimeError("503 from the harness")
+                    if word == "cut":
+                        raise CancelledError
                     if word == "step":
                         self.hook.requested(self.left(word))
                         continue
@@ -418,6 +422,17 @@ def test_a_turn_that_failed_after_a_call_can_be_resumed(journal: Journal) -> Non
     resumed = World(journal)
     assert resumed.turn(kept=True).value == "answer"  # Codex does not make the call again
     assert resumed.state == ["a"] and EFFECTS == ["a"]
+
+
+def test_a_turn_that_was_cut_from_outside_did_not_fail(journal: Journal) -> None:
+    """What it did outside is unknown, as after a crash: the next start meets the policy. A turn
+    that failed is tried again without a question."""
+    with pytest.raises(asyncio.CancelledError):
+        World(journal).turn("a", "cut")
+    with pytest.raises(UnknownOutcome):
+        World(journal, policy="ask", confirm=lambda _: False).turn("a")
+    assert World(journal, policy="ask", confirm=lambda _: True).turn("a").value == "answer"
+    assert EFFECTS == ["a"]
 
 
 def test_a_failed_turn_tried_again_in_one_process_makes_new_calls(journal: Journal) -> None:

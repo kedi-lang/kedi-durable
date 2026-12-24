@@ -934,6 +934,13 @@ SOURCES["codex_stops"] = (
     "@note(x: str) -> str:\n  > tool:\n      risk: read_only\n  [z] = `around(ask, x)`\n"
     "  = noted <z>\n" + SOURCES["codex_seen"][SOURCES["codex_seen"].index("> agent: codex") :]
 )
+# The hook of the turn's second call fails (HOOK_FAILS): Codex reads that and answers, and the run
+# ends with the hook's error.
+SOURCES["codex_hook_fails"] = SOURCES["codex_seen"].replace(
+    "def seen(event):\n",
+    "def seen(event):\n    import os\n    if os.environ.get('HOOK_FAILS') == event.arguments['x']:\n"
+    "        raise OSError('the hook has no disk')\n",
+)
 # Codex runs commands of its own, each approved by a handler that adds to a list of the prelude.
 SOURCES["codex_native"] = (
     "```\nSEEN = []\ndef approve(request):\n"

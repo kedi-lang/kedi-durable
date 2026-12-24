@@ -18,7 +18,7 @@ import json
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Iterator
-from concurrent.futures import Future, wait
+from concurrent.futures import CancelledError, Future, wait
 from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
@@ -126,6 +126,17 @@ async def _until_stopped(run: DurableRun, notes: Any, turn: Awaitable[Any]) -> A
             if run.stopped is None or cast(Any, asyncio.current_task()).cancelling():
                 raise
             raise run.stopped from None
+
+
+def _until_stopped_sync(run: DurableRun, notes: Any, turn: Callable[[], Any]) -> Any:
+    """The synchronous counterpart: the harness's own wait looks at ``notes.stopped``."""
+    with run.turn(notes.stopped.set):
+        try:
+            return turn()
+        except (asyncio.CancelledError, CancelledError):
+            if run.stopped is not None:
+                raise run.stopped from None
+            raise asyncio.CancelledError from None  # cut, and not a failure
 
 
 @dataclass
@@ -955,8 +966,8 @@ class DurableHook:
             with _restorable(run, unit) as made:
                 try:
                     sent = partial(run_turn, interrupted, _turn_name(run, unit))
-                    with run.turn(turn.notes.stopped.set):
-                        live.append(run.whole(unit, sent))
+                    ended = partial(_until_stopped_sync, run, turn.notes, sent)
+                    live.append(run.whole(unit, ended))
                     made.extend(_turn_artifacts(live[0]))
                     if turn.notes.kept:
                         _over(self._replay_kept(run, state))

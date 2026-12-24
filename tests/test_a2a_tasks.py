@@ -111,12 +111,32 @@ def test_a_task_that_took_too_long_is_followed_by_the_next_attempt(
     harness: Harness, agent: Agent
 ) -> None:
     """The request failed, and its task goes on."""
-    failed = ask(harness, agent, "run", TIMEOUT="0.5")
+    failed = ask(harness, agent, "run", TIMEOUT="3")
     assert "A2ATaskTimeoutError" in failed.outcome.get("error", ""), failed.outcome
     agent.go()
-    resumed = ask(harness, agent, "resume", TIMEOUT="0.5")
+    resumed = ask(harness, agent, "resume", TIMEOUT="3")
     assert resumed.outcome.get("result") == ANSWER, resumed.outcome
     assert agent.log().count("started") == 1
+
+
+def test_a_message_that_failed_before_its_task_had_a_name_meets_the_policy(
+    harness: Harness, agent: Agent
+) -> None:
+    """The agent has the message, and works on it. The run knows of nothing to follow."""
+    mute = agent.folder / "mute"
+    mute.touch()
+    failed = ask(harness, agent, "run", TIMEOUT="3")
+    assert "A2ATaskTimeoutError" in failed.outcome.get("error", ""), failed.outcome
+    for _ in range(2):
+        asked = ask(harness, agent, "ask", POLICY="ask", TIMEOUT="3")
+        assert "UnknownOutcome a2a turn started in an" in asked.outcome.get("error", "")
+    assert agent.log() == ["started"]
+    mute.unlink()
+    agent.go()
+    resumed = ask(harness, agent, "resume", POLICY="rerun", TIMEOUT="3")
+    assert resumed.outcome.get("result") == ANSWER, resumed.outcome
+    assert resumed.outcome["rerun_interrupted"] == 1
+    assert agent.log().count("started") == 2
 
 
 def test_a_task_that_failed_is_asked_for_again(harness: Harness, agent: Agent) -> None:

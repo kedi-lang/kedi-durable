@@ -15,7 +15,9 @@ the interrupted Codex turns):
 - a call that fails is read by the model, which goes on, and answers without what it lacks;
 - calls that one answer asks for ("Use note a, note b") are made at the same time, and those of
   them that had no answer when the turn was cut are made again;
-- an interrupt ends a turn at once, also one that waits for a call's answer.
+- an interrupt ends a turn at once, also one that waits for a call's answer;
+- a turn that meets the usage limit (``CODEX_LIMIT``: after its first call) ends as "failed", and
+  stays in its thread, unless the client takes it out ("thread/revert").
 """
 
 from __future__ import annotations
@@ -39,6 +41,10 @@ _saving = Lock()
 
 class _Interrupted(Exception):
     """The client ended the turn."""
+
+
+class _Limit(Exception):
+    """The backend refuses the turn's next request."""
 
 
 class AppServer:
@@ -91,6 +97,12 @@ class AppServer:
             return self._turn(message["id"], thread, params)
         if method == "turn/interrupt":
             self._interrupt()
+        if method == "thread/revert":
+            import harness_tools as harness
+
+            kept = [turn["id"] for turn in _turns(thread)].index(params["beforeTurnId"])
+            _save(thread, _turns(thread)[:kept])
+            harness.log("codex_reverted")
         turns = _turns(thread)[::-1] if method == "thread/turns/list" else []
         self._send(id=message["id"], result={"thread": {"id": thread}, "data": turns})
 
@@ -112,6 +124,9 @@ class AppServer:
             self._model(params, turns, about)
         except _Interrupted:
             harness.log("codex_interrupted")
+        except _Limit:
+            turn |= {"status": "failed", "error": {"message": "The usage limit has been reached"}}
+            _save(thread, turns)
         self._send(method="turn/completed", params={"threadId": thread, "turn": turn})
 
     def _model(
@@ -164,6 +179,8 @@ class AppServer:
                 harness.on_request("tool_call", text)
                 if finished:
                     harness.crash_at("codex_between")
+                    if os.environ.get("CODEX_LIMIT"):
+                        raise _Limit
                 lacks = not make(name, args) or lacks
             kind = "final" if kind == "tool_call" else "quote"
         harness.on_request(kind, text)

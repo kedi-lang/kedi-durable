@@ -191,6 +191,32 @@ def test_a_codex_turn_that_finished_unrecorded_is_not_asked_again(harness: Harne
     assert harness.events("resume", "codex") == []
 
 
+@pytest.mark.parametrize(
+    ("variant", "fails", "said", "goes_on"),
+    [
+        pytest.param("codex_seen", {"CODEX_LIMIT": "1"}, "usage limit", True, id="limit"),
+        pytest.param("codex_hook_fails", {"HOOK_FAILS": "b"}, "no disk", False, id="hook"),
+    ],
+)
+def test_a_codex_turn_that_failed_goes_on_if_codex_did_not_finish_it(
+    harness: Harness, variant: str, fails: dict[str, str], said: str, goes_on: bool
+) -> None:
+    """A turn that met a limit stays in its thread, and the next start goes on with it. After an
+    error of a hook Codex finished the turn, without what the call would have given: that turn
+    leaves the thread, and is sent again. Either way the call that had finished is not made again."""
+    failed = harness.run("codex", variant, MODE="agent", **fails)
+    assert said in failed.outcome.get("error", ""), failed.outcome
+    assert len(harness.events("run", "codex_reverted")) == (0 if goes_on else 1)
+    resumed = harness.run("codex", variant, PHASE="resume", MODE="agent")
+    log = [f"{when} {word}" for word in "ab" for when in ("pre", "in", "post")]
+    result = f"{json.dumps(log, separators=(',', ':'))} / fig-Oslo-resume"
+    assert resumed.outcome.get("result") == result, resumed.outcome
+    assert [e["continued"] for e in harness.events("resume", "codex")] == [goes_on, False]
+    assert harness.events("resume", "codex_reverted") == []
+    again = harness.run("codex", variant, PHASE="again", MODE="agent")
+    assert (again.outcome.get("result"), again.outcome.get("live")) == (result, 0), again.outcome
+
+
 @pytest.mark.parametrize("cut", ["note_a", "note_b", "codex_answered", "fruit"])
 @pytest.mark.parametrize(
     "variant",

@@ -1,6 +1,7 @@
 """An A2A agent for the crash tests: a server of its own, which outlives the runs that ask it. A
 task works until a file called ``go`` is in the folder; then it answers, or fails if the file says
-so. Every task, and every subscriber to one, is logged there.
+so. While one called ``mute`` is there, a task says nothing, not even its name. Every task, and every
+subscriber to one, is logged there.
 
     python a2a_agent.py <port> <folder>
 """
@@ -38,6 +39,8 @@ def log(line: str) -> None:
 class Agent(AgentExecutor):
     async def execute(self, context: Any, queue: Any) -> None:
         log("started")
+        while (FOLDER / "mute").exists():
+            await asyncio.sleep(0.02)
         await queue.enqueue_event(
             Task(
                 id=context.task_id,
