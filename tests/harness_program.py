@@ -904,6 +904,7 @@ SOURCES["codex_beside"] = (
     "  = noted\n> agent: codex\n> history: enabled\n> use: note\n[a] << Use note a, note b\n"
     "[b] << Name a fruit for Oslo, after <`a`>\n= <`LOG`> / <b>\n"
 )
+SOURCES["claude_beside"] = SOURCES["codex_beside"].replace("> agent: codex", "> agent: claude")
 SOURCES["native_beside"] = (
     SOURCES["codex_beside"]
     .replace("> agent: codex\n> history: enabled\n", "")
@@ -1277,9 +1278,13 @@ def langchain_adapter() -> Any:
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langchain_core.outputs import ChatGeneration, ChatResult
 
+    signed = [{"type": "reasoning", "reasoning": "hm", "encrypted_content": "x"}]
+    spare = bool(os.environ.get("SIGNED_SPARE"))
+
     class Scripted(BaseChatModel):
         names: list[str] = []
         temperature: float = 0.0  # a setting Kedi can give the model
+        root_async_client: Any = None  # Kedi tells two models of one name apart by it
 
         @property
         def _llm_type(self) -> str:
@@ -1322,22 +1327,21 @@ def langchain_adapter() -> Any:
                 calls = [{"name": outputs[0], "args": verdict, "id": "j1"}] if outputs else []
                 reply = AIMessage(json.dumps(verdict), tool_calls=calls)
             elif kind in ("hi", "fruit", "done", "quote", "released"):
-                reply = AIMessage(
-                    {
-                        "hi": "hi",
-                        "fruit": fruit_for(user_text),
-                        "done": "both recorded",
-                        "quote": quote(returned),
-                        "released": "released",
-                    }[kind]
-                )
+                said = {
+                    "hi": "hi",
+                    "fruit": fruit_for(user_text),
+                    "done": "both recorded",
+                    "quote": quote(returned),
+                    "released": "released",
+                }[kind]
+                reply = AIMessage([*signed, {"type": "text", "text": said}] if spare else said)
             elif kind == "tool_call" and MODE == "direct":
                 # Direct mode has no tools: the typed answer comes back as JSON text.
                 log("request", reply="final", text=user_text[:40])
                 reply = AIMessage(json.dumps(weather(user_text)))
             elif kind in ("tool_call", "read", "release"):
                 reply = AIMessage(
-                    "",
+                    signed if spare else "",
                     tool_calls=[
                         # c1, c3: the output call that ends the run is c2.
                         {"name": name, "args": args, "id": f"c{2 * number + 1}-{PHASE}"}
@@ -1351,7 +1355,11 @@ def langchain_adapter() -> Any:
                 )
             return ChatResult(generations=[ChatGeneration(message=reply)])
 
-    return LangChainAdapter(Scripted(), codemode=VARIANT == "codemode_python")
+    return LangChainAdapter(
+        Scripted(root_async_client=object()),
+        fallback_models=[Scripted(root_async_client=object())] if spare else (),
+        codemode=VARIANT == "codemode_python",
+    )
 
 
 def fake_a2a_agent() -> None:

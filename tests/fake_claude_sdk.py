@@ -20,10 +20,15 @@ What it keeps of the real SDK, as a live probe saw it
   caller), and ends the turn. A model that reads the refusal does not make the call again.
 
 Not from a probe, but from the SDK's documentation: a tool's ``PostToolUse`` hooks see its result.
+
+Neither: the calls of one answer that run at the same time (``CLAUDE_TOGETHER``). The one time a
+probe saw two calls in one answer end up in a cut, Claude Code had run them one after the other.
+Kedi has to be right whichever it does.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import uuid
@@ -199,6 +204,31 @@ async def _used(options: ClaudeAgentOptions, name: str, args: Any, call: str, sa
             await hook(used, call, None)
 
 
+async def _together(
+    options: ClaudeAgentOptions,
+    session: str,
+    entries: list[dict[str, Any]],
+    tools: dict[str, Any],
+    calls: list[tuple[str, dict[str, Any]]],
+) -> list[str]:
+    """Run ``calls`` as one answer of the model made them, and return what they said."""
+
+    async def run(name: str, args: dict[str, Any], call: str) -> str:
+        approved = await _approved(options, name, args, call)
+        said: str = (await tools[name](approved))["content"][0]["text"]
+        await _used(options, name, approved, call, said)
+        entries.append(_result(call, said))
+        _save(session, entries)
+        return said
+
+    made = [(name, args, f"toolu_{uuid.uuid4().hex}") for name, args in calls]
+    for name, args, call in made:
+        use = {"type": "tool_use", "id": call, "name": f"mcp__kedi__{name}", "input": args}
+        entries.append(_entry("assistant", [use]))
+    _save(session, entries)
+    return await asyncio.gather(*(run(*each) for each in made))
+
+
 async def query(*, prompt: Any, options: ClaudeAgentOptions) -> Any:
     import harness_tools as harness
     from kedi.agent_adapter.adapters.claude.messages import _CONTINUE
@@ -226,6 +256,13 @@ async def query(*, prompt: Any, options: ClaudeAgentOptions) -> Any:
     tools = {t.name: t for t in ((options.mcp_servers or {}).get("kedi") or {"tools": []})["tools"]}
     kind = harness.reply_kind(text, False)
     returned = [block["content"] for block in finished]
+    if kind == "tool_call" and os.environ.get("CLAUDE_TOGETHER"):
+        uses = [block for entry in entries[asked[-1] :] for block in _blocks(entry, "tool_use")]
+        done = [use["input"] for use in uses if use["id"] in {b["tool_use_id"] for b in finished}]
+        left = [call for call in harness.tool_calls(text) if call[1] not in done]
+        harness.on_request("tool_call", text)
+        returned += await _together(options, session, entries, tools, left)
+        kind = "final"
     if kind in ("tool_call", "read"):
         # A model that read a refusal obeys it: it makes no more calls.
         for name, args in [] if refused else harness.tool_calls(text)[len(finished) :]:

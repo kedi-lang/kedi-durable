@@ -74,6 +74,24 @@ def test_an_answer_a_fallback_model_gave_replays_for_the_first_models_request(
     assert harness.requests("resume") == ["fruit"]
 
 
+@pytest.mark.parametrize(
+    ("crash", "live"),
+    [("between_calls", ["tool_call", "final"]), ("after_tool_checkpoint", ["final"])],
+)
+def test_a_langchain_run_with_a_fallback_goes_on_with_signed_answers(
+    harness: Harness, crash: str, live: list[str]
+) -> None:
+    """With a fallback, an answer with signed reasoning goes only to the model that wrote it, and
+    an object of the process tells which one that was. After a cut the history holds such answers
+    of the first attempt: that of the finished turn, and that of the turn the run was cut in."""
+    env = {"SIGNED_SPARE": "1"}
+    crashed = harness.run("langchain", "base", CRASH=crash, **env)
+    assert crashed.returncode == 17
+    resumed = harness.run("langchain", "base", PHASE="resume", **env)
+    assert resumed.outcome.get("result") == "hi / sunny / 21", resumed.outcome
+    assert harness.requests("resume") == live
+
+
 def _langchain(model: str = "openai/gpt-a", **asked: Any) -> str:
     payload = {"messages": [("human", "hi")], "structured": False, "schema": None}
     payload.update({"settings": {}, "effort": None, **asked})
