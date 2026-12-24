@@ -108,6 +108,11 @@ LINES = {
         "[f] << Name a fruit, seen <`half(held)`>\n  `said.append(f)`",
         "(held, said)",
     ),
+    "the rows, in a request, by their name": (
+        ROW,
+        "[rows: Any] = `half(held)`\n  [f] << Name a fruit, seen <rows>\n  `said.append(f)`",
+        "(held, said)",
+    ),
     "a list of the rows": (
         ROW,
         "[rows: Any] = `[*half(held)]`\n  `(rows.append(row), said.append(rows))`",

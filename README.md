@@ -5,8 +5,8 @@ each model request, tool call and Python execution as it finishes. If the proces
 the same run ID again resumes it: what finished is replayed from the record and does not run
 again, and the program continues live from where it stopped.
 
-**Status:** early, local development. This branch (`core-hook`) needs the Kedi build from the
-`durable-execution` branch, which has a private durability hook (see
+**Status:** early, local development. It needs the Kedi build from Kedi's `durable-execution`
+branch, which has a private durability hook (see
 [How it connects to Kedi](#how-it-connects-to-kedi)).
 
 ## Use
@@ -24,7 +24,10 @@ Durable run report-20261223-091502-3fa2. If it stops, continue it with:
 
 Standard output carries the program's result only. `--run-id ID` gives a run a name of your own;
 the name of a recorded run continues that run. It continues as it was started: with the same
-program, arguments, adapter, model, mode and forms, or it stops and says what differs.
+program, arguments, adapter, model, mode and forms, or it stops and says what differs. Start it
+from the same folder: the journal is looked for there, the program's relative paths begin there,
+and a cut turn of Codex or Claude goes on in the folder it ran in. The run does not record that
+folder.
 
 | Option | |
 | --- | --- |
@@ -57,13 +60,16 @@ outcome = kedi_durable.run("report.kedi", run_id="report-2026-12-20", args={"cit
 print(outcome.result)
 ```
 
-The journal is one SQLite file. Its schema is version 14: a journal an older kedi-durable wrote is
+The journal is one SQLite file. Its schema is version 19: a journal an older kedi-durable wrote is
 refused, so use a new journal file.
 
 ## What is recorded
 
 - **Units:** a unit is one model request, one tool call, or one Python execution in the program
   body. Each one is recorded once it finishes. A tool's start is recorded before its body runs.
+  What a prompt or an output shows of a list, a dict or a model (`<rows>`, `` <`rows`> ``) is a
+  unit too: its text is recorded, since the lines beside it can have changed the value by the time
+  a resume comes there.
 - **Requests that nothing waits for:** a tool that is a Kedi procedure, a handler or a line of
   Python can be over before a request it made has its answer (`[note] << ...`, with nothing there
   that reads `<note>`). A plain run waits for such requests when the program ends. In a durable
@@ -145,8 +151,9 @@ refused, so use a new journal file.
     matches only a finished call is ambiguous (its answer may never have reached Codex, or it
     is a new call of the same procedure): a strict run stops with `Divergence`, a lenient one
     takes it as the finished call and warns. A call that was in flight at the kill, made again,
-    runs again under the interrupted-tool policy (a live check saw Codex make it again). A Codex turn sent as written (a first turn on a new thread, or one
-    that never reached its thread) is matched as a bridge's.
+    runs again under the interrupted-tool policy (a live check saw Codex make it again). A Codex
+    turn sent as written (a first turn on a new thread, or one that never reached its thread) is
+    matched as a bridge's.
   - A stop raised inside a call (`UnknownOutcome` under `ask`, an artifact that cannot be kept)
     ends the turn there: the harness gets no answer to that call, and neither the call nor the
     turn is recorded. For the next start that call was cut.
@@ -195,10 +202,11 @@ refused, so use a new journal file.
 - **Artifacts:** a tool result over the `> artifacts:` threshold (100 KB unless the program
   sets another) is kept out of the conversation as an artifact, which the model reads with
   `read_artifact`. A program needs no `> artifacts:` block for this: it is Kedi's default. In a
-  durable run its file is written beside the journal (`.kedi/durable.sqlite-artifacts/<run id>-<hash>/`), whatever
-  the `store:` setting, and the inventory (each artifact's id, status, digest and policy, and its
-  history: made, read, released, expired, each tool result admitted) is recorded with the unit
-  that changed it, in the same commit. A resume opens the inventory as the run left it: the same
+  durable run its file is written beside the journal
+  (`.kedi/durable.sqlite-artifacts/<run id>-<hash>/`), whatever the `store:` setting, and the
+  inventory (each artifact's id, status, digest and policy, and its history: made, read, released,
+  expired, each tool result admitted) is recorded with the unit that changed it, in the same
+  commit. A resume opens the inventory as the run left it: the same
   ids, creation times, provenance and history, so a live `read_artifact` after a resume finds
   what the first attempt made, and an artifact released before the crash stays released. The
   file of an artifact no record names (its unit never finished) is deleted, and the unit that
@@ -239,10 +247,10 @@ refused, so use a new journal file.
     makes while it runs (a lambda) has no name to be found by, and stops the run.
   - **Tools at the same time:** a recorded state holds the work of every tool that had touched the
     value by then. If one of those was cut, it runs again and would do its part twice: a strict
-    run stops with `Divergence`, and `--lenient` warns and goes on. Two approvals asked at the
-    same time whose handler logs to one list are the same case, when one call finished and the
-    other was cut. A tool whose code cannot reach the value does not count. The same goes for a
-    list in a binding that Python lines change at the same time.
+    run stops with `Divergence` (what `--lenient` does then: *Python at the same time*, below).
+    Two approvals asked at the same time whose handler logs to one list are the same case, when
+    one call finished and the other was cut. A tool whose code cannot reach the value does not
+    count. The same goes for a list in a binding that Python lines change at the same time.
   - What code can reach is told from the names in it and the objects it holds; `globals()`,
     `eval` and `exec` reach everything. A change by another way (through a Python module that was
     given the prelude's list) is found only when a tool, a handler or a turn ends, and is not told
@@ -338,8 +346,8 @@ An example. The artifact is made at 10:00 and the power goes at 10:20.
 - **The run's settings changed:** another adapter, model, mode or arguments. The run stops with
   `RunChanged` whatever the divergence mode: its records answer the run it started as.
 - **Another version** of Kedi, Pydantic, either framework (`pydantic-ai-slim`,
-  `langchain-core`, as installed) or kedi-durable: the records hold objects those versions wrote, which may
-  not load, or may load with another meaning. The strict run stops with `RunChanged`; a lenient
+  `langchain-core`, as installed) or kedi-durable: the records hold objects those versions wrote,
+  which may not load, or may load with another meaning. The strict run stops with `RunChanged`; a lenient
   one warns and reads them.
 - **The program changed** since the run started: the run stops with `ProgramChanged`, which names
   the files. With `divergence="lenient"` (`--lenient`) it continues, and every unit that changed
@@ -371,10 +379,10 @@ An example. The artifact is made at 10:00 and the power goes at 10:20.
   - What failed with an error is no such unit: it ended. The next start runs it again without a
     question, also under `"ask"`, and what it had done outside the program is done again.
 
-Python records do not wait for the disk one by one: every earlier record is on disk before a model
-request is sent or a tool starts, and when the run ends. Python that finished after the last of
-those when the process died runs again, without a warning unless the policy is `ask` (then each
-Python start is on disk before it runs).
+Records of Python and of shown values do not wait for the disk one by one: every earlier record is
+on disk before a model request is sent or a tool starts, and when the run ends. Python that
+finished after the last of those when the process died runs again, without a warning unless the
+policy is `ask` (then each Python start is on disk before it runs).
 
 ## Not durable yet
 
@@ -424,10 +432,13 @@ Known gaps:
   - Work that was cut while another call of the same answer went on to its end, and changed the same
     value or took something out of it. The other's record holds the value as it was then, with what
     the cut one had done to it, or nothing of that yet: it does not say which. The cut one runs
-    again, and the value could have its part twice. `--lenient` goes on with a warning.
-  - A template that shows such a value (`<rows>`, `` <`rows`> ``): no record has the text that it
-    gave while the others were at work on the rows, so the request can be another one after a
-    resume. A line that makes the text (`` [text] = `str(rows)` ``) is recorded like any other.
+    again, and the value could have its part twice.
+    - An entry under a key of the call's own (`rows[key] = ...`) would come out right all the same,
+      but the run cannot tell, and stops.
+    - `--lenient` goes on with a warning. In 191 such stops of generated programs whose calls append
+      to lists, count and set keys, the value was right in 110, and had a part twice in 81. A row
+      that the cut call had put there and not finished stays there unfinished, beside the new one.
+      It is a setting for the whole resume: it also accepts a request that has changed.
   - A line that failed after it had changed a value, which another line changed later. It runs
     again, and unless it does the same again, the later line's work does not fit any more.
   - An object that a line or a tool put into a value, that another one took out of it, and that

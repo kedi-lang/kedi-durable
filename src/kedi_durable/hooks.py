@@ -1372,6 +1372,29 @@ class DurableHook:
             raise did[0]["error"] or failed from None
         return did[0]["result"]
 
+    def text(self, text: Any, make: Any) -> Any:
+        """What a prompt or an output shows of a list, a dict or a model. It is recorded: when a
+        resume comes to it, the lines beside it can have done more to the value, or less."""
+        run = self._active()
+        if run is None:
+            return make()
+        unit = run.name(
+            "text",
+            digest_of({"subject": text.subject}),
+            f"the text of <{text.subject}>",
+            site=_site(run, text.frames),
+            batched=True,
+            code=(),
+        )
+        live: list[Any] = []
+
+        def execute() -> Answer:
+            live.append(make())
+            return self._dumps(run, unit, live[0])
+
+        payload = run.run(unit, execute)
+        return live[0] if live else self._loads(run, payload)
+
 
 def _tool_record(outcome: _Outcome, attempts: int) -> dict[str, Any]:
     """A tool call's record: its value, or the error the model reads instead (a failed attempt

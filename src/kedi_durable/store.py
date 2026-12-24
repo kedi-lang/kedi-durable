@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 _SCHEMA = """
 CREATE TABLE runs (
@@ -81,7 +81,7 @@ class RunInUse(JournalError):
 
 @dataclass(frozen=True)
 class RecordedUnit:
-    kind: str  # "model", "tool", "python", "approval", "hook", "turn" or "wait"
+    kind: str  # "model", "tool", "python", "text", "approval", "hook", "turn" or "wait"
     status: str  # "started" (began, and has no outcome yet), "done", or "failed" (it raised)
     digest: str
     payload: str | bytes | None

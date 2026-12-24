@@ -113,7 +113,7 @@ def _own_work(method: Callable[..., Any]) -> Callable[..., Any]:
 
 @dataclass(eq=False)
 class Unit:
-    kind: str  # "model", "tool", "python", "approval", "hook" or "turn"
+    kind: str  # "model", "tool", "python", "text", "approval", "hook" or "turn"
     key: str
     digest: str
     label: str  # what a person reads in a warning, e.g. "tool lookup({"city": "Ankara"})"
