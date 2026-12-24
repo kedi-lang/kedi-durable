@@ -97,13 +97,13 @@ def _inspect(journal: Path, *, list_runs: bool, run_id: str | None) -> None:
             if run_id is None:
                 _table(
                     ("RUN", "STATUS", "UPDATED", "PROGRAM"),
-                    [(r.run_id, r.state, _time(r.updated_at), r.program) for r in runs],
+                    [(r.run_id, store.state(r), _time(r.updated_at), r.program) for r in runs],
                 )
                 return
             info = next((r for r in runs if r.run_id == run_id), None)
             if info is None:
                 raise click.ClickException(f"{journal} has no run {run_id!r}.")
-            _show(info)
+            _show(info, store.state(info))
             _table(
                 ("STATUS", "STEP", "WHAT"),
                 [(u.status, u.kind, u.label) for u in store.units(run_id).values()],
@@ -122,11 +122,11 @@ def inspect_cli(arguments: Sequence[str], *, journal: Path | None) -> None:
     )
 
 
-def _show(info: RunInfo) -> None:
+def _show(info: RunInfo, state: str) -> None:
     started_with = json.loads(info.identity)
     rows = [
         ("run", info.run_id),
-        ("status", info.state),
+        ("status", state),
         ("program", info.program),
         ("started", _time(info.created_at)),
         ("updated", _time(info.updated_at)),

@@ -134,6 +134,46 @@ def test_a_second_live_process_on_the_same_run_fails_fast(tmp_path: Path) -> Non
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def _claim(journal: Journal) -> None:
+    journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
+
+
+@pytest.mark.parametrize(
+    "owner", [(os.getppid(), None), (os.getpid(), "the-name-it-had"), (2, "the-name-it-had")]
+)
+def test_a_run_whose_process_died_goes_on_whatever_has_its_number_or_its_name_now(
+    tmp_path: Path, owner: tuple[int, str | None]
+) -> None:
+    """The number of a process that died can be another one's, and a container that was made again
+    has another name: what tells that a run goes on is the lock that its process holds."""
+    path = tmp_path / "j.sqlite"
+    pid, host = owner
+    with Journal(path, fullfsync=False) as journal:
+        _claim(journal)
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE runs SET owner_pid = ?, owner_host = coalesce(?, owner_host)", owner)
+    db.close()
+    with Journal(path, fullfsync=False) as journal:
+        (run,) = journal.runs()
+        assert (run.owner_pid, run.status, journal.state(run)) == (pid, "running", "stopped")
+        _claim(journal)
+        assert journal.state(run) == "running"
+
+
+def test_a_run_goes_on_in_one_journal_at_a_time(tmp_path: Path) -> None:
+    path = tmp_path / "j.sqlite"
+    with Journal(path, fullfsync=False) as first, Journal(path, fullfsync=False) as second:
+        _claim(first)
+        (run,) = second.runs()
+        assert second.state(run) == "running"
+        with pytest.raises(RunInUse, match=f"is running in process {os.getpid()}$"):
+            _claim(second)
+        second.claim_run("R", program="p", files="{}", identity="{}", policy="rerun")
+        first.release_run("r", status="failed", error="no answer")
+        _claim(second)
+    assert [*(tmp_path / "j.sqlite-locks").iterdir()] == []
+
+
 def test_a_journal_is_not_usable_after_a_fork(tmp_path: Path) -> None:
     with Journal(tmp_path / "j.sqlite", fullfsync=False) as journal:
         pid = os.fork()

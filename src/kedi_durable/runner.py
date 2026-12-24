@@ -182,7 +182,7 @@ def _open(
             # A resume that stops before it runs changes nothing.
             store.release_run(
                 run_id, status=before.status, result=before.result, error=before.error
-            ).result()
+            )
             raise
         edited = before.edited
         if json.loads(before.files) != files:
@@ -236,7 +236,7 @@ def _recorded(store: Journal, durable: DurableRun, program: Callable[[], str]) -
     finally:
         detach()
         deactivate(durable)
-        store.release_run(durable.run_id, status=status, result=result, error=error).result()
+        store.release_run(durable.run_id, status=status, result=result, error=error)
 
 
 def run(

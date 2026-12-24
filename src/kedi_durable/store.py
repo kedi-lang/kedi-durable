@@ -13,8 +13,10 @@ after its own operation is on disk.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import queue
+import re
 import socket
 import sqlite3
 import threading
@@ -25,6 +27,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from filelock import FileLock, Timeout
 
 SCHEMA_VERSION = 19
 
@@ -110,20 +114,19 @@ class RunInfo:
     artifact_lifetime: str | None = None  # "keep", seconds, or None: the durable default
     edited: int = 0  # the last record of the program as it was before its files changed
 
-    @property
-    def state(self) -> str:
-        """``status``, or "stopped" for a run whose process died. A process on another host may
-        live."""
-        pid = self.owner_pid
-        died = pid is not None and self.owner_host == socket.gethostname() and not _alive(pid)
-        return "stopped" if self.status == "running" and died else self.status
-
 
 def owner_only(path: Path, mode: int) -> None:
     """Close ``path`` to other users: a run's files hold what its units recorded, in the clear. One
     that is another user's, or on a disk that keeps no modes, stays as it is."""
     with suppress(OSError):
         path.chmod(mode)
+
+
+def file_name(run_id: str) -> str:
+    """A name for the run's own files. A run id is told by its hash as well as its text: a disk may
+    take ``Job`` and ``job`` for one name, and an id need not be a file name at all."""
+    text = re.sub(r"[^A-Za-z0-9._-]+", "-", run_id).strip(".-")[:48]
+    return f"{text or 'run'}-{hashlib.sha256(run_id.encode()).hexdigest()[:12]}"
 
 
 _STOP = object()
@@ -145,6 +148,7 @@ class Journal:
         for suffix in ("", "-wal", "-shm"):  # SQLite gives the two it makes the journal's mode
             owner_only(self.path.with_name(self.path.name + suffix), 0o600)
         self._pid = os.getpid()
+        self._held: dict[str, FileLock] = {}  # the runs that go on in this process
         self._queue: queue.SimpleQueue[Any] = queue.SimpleQueue()
         self._closed = False
         ready: Future[None] = Future()
@@ -255,6 +259,8 @@ class Journal:
         self._closed = True
         self._queue.put(_STOP)
         self._thread.join()
+        for run_id in [*self._held]:
+            _let_go(self._held.pop(run_id))
 
     def __enter__(self) -> Journal:
         return self
@@ -277,22 +283,20 @@ class Journal:
         """Take ownership of ``run_id`` for this process and load what it recorded.
 
         Returns the run as it was before this call (None for a new run) and its recorded units.
-        Raises :class:`RunInUse` when a live process on this host owns the run. A run owned by a
-        process on another host is refused too: this host cannot tell whether that process lives.
+        Raises :class:`RunInUse` when the run goes on somewhere else.
         """
+        if run_id not in self._held:
+            lock = self._lock(run_id)
+            try:
+                lock.acquire(timeout=0.2)  # one that asks for its state holds it for a moment
+            except Timeout:
+                raise RunInUse(self._in_use(run_id)) from None
+            self._held[run_id] = lock
         pid, host, now = os.getpid(), socket.gethostname(), time.time()
 
         def op(db: sqlite3.Connection) -> tuple[RunInfo | None, dict[str, RecordedUnit]]:
             row = db.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             before = RunInfo(*row) if row else None
-            if before is not None and before.owner_pid is not None and before.owner_pid != pid:
-                if before.owner_host != host:
-                    raise RunInUse(
-                        f"run {run_id!r} is owned by process {before.owner_pid} on "
-                        f"{before.owner_host}; this host cannot check whether it is still running"
-                    )
-                if _alive(before.owner_pid):
-                    raise RunInUse(f"run {run_id!r} is running in process {before.owner_pid}")
             if before is None:
                 db.execute(
                     "INSERT INTO runs VALUES "
@@ -320,9 +324,36 @@ class Journal:
 
         return self.submit(op).result()
 
+    def _lock(self, run_id: str) -> FileLock:
+        """What the process that a run goes on in holds. The system takes it back when that process
+        ends, in whatever way. (Its number can be another one's by then, and a machine can have
+        another name: a container that was made again, a laptop on another network.)"""
+        folder = self.path.with_name(f"{self.path.name}-locks")
+        folder.mkdir(mode=0o700, exist_ok=True)
+        return FileLock(folder / f"{file_name(run_id)}.lock", mode=0o600, thread_local=False)
+
+    def _in_use(self, run_id: str) -> str:
+        run = next((run for run in self.runs() if run.run_id == run_id), None)
+        if run is None or run.owner_pid is None:
+            return f"run {run_id!r} is running in another process"
+        where = "" if run.owner_host == socket.gethostname() else f" on {run.owner_host}"
+        return f"run {run_id!r} is running in process {run.owner_pid}{where}"
+
+    def state(self, run: RunInfo) -> str:
+        """``run.status``, or "stopped" for a run whose process died."""
+        if run.status != "running" or run.run_id in self._held:
+            return run.status
+        lock = self._lock(run.run_id)
+        try:
+            lock.acquire(timeout=0)
+        except Timeout:
+            return "running"
+        _let_go(lock)
+        return "stopped"
+
     def release_run(
         self, run_id: str, *, status: str, result: str | None = None, error: str | None = None
-    ) -> Future[None]:
+    ) -> None:
         """Record how the run ended and give up ownership."""
         now = time.time()
 
@@ -333,7 +364,9 @@ class Journal:
                 (status, result, error, now, run_id),
             )
 
-        return self.submit(op)
+        self.submit(op).result()
+        if run_id in self._held:
+            _let_go(self._held.pop(run_id))
 
     def update_files(self, run_id: str, *, files: str, edited: int) -> Future[None]:
         def op(db: sqlite3.Connection) -> None:
@@ -446,11 +479,9 @@ def _units(db: sqlite3.Connection, run_id: str) -> dict[str, RecordedUnit]:
     }
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+def _let_go(lock: FileLock) -> None:
+    """The file goes too, while the lock is held: one that waits for it sees that, and makes a new
+    one."""
+    with suppress(OSError):
+        os.unlink(lock.lock_file)
+    lock.release()

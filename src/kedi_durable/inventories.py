@@ -27,15 +27,13 @@ the run was down included.
 
 from __future__ import annotations
 
-import hashlib
 import json
-import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .store import owner_only
+from .store import file_name, owner_only
 
 
 @dataclass
@@ -132,9 +130,6 @@ def _fold(rows: list[tuple[str, str]]) -> dict[str, dict[str, Any]]:
 
 
 def run_directory(journal: Path, run_id: str) -> Path:
-    """Where a run keeps its artifacts: beside the journal, in a directory of the run's own. A
-    run id is told by its hash as well as its text: a disk may take ``Job`` and ``job`` for one
-    name, and an id need not be a file name at all. So is a journal, by its whole file name."""
-    text = re.sub(r"[^A-Za-z0-9._-]+", "-", run_id).strip(".-")[:48]
-    name = f"{text or 'run'}-{hashlib.sha256(run_id.encode()).hexdigest()[:12]}"
-    return journal.parent / f"{journal.name}-artifacts" / name
+    """Where a run keeps its artifacts: beside the journal, which its whole file name tells, in a
+    directory of the run's own."""
+    return journal.parent / f"{journal.name}-artifacts" / file_name(run_id)

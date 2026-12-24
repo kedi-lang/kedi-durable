@@ -51,6 +51,11 @@ kedi durable --show report-20261223-091502-3fa2
 
 A run is `running`, `finished`, `failed`, `interrupted` (Ctrl-C), or `stopped`: its process died.
 
+A run goes on in one process at a time. That process holds a lock beside the journal
+(`.kedi/durable.sqlite-locks/`), which the system takes back when the process ends, so a run that
+died goes on in a new container or on a machine with another name too, as long as the journal is
+the same file.
+
 From Python:
 
 ```python
