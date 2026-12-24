@@ -31,6 +31,12 @@ what it found there: it can change that back, and the outer one can go on to cha
 that it put there. If the outer one is cut and runs again, the objects that it puts there then are
 those that the record names.
 
+**What a binding holds** is the business of the lines that name it (:mod:`kedi_durable.bindings`),
+as long as they run one after another. When a line ends that changed an object, and one that runs on
+was given the same, then neither's record alone can tell what it holds. So the value of the binding
+is one of the values here from then on, until the last line that was given a part of it ends. It is
+as the line found it that began first: no other one had done anything to it then.
+
 **What a class leaves out** of what it writes of an object (an index that it can make again, how
 often it was asked) is no part of the value's state: a change of that alone is recorded, and a
 resume gives it back, but it never stops a run.
@@ -61,7 +67,7 @@ from .errors import Unrecordable
 from .known import Answer, Given, Known, Lost, can_be_named
 from .naming import around, within
 from .objects import ATOMS, comes_in_parts, is_definition, is_same_view, writes_itself
-from .reach import GONE, Line, Name, Values
+from .reach import GONE, Line, Name, Values, adopted_name, is_adopted
 from .store import RecordedUnit
 
 
@@ -147,6 +153,8 @@ class Preludes:
         self._main = ""  # the program, among them
         self._nested: set[str] = set()  # those of a program that a unit runs
         self._now = Values({})
+        self._adopted: dict[Name, Any] = {}  # the values of bindings, see `_adopt`
+        self._own = codec.NOTHING, codec.NOTHING.names  # and the names it was made of
         self._held: dict[Name, _Held] = {}
         self._known = Known(recorded, lambda module: self._now.modules[module])
         self._restoring: dict[int, Any] = {}  # handlers that are told of recorded answers
@@ -198,7 +206,7 @@ class Preludes:
     # The values as they are -------------------------------------------------------------------
 
     def _look(self) -> None:
-        self._now = Values(self._modules, self._held, self._known.shown)
+        self._now = Values(self._modules, self._held, self._known.shown, self._adopted)
 
     def _value(self, name: Name) -> Any:
         return self._now.now.get(name, GONE)
@@ -231,7 +239,17 @@ class Preludes:
     def own(self) -> codec.Own:
         """The objects that the values are made of, for looks at what a binding holds."""
         with self.lock:
-            return codec.Own(self._known.names, self._known.defined)
+            own, names = self._own
+            if names is not self._known.names:
+                names = theirs = self._known.names
+                adopted: Set[int] = frozenset()
+                if self._adopted:
+                    shown = self._known.shown
+                    adopted = {ident for ident in names if all(map(is_adopted, shown[ident]))}
+                    theirs = {i: at for i, at in names.items() if i not in adopted}
+                own = codec.Own(theirs, self._known.defined, adopted)
+                self._own = own, names
+            return own
 
     def find(self, reference: codec.Reference) -> Any:
         """The object that a record names."""
@@ -432,12 +450,17 @@ class Preludes:
         attempt recorded and this one did not come to, if it is ``done``. (One that failed can
         still come to them, when it runs again.)"""
         answer = payload if isinstance(payload, Answer) else None
-        self._look()
         ran = self._running.pop(unit.key, _Running(None, set()))
-        stale = self._not_reached(unit.key) if done else []
+        given_up: set[Name] = set()
+        if ran.line is not None:
+            if answer is not None:
+                answer = self._adopt(unit, ran.line, answer)
+            given_up = self._give_up()
         before = self._known.names
+        self._look()
+        stale = self._not_reached(unit.key) if done else []
         held = {} if answer is None else self._known.taken(answer)
-        reached = self._reach(ran)
+        reached = self._reach(ran) | given_up
         looks = self._changes(reached if unit.kind == "python" else self._now.names, ran.found)
         later = self._known.changed_later(ran.lost, looks)
         said = self._said_of(unit, reached, looks, ran.found, {lost.name for lost in later})
@@ -460,7 +483,73 @@ class Preludes:
             payload = answer.written(self._known, record, before)
         if not any(running.lost for running in self._running.values()):
             self._known.forget_lost()
+        for name in given_up:
+            self._known.forget(name)
+            if name not in self._states:
+                self._held.pop(name, None)
         return did, payload, stale
+
+    def _adopt(self, unit: Any, ended: Any, answer: Answer) -> Answer:
+        """A line ended. Where one that runs beside it was given an object too that it changed, what
+        the binding holds becomes a value. Returns its answer, which is told of all such values."""
+        key = unit.key
+        lines = {other: run.line for other, run in self._running.items() if run.line is not None}
+        beside = {
+            other: line
+            for other, line in lines.items()
+            if not (within(key, other) or within(other, key))
+        }
+        for item in answer.changed if beside else ():
+            given = {other: line.given(id(item)) for other, line in beside.items()}
+            if id(item) in self._known.names or not any(given.values()):
+                continue
+            given[key] = ended.given(id(item))
+            # No other line had done anything to it when the first one of them began.
+            first = min(filter(given.get, given), key=self._began)
+            began, bindings = self._began(first), given[first]
+            runtime = lines.get(first, ended).runtime
+            module = next(name for name, owner in self._modules.items() if owner is runtime)
+            if module in self._nested:
+                raise Unrecordable(
+                    f"{unit.label} changed what {bindings[-1][0]!r} holds, in a program that runs "
+                    "inside this one, while another line has it, and a durable run does not record "
+                    "that yet: a resume could have two objects there"
+                )
+            for binding, value, found in bindings:
+                name = adopted_name(module, binding, began)
+                self._adopted[name] = value
+                # (It has no mark: no record tells yet what was done to it since then.)
+                self._held[name] = _Held(value, None, pinned=True)
+                names = self._known.adopt(name, began, (binding, None), found)
+                for line in lines.values():
+                    line.named(names)
+        if not self._adopted:
+            return answer
+        named_here = f"#{self._began(key)}"
+        return answer.adopts(
+            {
+                ident: name[1].endswith(named_here)
+                for name in self._adopted
+                for ident in self._known.showing(name)
+            }
+        )
+
+    def _began(self, key: str) -> int:
+        """The record of the start of a line that runs."""
+        return self._recorded[key].seq
+
+    def _give_up(self) -> set[Name]:
+        """What a binding holds is no value here any more once no line runs that was given a part of
+        it. The record that comes next has its objects, as what the value lost."""
+        lines = [run.line for run in self._running.values() if run.line is not None]
+        over = {
+            name
+            for name in self._adopted
+            if not any(line.has(self._known.showing(name)) for line in lines)
+        }
+        for name in over:
+            del self._adopted[name]
+        return over
 
     def _said_of(
         self,
@@ -520,7 +609,7 @@ class Preludes:
     def _check_bindings(self, unit: Any, record: int) -> None:
         """What ``unit``, or a line inside it, put into the values is not what a binding of the
         program held before. On a resume none of these run, and the value would get a copy."""
-        names = self._known.names
+        names = self.own().names
         for window in unit.windows:
             for ident, binding in window.held(names.keys()).items():
                 (by, *_), _ = names[ident]
@@ -674,10 +763,18 @@ class Preludes:
                 self._put({**self._passed(max(s.order for s in due.values())), **due}, key)
 
     def has(self, key: str, given: Iterable[tuple[codec.Reference, Any]]) -> None:
-        """The unit has these objects, by the names that the records have for them."""
+        """The unit has these objects, by the names that the records have for them. (:data:`GONE`:
+        it had an object of that name, and which one that is cannot be told by it.)"""
         with self.lock:
             for name, item in given:
-                if not self._known.is_given(name, item):
+                if item is GONE:
+                    if name[1][-1] is None and self._known.loaded(name) is None:
+                        self._conflict(
+                            f"{self._label(key)} was given {name[1][-2]!r} with a part in it of "
+                            "what a line beside it had done, which has no record: which objects "
+                            "it had cannot be told"
+                        )
+                elif not self._known.is_given(name, item):
                     self._conflict(
                         f"{self._label(key)} put a value of the program into one of a prelude, "
                         "and a unit that ran beside it, and replayed before it, has that already: "
@@ -799,7 +896,11 @@ class Preludes:
 
     def _stand(self, name: Name, value: Any) -> None:
         """The name stands for this object. A tuple that holds the same objects stays the same."""
-        if not is_same_view(self._now.now.get(name, GONE), value):
+        if is_adopted(name):
+            self._adopted[name] = value
+            if value is GONE:
+                del self._adopted[name]
+        elif not is_same_view(self._now.now.get(name, GONE), value):
             _set(self._now.modules, name, value)
 
     def _settle(self, due: Mapping[Name, _State], given: Given) -> None:
@@ -956,7 +1057,9 @@ class Preludes:
 
     def _said(self, name: Name) -> str:
         module, key = name
-        return f"the prelude's {key!r}" + ("" if module == self._main else f" (of {module})")
+        key, adopted, _ = key.partition("#")
+        whose = "the program's" if adopted else "the prelude's"
+        return f"{whose} {key!r}" + ("" if module == self._main else f" (of {module})")
 
     def _origin(self, reference: codec.Reference) -> str:
         record, place, _ = reference

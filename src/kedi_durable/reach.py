@@ -35,7 +35,18 @@ from .objects import ATOMS, importable, inside, levels
 
 Name = tuple[str, str]
 """A value of a prelude: its module, and its name there. What a class or a function of the prelude
-keeps in an attribute is a value too: ``Registry.items``."""
+keeps in an attribute is a value too: ``Registry.items``. And so is what a binding holds, while
+lines that run at the same time change it (:func:`adopted_name`)."""
+
+
+def adopted_name(module: str, binding: str, record: int) -> Name:
+    """For what a binding of the program held as the line began whose start is that record."""
+    return module, f"{binding}#{record}"
+
+
+def is_adopted(name: Name) -> bool:
+    return "#" in name[1]
+
 
 GONE: Any = type("_Gone", (), {"__repr__": lambda _: "<no value>"})()
 """What a name stands for that the prelude no longer has."""
@@ -53,13 +64,15 @@ class Line:
 class Values:
     """The preludes' values at one moment. ``modules``: the runtime of each Kedi module (the main
     program is one) by its name. ``known``: names that had a value before. ``shown``: the values
-    that hold an object, by its id: code that reaches the object reaches all of them."""
+    that hold an object, by its id: code that reaches the object reaches all of them. ``adopted``:
+    the values of bindings among them."""
 
     def __init__(
         self,
         modules: Mapping[str, Any],
         known: Iterable[Name] = (),
         shown: Mapping[int, tuple[Name, ...]] = MappingProxyType({}),
+        adopted: Mapping[Name, Any] = MappingProxyType({}),
     ) -> None:
         # A module that is being imported has no prelude yet.
         modules = {m: owner for m, owner in modules.items() if isinstance(owner._prelude_env, dict)}
@@ -74,6 +87,8 @@ class Values:
                 if not name.startswith("__"):
                     self._add((module, name), value)
                     self._keep(module, (name,), (value,))
+        for name, value in adopted.items():
+            self._add(name, value)
         self.names = {*self.now, *known}
         for module, name in self.names - self.now.keys():
             owner, *path = name.split(".")

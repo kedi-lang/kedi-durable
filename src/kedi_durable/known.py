@@ -12,7 +12,9 @@ object has a name (:data:`~kedi_durable.codec.Reference`), and a record holds th
 - what a unit found in a value, put there by one that still runs around it: the unit's record, the
   value, and the object's number in what that held as the unit began.
 
-- what a value lost: the unit's record, the value, and the object's number in what that lost.
+- what a value lost: the unit's record, the value, and the object's number in what that lost;
+- what a Python line was given by a binding, and another line that ran beside it changed: the
+  record of the line's start, the binding, and the number as above (:meth:`Known.adopt`).
 
 A record of a value holds the own contents of every object in it (:mod:`~kedi_durable.tables`). A
 resume gives these contents to the objects it has, and makes those that it does not have.
@@ -29,18 +31,21 @@ from . import codec
 from .codec import Named, Reference
 from .contents import Look, look, look_aside, taken_apart
 from .objects import ATOMS, Waits, has_a_say, is_changeable, is_definition, left_out
-from .reach import GONE, Name
+from .reach import GONE, Name, is_adopted
 from .store import RecordedUnit
 from .tables import Assembly, Table, table
 
 
 @dataclass(frozen=True)
 class Answer:
-    """What a unit gives the program, for its record. ``what`` names the unit in an error."""
+    """What a unit gives the program, for its record. ``what`` names the unit in an error.
+    ``changed``: the objects that it had by bindings of the program, and that hold something else
+    now."""
 
     value: Any
     runtime: Any
     what: str
+    changed: tuple[Any, ...] = ()
 
     @property
     def changes(self) -> bool:
@@ -50,6 +55,11 @@ class Answer:
     def named(self, record: int, ident: int) -> Reference | None:
         """The name of an object that the unit was given, in that record."""
         return None
+
+    def adopts(self, adopted: Mapping[int, bool]) -> Answer:
+        """The same, when these objects are of values that bindings hold, by their ids: the states
+        of these say what is in them. True: this unit's look named them."""
+        return self
 
     def written(self, known: Known, record: int, before: Named) -> bytes:
         """``before``: the names there were when the unit ended, and those of what the values lost
@@ -158,6 +168,25 @@ class Known:
         }
         return look_aside(found, self._owner(name[0]), own, self._left, into)
 
+    def adopt(self, name: Name, record: int, place: Any, found: Look) -> Named:
+        """What a binding holds is one of the values from here on. The look that a line had at it
+        as it began, which that ``record`` tells of, gives its objects their names. Returns them."""
+        names: dict[int, tuple[Reference, Any]] = {}
+        for at, each in with_aside(place, found):
+            for ident, (number, item) in _own(each).items():
+                names.setdefault(ident, ((record, at, number), item))
+        self.show({name: found}, names)
+        return {ident: self.names[ident] for ident in names}
+
+    def showing(self, name: Name) -> Set[int]:
+        """The objects that the value shows, by their ids."""
+        return self._ids.get(name, set())
+
+    def forget(self, name: Name) -> None:
+        """The value is none any more, and shows nothing."""
+        self._ids.pop(name, None)
+        self._under.pop(name, None)
+
     def shows(self, values: Mapping[Name, Iterable[int]], names: Named) -> None:
         """The values show these objects now, by their ids. ``names``: those of the new ones."""
         changes = {}
@@ -239,8 +268,9 @@ class Known:
         """What the values lose, by what these looks found."""
         lost = []
         for name, found in looks.items():
-            gone = (self._ids.get(name, set()) & self._taken.keys()) - found.ids
-            items = [self._taken[ident] for ident in gone if not self._is_shown(ident, looks)]
+            shown = self._ids.get(name, set())
+            gone = (shown if is_adopted(name) else shown & self._taken.keys()) - found.ids
+            items = [self.names[ident][1] for ident in gone if not self._is_shown(ident, looks)]
             if items:
                 lost.append(Lost(name, items))
         return lost

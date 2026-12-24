@@ -241,7 +241,8 @@ refused, so use a new journal file.
     value by then. If one of those was cut, it runs again and would do its part twice: a strict
     run stops with `Divergence`, and `--lenient` warns and goes on. Two approvals asked at the
     same time whose handler logs to one list are the same case, when one call finished and the
-    other was cut. A tool whose code cannot reach the value does not count.
+    other was cut. A tool whose code cannot reach the value does not count. The same goes for a
+    list in a binding that Python lines change at the same time.
   - What code can reach is told from the names in it and the objects it holds; `globals()`,
     `eval` and `exec` reach everything. A change by another way (through a Python module that was
     given the prelude's list) is found only when a tool, a handler or a turn ends, and is not told
@@ -414,17 +415,17 @@ Known gaps:
 - **Decision models** (`decide`): their requests are refused.
 - **Python at the same time:** two calls of a tool that is a Kedi procedure, made by one model
   response, run together, and so do two requests that do not need each other. A resume does what
-  their Python did in the order that it ended in. It stops with `Divergence` where that is not
-  enough:
-  - A line that ended while another was at work on the same value found half of that one's work
-    there. (Text that the other one had put there by then is no problem, an object that it went
-    on to change is, and so is a list in a binding that both append to.)
+  their Python did in the order that it began and ended in, so a list that all of them append to,
+  a prelude's or a binding's, has the same rows, and they are the same objects. It stops with
+  `Divergence` where that is not enough:
+  - Work that was cut while another call of the same answer went on to its end. The other's record
+    holds the value as it was then, with what the cut one had done to it, or nothing of that yet:
+    it does not say which. The cut one runs again, and the value could have its part twice.
+    `--lenient` goes on with a warning.
   - A line that failed after it had changed a value, which another line changed later. It runs
     again, and unless it does the same again, the later line's work does not fit any more.
-  - Work that was cut while another call of the same answer went on to its end. What the cut one
-    had done to the value by then is in the other's record, and it runs again. If the value is a
-    prelude's, the run stops. If it is a binding, it goes on with the warning that a line runs
-    again, and the value can have that part twice.
+  - An object that a line or a tool put into a value, that another one took out of it, and that
+    the first one then went on to change.
 - **An object in two places** is one object after a resume, or the run stops:
   - An approval or a hook's handler, or a tool, that puts what a binding holds into a prelude value
     stops the first attempt. A Python line of the program can do it.

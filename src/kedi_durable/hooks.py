@@ -43,7 +43,7 @@ from .naming import (
     canonical_pydantic_messages,
     digest_of,
 )
-from .reach import Line
+from .reach import GONE, Line
 from .window import Window, open_windows
 from .writes import Writes
 
@@ -1293,7 +1293,8 @@ class DurableHook:
             that its record has for that."""
             bindings.settled_inputs(python)
             began.append(bindings.Replay(python, run.recorded[unit.key], run.preludes.own()))
-            run.preludes.has(unit.key, began[0].given)
+            told = [(name, item) for name, item in began[0].given if item is not GONE]
+            run.preludes.has(unit.key, told)
 
         def comes(waited: bool) -> None:
             """Its turn has come: the bindings, and the preludes' values, are as those before it
@@ -1307,7 +1308,7 @@ class DurableHook:
                 def again() -> None:
                     with self._writes.line(open_windows(), replay):
                         replay.check(run, unit.label)
-                        did.append(replay.apply(run))
+                        did.append(replay.apply(run, unit.label))
 
                 unit.given, unit.again = replay.given, again
 

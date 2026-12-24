@@ -125,7 +125,7 @@ def replayed(line: Line, record: RecordedUnit) -> Any:
     run: Any = SimpleNamespace(stop=stop, preludes=None)
     replay = bindings.Replay(line, record)
     replay.check(run, "a line")
-    return replay.apply(run)["result"]
+    return replay.apply(run, "a line")["result"]
 
 
 def test_a_record_keeps_assignments_changes_and_shared_objects() -> None:

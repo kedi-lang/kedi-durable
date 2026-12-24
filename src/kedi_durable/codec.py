@@ -26,7 +26,7 @@ import pickle
 import struct
 import sys
 import weakref
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -70,10 +70,13 @@ Named = Mapping[int, tuple[Reference, Any]]
 @dataclass(frozen=True)
 class Own:
     """The objects that go by a name: those of the preludes' values, and the classes and functions
-    that a prelude defines (``defined``), by the names they had when it ended."""
+    that a prelude defines (``defined``), by the names they had when it ended. ``adopted``: those
+    that only a binding's value has, which is recorded as a prelude's is, by their ids. In looks
+    they are what they would be otherwise."""
 
     names: Named = field(default_factory=dict)
     defined: Named = field(default_factory=dict)
+    adopted: Set[int] = frozenset()
 
 
 NOTHING = Own()
