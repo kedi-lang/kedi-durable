@@ -158,16 +158,20 @@ _EVERYTHING = frozenset({"globals", "eval", "exec"})
 
 @lru_cache(maxsize=4096)
 def _names_in(code: CodeType) -> frozenset[str]:
-    """The names code can look up as globals (attribute names are among them), also in the
-    functions and classes inside it."""
-    names = set(code.co_names)
-    if names & _EVERYTHING:  # `model.eval` is no `eval`
-        loads = [i for i in dis.get_instructions(code) if "ATTR" not in i.opname]
-        names -= _EVERYTHING - {i.argval for i in loads if isinstance(i.argval, str)}
+    """The names that code looks up as globals, also in the functions and classes inside it.
+    (`model.eval` is no `eval`.)"""
+    names = {i.argval for i in dis.get_instructions(code) if i.opcode in _LOOKS_UP}
     for constant in code.co_consts:
         if isinstance(constant, CodeType):
             names |= _names_in(constant)
     return frozenset(names)
+
+
+_LOOKS_UP = frozenset(
+    opcode
+    for opcode in dis.hasname
+    if not any(other in dis.opname[opcode] for other in ("ATTR", "METHOD", "IMPORT"))
+)
 
 
 _EMPTY = CellType()
