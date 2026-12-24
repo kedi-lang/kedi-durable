@@ -93,6 +93,25 @@ def test_ask_stops_at_a_cut_call_before_its_approval_is_asked(
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
+def test_a_stop_inside_a_handler_is_not_the_handlers_error(harness: Harness, adapter: str) -> None:
+    """Kedi ends a run whose handler fails, with an error that says so. The run that stops in there
+    (at a tool of the agent the handler asks, cut in the first attempt) ends with its own."""
+    crashed = harness.run(adapter, "agent_handler", CRASH="tool_after_effect", TOOL_RISK="mutating")
+    assert crashed.returncode == 17, crashed.outcome
+    stopped = harness.run(adapter, "agent_handler", PHASE="ask", POLICY="ask", TOOL_RISK="mutating")
+    error = stopped.outcome.get("error", "")
+    assert "UnknownOutcome" in error and "tool lookup" in error, stopped.outcome
+    assert "ApprovalHandlerError" not in error and not phases(harness, "file_report")
+    resumed = harness.run(
+        adapter, "agent_handler", PHASE="resume", POLICY="rerun", TOOL_RISK="mutating"
+    )
+    result = "fig-Oslo-resume / report saved: true"
+    assert resumed.outcome.get("result") == result, resumed.outcome
+    assert phases(harness, "file_report") == ["resume"]
+    assert_replays_whole(harness, adapter, "agent_handler", result)
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
 def test_a_judge_is_asked_again_about_a_cut_call(harness: Harness, adapter: str) -> None:
     """The judge's request was answered before the crash: that answer is about the first run."""
     crashed = harness.run(adapter, "judged_approval", CRASH="report_before_effect")

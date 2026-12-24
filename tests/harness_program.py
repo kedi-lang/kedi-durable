@@ -753,6 +753,14 @@ SOURCES["procedure_handlers"] = (
     "[w: Weather] << File the Ankara report under work\n"
     "[b] << Name a fruit for Oslo, after <`w.temp`>\n= <`(b, seen)[1]`> / <b>\n"
 )
+# A handler that asks an agent, which looks the city up first.
+SOURCES["agent_handler"] = (
+    "```\nfrom harness_tools import allow, file_report, lookup, report_saved\n```\n"
+    "~Weather(summary: str, temp: int)\n@known(city: str) -> str:\n  > approval: allow\n"
+    "  > use: lookup\n  [w: Weather] << Weather in <city>?\n  = <`w.summary`>\n"
+    "> approval: `lambda request: allow(known(request.arguments['city']))`\n> use: file_report\n"
+    "[w: Weather] << File the Ankara report under work\n" + WORLD_END
+)
 # Handlers and tools that change a value of the program, each program with one of them. The list
 # is a local of the procedure whose statement asks.
 _FILES = (
