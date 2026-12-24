@@ -67,6 +67,7 @@ from .known import Answer
 from .naming import INSIDE, around, within
 from .order import Order
 from .prelude import Preludes
+from .steps import Steps
 from .store import Journal, RecordedUnit
 
 InterruptedTools = Literal["rerun", "ask"]
@@ -127,8 +128,10 @@ class Unit:
     site: str | None = None  # a turn's call: the statement of its turn, where it is approved
     code: Any = None  # the program's code that runs, if known (reach.Values.reach); () for none
     given: tuple[Any, ...] = ()  # what a line that replays put into the preludes (bindings.Replay)
-    # A line's: its turn has come (it had to wait for that); what a replay does to the bindings.
+    # A line's: its turn has come (it had to wait for that); it runs now, after it waited for lines
+    # beside it; what a replay does to the bindings.
     comes: Callable[[bool], None] = lambda waited: None
+    runs: Callable[[], None] = lambda: None
     again: Callable[[], None] = lambda: None
     # What waits for it is told that it ended once the program has its value (bindings.Statement).
     ended: Callable[[Callable[[], None]], None] = lambda tell: tell()
@@ -179,6 +182,7 @@ class DurableRun:
             self.recorded, asked_again=self._asks_again, conflict=self._conflict
         )
         self.order = Order(self.recorded, self.preludes.place, self.edited)
+        self.steps = Steps()
 
     # Naming ----------------------------------------------------------------------------------
 
@@ -622,9 +626,20 @@ class DurableRun:
             print(f"kedi-durable: warning: {message}; {again}", file=sys.stderr, flush=True)
         self.counts.rerun_interrupted += 1
 
+    def _starts(self, unit: Unit) -> Future[None] | None:
+        """The unit's own code runs from here on. Returns the record of its start, if it has one."""
+        if unit.kind != "model" and self.steps.begins(unit.key):
+            self._raise_if_stopped()
+            unit.runs()
+        self._begins(unit)
+        started = self._record(unit, "started", self.work(unit)) if unit.effectful else None
+        if unit.kind != "python":  # a line, its look and its record are one step
+            self.steps.ends(unit.key)
+        return started
+
     @_own_work
     def _begins(self, unit: Unit) -> None:
-        """The unit's own code runs from here on. (A model request has none.)"""
+        """What the values hold that the unit's code can reach. (A model request has none.)"""
         if unit.kind != "model":
             self.preludes.begins(unit.key, unit.code)
 
@@ -639,6 +654,12 @@ class DurableRun:
     def _record(
         self, unit: Unit, status: str, payload: str | bytes | Answer | None
     ) -> Future[None]:
+        if status == "started" or unit.kind in ("model", "wait"):
+            return self._write(unit, status, payload)
+        with self.steps.step(unit.key):  # its record holds no part of a short line beside it
+            return self._write(unit, status, payload)
+
+    def _write(self, unit: Unit, status: str, payload: str | bytes | Answer | None) -> Future[None]:
         with self.preludes.lock:  # what the unit did to the values, and its place in the order
             did, stale = None, []
             if unit.kind not in ("model", "wait"):
@@ -886,11 +907,9 @@ class DurableRun:
             if not unit.batched and self._queued is not None:
                 await self._akept(self._queued)
                 self._raise_if_stopped()
-            self._begins(unit)
-            if unit.effectful:
-                started = self._record(unit, "started", self.work(unit))
-                if self._start_waits(unit):
-                    await self._akept(started)
+            started = self._starts(unit)
+            if started is not None and self._start_waits(unit):
+                await self._akept(started)
             token = _current_unit.set(unit)
             try:
                 payload = await call()
@@ -920,6 +939,7 @@ class DurableRun:
             failed = False
             return payload
         finally:
+            self.steps.ends(unit.key)
             self.preludes.ends(unit.key)
             self.order.ended(unit.key)
             self._settled(unit, failed=failed)
@@ -957,11 +977,9 @@ class DurableRun:
             if not unit.batched and self._queued is not None:
                 self._kept(self._queued)
                 self._raise_if_stopped()
-            self._begins(unit)
-            if unit.effectful:
-                started = self._record(unit, "started", None)
-                if self._start_waits(unit):
-                    self._kept(started)
+            started = self._starts(unit)
+            if started is not None and self._start_waits(unit):
+                self._kept(started)
             token = _current_unit.set(unit)
             try:
                 payload = call()
@@ -982,6 +1000,7 @@ class DurableRun:
             failed = False
             return payload
         finally:
+            self.steps.ends(unit.key)
             self.preludes.ends(unit.key)
             self.order.leaves(unit.key)
             unit.ended(partial(self.order.ended, unit.key))

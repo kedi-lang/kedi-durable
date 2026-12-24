@@ -1303,7 +1303,10 @@ class DurableHook:
 
                 unit.given, unit.again = replay.given, again
 
-        unit.comes = comes
+        def runs() -> None:
+            unit.code = Line(runtime, python.names(), python.bindings())
+
+        unit.comes, unit.runs = comes, runs
         live: list[Any] = []
         watched: list[bindings.Watch] = []
 
@@ -1314,6 +1317,7 @@ class DurableHook:
                 self._writes.line(open_windows(), program),
                 program.running(),
                 _restorable(run, unit),
+                run.steps.code(unit.key),
             ):
                 live.append(run.whole(unit, execute))
             with _stopping(run):
