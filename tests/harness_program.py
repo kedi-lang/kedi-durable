@@ -628,10 +628,11 @@ _ARTIFACTS = (
     "> use:\n    big_lookup\n    big_stream\n"
 )
 # A long tool result becomes an artifact; after the crash the model reads it, live.
+# (It is read after the crash: the statements wait for each other.)
 SOURCES["artifact_read"] = _ARTIFACTS + (
     "[w: Weather] << Weather via big_lookup for Ankara?\n"
     "[b] << Name a fruit for Oslo, after <`w.temp`>\n"
-    "[r] << Read the report tool_call_result_1\n= <`w.temp`> / <b> / <r>\n"
+    "[r] << Read the report tool_call_result_1 after <b>\n= <`w.temp`> / <b> / <r>\n"
 )
 SOURCES["artifact_read_file"] = SOURCES["artifact_read"].replace("store: memory", "store: file")
 # Two long results from one model response: two artifacts, both read after the crash.
