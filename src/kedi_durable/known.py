@@ -13,8 +13,9 @@ object has a name (:data:`~kedi_durable.codec.Reference`), and a record holds th
   value, and the object's number in what that held as the unit began.
 
 - what a value lost: the unit's record, the value, and the object's number in what that lost;
-- what a Python line was given by a binding, and another line that ran beside it changed: the
-  record of the line's start, the binding, and the number as above (:meth:`Known.adopt`).
+- what a Python line was given by a binding, and another line that ran beside it changed, or was
+  given while the first one was at work on it: the record of the line's start, the binding, and
+  the number as above (:meth:`Known.adopt`).
 
 A record of a value holds the own contents of every object in it (:mod:`~kedi_durable.tables`). A
 resume gives these contents to the objects it has, and makes those that it does not have.
@@ -55,11 +56,6 @@ class Answer:
     def named(self, record: int, ident: int) -> Reference | None:
         """The name of an object that the unit was given, in that record."""
         return None
-
-    def adopts(self, adopted: Mapping[int, bool]) -> Answer:
-        """The same, when these objects are of values that bindings hold, by their ids: the states
-        of these say what is in them. True: this unit's look named them."""
-        return self
 
     def written(self, known: Known, record: int, before: Named) -> bytes:
         """``before``: the names there were when the unit ended, and those of what the values lost
@@ -114,6 +110,7 @@ class Known:
         self.lost: dict[int, tuple[Reference, Any]] = {}  # the names of those: see `keep_lost`
         # What a resume finds the objects of records by:
         self._units = {unit.seq: key for key, unit in recorded.items()}
+        self._starts = {unit.began: key for key, unit in recorded.items() if unit.began}
         self._objects: dict[Reference, Any] = {}
         self._made: dict[Name, Any] = {}  # the values as the preludes made them
         self._first: dict[Name, list[tuple[int, Any]]] = {}  # and what was in them
@@ -122,8 +119,18 @@ class Known:
     def recorded(self, key: str, seq: int) -> None:
         self._units[seq] = key
 
+    def cut(self, seq: int) -> str | None:
+        """The unit that started with that record and never ended."""
+        key = self._units.get(seq, "")
+        record = self._recorded.get(key)
+        return key if record is not None and record.status == "started" else None
+
     def unit(self, seq: int) -> str:
         return self._units.get(seq, "a unit that is not in the run's records")
+
+    def started(self, seq: int) -> str:
+        """The unit that started with that record."""
+        return self._starts.get(seq) or self.unit(seq)
 
     # The objects as they are --------------------------------------------------------------------
 
@@ -397,7 +404,7 @@ class Known:
     def give(self, steps: Iterable[tuple[str, Name, bool]]) -> Given:
         """Give the values what the records of units hold of them, in this order: (the unit, the
         value, whether it gets its state from there, and not only what it lost)."""
-        assembly = Assembly(self._there, self.look_up, self._objects)
+        assembly = Assembly(self.there, self.look_up, self._objects)
         read: dict[str, Tables] = {}
         whose: list[tuple[str, Name, bool]] = []
         tops: dict[Name, Any] = {}
@@ -421,17 +428,17 @@ class Known:
 
     def look_up(self, reference: Reference) -> Any:
         """The object of a name, or GONE."""
-        found = self._there(reference)
+        found = self.there(reference)
         key = self._units.get(reference[0])
         if found is GONE and key in self._recorded and key not in self._looked_into:
             unit = self._recorded[cast("str", key)]
             if unit.seq == reference[0] and unit.prelude is not None:
                 self._looked_into.add(cast("str", key))
                 self._make(cast("str", key))
-                found = self._there(reference)
+                found = self.there(reference)
         return found
 
-    def _there(self, reference: Reference) -> Any:
+    def there(self, reference: Reference) -> Any:
         """The same, of what this attempt has."""
         found = self._objects.get(reference, GONE)
         if found is not GONE or reference[0] != 0:
@@ -448,7 +455,7 @@ class Known:
 
     def _make(self, key: str) -> None:
         """Make the objects of a record that this attempt does not have, as they were then."""
-        assembly = Assembly(self._there, self.look_up, self._objects)
+        assembly = Assembly(self.there, self.look_up, self._objects)
         for name, tables in self._tables(key).items():
             for found in filter(None, tables):
                 assembly.add(found, self._owner(name[0]), only_new=True)

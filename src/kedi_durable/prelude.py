@@ -263,6 +263,17 @@ class Preludes:
             return None
         return found
 
+    def cut(self, record: int) -> str | None:
+        """What the unit is called that started with that record and never ended, if it did not."""
+        with self.lock:
+            key = self._known.cut(record)
+            return None if key is None else self._label(key)
+
+    def there(self, reference: codec.Reference) -> Any:
+        """The same, of what this attempt has already, or GONE."""
+        with self.lock:
+            return self._known.there(reference)
+
     def known(self, reference: codec.Reference) -> Any:
         """The same, where nothing reads one that is not known yet."""
         with self.lock:
@@ -489,50 +500,85 @@ class Preludes:
                 self._held.pop(name, None)
         return did, payload, stale
 
-    def _adopt(self, unit: Any, ended: Any, answer: Answer) -> Answer:
-        """A line ended. Where one that runs beside it was given an object too that it changed, what
-        the binding holds becomes a value. Returns its answer, which is told of all such values."""
-        key = unit.key
-        lines = {other: run.line for other, run in self._running.items() if run.line is not None}
+    def _adopt(self, unit: Any, ended: Any, answer: Any) -> Answer:
+        """A line ended. What a binding holds becomes a value, where a line that runs beside it was
+        given an object too that it changed, or is at work on what it gives the program. Returns
+        its answer, which is told of the objects of all such values, and of those that the others
+        were at work on as it began."""
+        key, start = unit.key, self._began(unit.key)
         beside = {
-            other: line
-            for other, line in lines.items()
-            if not (within(key, other) or within(other, key))
+            other: run.line
+            for other, run in self._running.items()
+            if run.line is not None and not (within(key, other) or within(other, key))
         }
-        for item in answer.changed if beside else ():
-            given = {other: line.given(id(item)) for other, line in beside.items()}
-            if id(item) in self._known.names or not any(given.values()):
-                continue
-            given[key] = ended.given(id(item))
-            # No other line had done anything to it when the first one of them began.
-            first = min(filter(given.get, given), key=self._began)
-            began, bindings = self._began(first), given[first]
-            runtime = lines.get(first, ended).runtime
-            module = next(name for name, owner in self._modules.items() if owner is runtime)
-            if module in self._nested:
-                raise Unrecordable(
-                    f"{unit.label} changed what {bindings[-1][0]!r} holds, in a program that runs "
-                    "inside this one, while another line has it, and a durable run does not record "
-                    "that yet: a resume could have two objects there"
-                )
-            for binding, value, found in bindings:
-                name = adopted_name(module, binding, began)
-                self._adopted[name] = value
-                # (It has no mark: no record tells yet what was done to it since then.)
-                self._held[name] = _Held(value, None, pinned=True)
-                names = self._known.adopt(name, began, (binding, None), found)
-                for line in lines.values():
-                    line.named(names)
-        if not self._adopted:
-            return answer
-        named_here = f"#{self._began(key)}"
-        return answer.adopts(
-            {
-                ident: name[1].endswith(named_here)
-                for name in self._adopted
-                for ident in self._known.showing(name)
-            }
-        )
+        if beside:
+            self._adopt_those(answer.changed, unit, ended, beside)
+            gives = {id(v): v for v in (*answer.read, *answer.changed) if type(v) not in ATOMS}
+            for ident in self._shown(gives.keys()):  # its state tells what is in it
+                del gives[ident]
+            for line in beside.values() if gives else ():
+                self._adopt_those(line.work_in([*gives.values()], ended), unit, ended, beside)
+        stops: dict[int, tuple[codec.Reference, Any]] = {}
+        for other in sorted(beside, key=self._began, reverse=True):
+            if self._began(other) < start:
+                stops |= beside[other].work_before(ended, self._began(other))
+        self._tell(stops)
+        adopted = set().union(*map(self._known.showing, self._adopted))
+        named = ((ident, self._known.names[ident]) for ident in adopted & ended.ids)
+        stops |= {ident: at for ident, at in named if self._is_before(at[0][0], key, start)}
+        answer = answer.adopts(adopted)
+        return answer.stops_at(stops) if stops else answer
+
+    def _is_before(self, record: int, key: str, start: int) -> bool:
+        """Whether a record is from before that line started. (Units inside it have such ones too, if
+        the line was cut and runs again.)"""
+        return record < start and not within(self._known.started(record), key)
+
+    def _adopt_those(
+        self, items: Iterable[Any], unit: Any, ended: Any, beside: Mapping[str, Any]
+    ) -> None:
+        """What bindings hold becomes a value, until values show those of these objects that a line
+        beside was given too."""
+        objects = {id(item) for item in items}
+        left = set().union(*(line.ids & objects for line in beside.values()))
+        left -= self._shown(left)
+        lines = {**beside, unit.key: ended} if left else {}
+        # No other line had done anything to them when the first one that has them began.
+        for key in sorted(lines, key=self._began):
+            for given, bindings in lines[key].bindings():
+                if not left.isdisjoint(given):
+                    self._adopt_from(key, lines[key].runtime, bindings, unit)
+                    left -= self._shown(left)
+
+    def _adopt_from(self, key: str, runtime: Any, bindings: list[Any], unit: Any) -> None:
+        """What these bindings of a line hold becomes a value each."""
+        module = next(name for name, owner in self._modules.items() if owner is runtime)
+        if module in self._nested:
+            raise Unrecordable(
+                f"{unit.label} changed what {bindings[-1][0]!r} holds, in a program that runs "
+                "inside this one, while another line has it, and a durable run does not record "
+                "that yet: a resume could have two objects there"
+            )
+        began = self._began(key)
+        for binding, value, found in bindings:
+            name = adopted_name(module, binding, began)
+            self._adopted[name] = value
+            # (It has no mark: no record tells yet what was done to it since then.)
+            self._held[name] = _Held(value, None, pinned=True)
+            self._tell(self._known.adopt(name, began, (binding, None), found))
+
+    def _tell(self, names: codec.Named) -> None:
+        """Every line that runs knows the names of what it was given: its record has them."""
+        for running in self._running.values() if names else ():
+            if running.line is not None:
+                running.line.named(names)
+
+    def _shown(self, objects: Set[int]) -> set[int]:
+        """Those of these objects that a value holds now. (One that did at the last record can have
+        lost them.)"""
+        shown = self._known.shown
+        names = {name for ident in objects for name in shown.get(ident, ())}
+        return codec.held_of([self._adopted.get(n, self._value(n)) for n in names], objects)
 
     def _began(self, key: str) -> int:
         """The record of the start of a line that runs."""

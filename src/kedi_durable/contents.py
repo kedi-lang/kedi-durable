@@ -23,7 +23,7 @@ import hashlib
 import io
 import operator
 import weakref
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache, partial
 from itertools import compress
@@ -105,12 +105,14 @@ def look(
     *,
     into: Set[int] = frozenset(),
     main: Mapping[int, tuple[int, Any]] | None = None,
+    seen: Mapping[int, Any] | None = None,
 ) -> Look:
     """Take a value apart. Never resolves a promise. ``into``: look into these objects though they
-    have a name (by their ids). ``main``: the objects of the look that this one goes with."""
+    have a name (by their ids). ``main``: the objects of the look that this one goes with.
+    ``seen``: see :func:`look_again`."""
     if type(value) in ATOMS:
         return Look(SKIP)
-    walk = _Walk(runtime, own, into, main)
+    walk = _Walk(runtime, own, into, main, seen)
     written = None
     try:
         written = walk.written(value)
@@ -152,14 +154,35 @@ def look_aside(
             _clients[ident] = value
         return mark is not OPAQUE
 
+    def row(item: Any) -> tuple[Any, ...]:
+        return item, *held(item, was.get(id(item), {}), can_be_written)
+
+    return _with_rows(found, row, partial(look, runtime=runtime, own=own, into=into))
+
+
+def look_again(value: Any, runtime: Any, own: Own, looks: Iterable[Look]) -> Look:
+    """The look at a value as it was when these ``looks`` were made, which met all that is in it,
+    with other names."""
+    seen: dict[int, Any] = {}
+    rows: dict[int, tuple[Any, ...]] = {}
+    for found in looks:
+        rows |= found.rows
+        for each in (found, *([found.aside] if found.aside else [])):
+            into = each.met.keys() - each.stops
+            seen |= {ident: each.parts[each.met[ident][0]] for ident in into}
+    look_at = partial(look, runtime=runtime, own=own, seen=seen)
+    return _with_rows(look_at(value), lambda item: rows[id(item)], look_at)
+
+
+def _with_rows(
+    found: Look, row: Callable[[Any], tuple[Any, ...]], look_at: Callable[..., Look]
+) -> Look:
     rows: dict[int, tuple[Any, ...]] = {}
     aside, here = None, found
     try:
         while new := [item for item in _with_a_say(here) if id(item) not in rows]:
-            rows |= {
-                id(item): (item, *held(item, was.get(id(item), {}), can_be_written)) for item in new
-            }
-            here = aside = look((*rows.values(),), runtime, own, into=into, main=found.met)
+            rows |= {id(item): row(item) for item in new}
+            here = aside = look_at((*rows.values(),), main=found.met)
     except Waits:
         return replace(found, mark=BUSY)
     if aside is None:
@@ -220,7 +243,8 @@ def fingerprint(snap: Any) -> str | None:
 
 class _Walk:
     """``into``: the objects that are looked into though they have a name. ``main``: see
-    :func:`look`. ``sorting``: the sets whose items are being put in order, by their ids."""
+    :func:`look`. ``seen``: the own contents of the objects by their ids, where they are to be as
+    they were. ``sorting``: the sets whose items are being put in order, by their ids."""
 
     def __init__(
         self,
@@ -228,12 +252,14 @@ class _Walk:
         own: Own,
         into: Set[int] = frozenset(),
         main: Mapping[int, tuple[int, Any]] | None = None,
+        seen: Mapping[int, Any] | None = None,
         sorting: frozenset[int] = frozenset(),
     ) -> None:
         self._runtime = runtime
         self._own = own
         self._into = into
         self._main = main or {}
+        self._seen = seen
         self._sorting = sorting
         self.met: dict[int, tuple[int, Any]] = {}
         self.parts: list[Any] = []
@@ -289,6 +315,8 @@ class _Walk:
 
     def _taken(self, objects: dict[int, Any], stops: Set[int]) -> list[Any]:
         """The own contents of each object, and None for those not to look into."""
+        if self._seen is not None:
+            return [None if ident in stops else self._seen[ident] for ident in objects]
         kinds = set(map(type, objects.values()))
         if len(kinds) == 1 and not stops:
             return self._take_all(*kinds, [*objects.values()])
@@ -321,7 +349,7 @@ class _Walk:
                 pass
         walk = partial(_Walk, self._runtime, self._own, self._into, self._main)
         sorting = self._sorting | {id(owner)}
-        return sorted(items, key=lambda item: walk(sorting).written(item))
+        return sorted(items, key=lambda item: walk(sorting=sorting).written(item))
 
 
 def changeable(items: list[Any]) -> list[Any]:

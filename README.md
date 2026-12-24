@@ -418,12 +418,16 @@ Known gaps:
   response, run together, and so do two requests that do not need each other. A resume does what
   their Python did in the order that it began and ended in, so a list that all of them append to,
   a prelude's or a binding's, has the same rows, and they are the same objects. A binding that
-  several of them give a value holds what the last one gave it. It stops with `Divergence` where
-  that is not enough:
-  - Work that was cut while another call of the same answer went on to its end. The other's record
-    holds the value as it was then, with what the cut one had done to it, or nothing of that yet:
-    it does not say which. The cut one runs again, and the value could have its part twice.
-    `--lenient` goes on with a warning.
+  several of them give a value holds what the last one gave it. Where one takes a row out of a list
+  that another one is at work on (`row.update(state="running")`, then a long call, then `"done"`),
+  its record has the row as it was then. It stops with `Divergence` where that is not enough:
+  - Work that was cut while another call of the same answer went on to its end, and changed the same
+    value or took something out of it. The other's record holds the value as it was then, with what
+    the cut one had done to it, or nothing of that yet: it does not say which. The cut one runs
+    again, and the value could have its part twice. `--lenient` goes on with a warning.
+  - A template that shows such a value (`<rows>`, `` <`rows`> ``): no record has the text that it
+    gave while the others were at work on the rows, so the request can be another one after a
+    resume. A line that makes the text (`` [text] = `str(rows)` ``) is recorded like any other.
   - A line that failed after it had changed a value, which another line changed later. It runs
     again, and unless it does the same again, the later line's work does not fit any more.
   - An object that a line or a tool put into a value, that another one took out of it, and that

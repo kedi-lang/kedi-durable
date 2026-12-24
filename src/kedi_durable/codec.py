@@ -301,6 +301,16 @@ def held_in(values: Iterable[Any], *objects: Mapping[int, Any]) -> dict[int, Any
     return found
 
 
+def held_of(values: Iterable[Any], objects: Set[int]) -> set[int]:
+    """Those of these objects (by their ids) that the values are, or hold at any depth."""
+    found: set[int] = set()
+    if objects:
+        walk = levels(values, skip=_not_followed, held=lambda level: held_by([*level.values()]))
+        for level in walk:
+            found |= level.keys() & objects
+    return found
+
+
 @lru_cache(maxsize=1024)
 def _not_followed(kind: type) -> bool:
     return is_leaf(kind) or (kind is not KediPromise and of_kedi(kind.__module__))

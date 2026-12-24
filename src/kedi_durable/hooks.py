@@ -1297,11 +1297,15 @@ class DurableHook:
         did: list[dict[str, Any]] = []
         began: list[bindings.Replay] = []
 
+        def replays(record: Any, *began: bindings.Replay, late: bool = False) -> bindings.Replay:
+            own, there = run.preludes.own(), run.preludes.there
+            return bindings.Replay(python, record, own, *began, late=late, find=there)
+
         def begins() -> None:
             """The units that ended beside it know what it put into the preludes' values by the names
             that its record has for that."""
             bindings.settled_inputs(python)
-            began.append(bindings.Replay(python, run.recorded[unit.key], run.preludes.own()))
+            began.append(replays(run.recorded[unit.key]))
             told = [(name, item) for name, item in began[0].given if item is not GONE]
             run.preludes.has(unit.key, told)
 
@@ -1313,7 +1317,7 @@ class DurableHook:
             record = run.recorded.get(unit.key)
             if record is not None and record.payload is not None:
                 late = run.order.is_late(unit.key)
-                replay = bindings.Replay(python, record, run.preludes.own(), *began, late=late)
+                replay = replays(record, *began, late=late)
 
                 def again() -> None:
                     with self._writes.line(open_windows(), replay):
