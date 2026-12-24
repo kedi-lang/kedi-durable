@@ -85,6 +85,7 @@ class Order:
         self._starts: dict[str, list[str]] = {}
         self._here: set[str] = set()  # the units that run, or replay, now
         self._waiting: list[_Waiter] = []
+        self._late: set[str] = set()  # the lines that others went on without
         self._began: dict[str, int] = {}
         for key, unit in recorded.items():
             at, scope = place(key), self._comes_with(key)
@@ -152,6 +153,10 @@ class Order:
     def _over(self, key: str) -> float:
         record = self._recorded.get(key)
         return inf if record is None or record.status == "started" else record.seq
+
+    def is_late(self, line: str) -> bool:
+        """Whether units that come after the line went on without it."""
+        return line in self._late
 
     # A unit's turn ------------------------------------------------------------------------------
 
@@ -296,6 +301,7 @@ class Order:
                 return
             gone = [key for key in self._before(waiter) if key not in wait_too]
             labels = [self._recorded[key].label for key in gone[:1]]
+            self._late.update(gone)
             self._drop(gone)
         for label in labels:
             _warn(waiter.label, label)

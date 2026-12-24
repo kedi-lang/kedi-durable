@@ -581,9 +581,18 @@ class DurableHook:
         """Around a statement that evaluates a value and gives it to a binding."""
         return bindings.Statement(frames).running()
 
-    def assigned(self, owner: Any, name: str) -> None:
-        """Kedi assigned a binding of ``owner`` another value."""
-        bindings.assigned(owner, name)
+    def writes_back(self) -> None:
+        """The code of a line is over, and what it assigned goes into the bindings. That and the
+        line's record are one step for the units beside it (:mod:`~kedi_durable.steps`), so the
+        requests that the line did not wait for end first."""
+        run, unit = self._active(), current_unit()
+        if run is not None and unit is not None and unit.kind == "python":
+            run.end_requests(unit)
+            run.steps.begins(unit.key)
+
+    def assigned(self, owner: Any, name: str, previous: Any) -> None:
+        """Kedi assigned a binding of ``owner`` another value than ``previous``."""
+        bindings.assigned(owner, name, previous)
         for window in open_windows():
             window.assigned(owner, name)
 
@@ -1303,7 +1312,8 @@ class DurableHook:
             unit.code = Line(runtime, python.names(), names)
             record = run.recorded.get(unit.key)
             if record is not None and record.payload is not None:
-                replay = bindings.Replay(python, record, run.preludes.own(), *began)
+                late = run.order.is_late(unit.key)
+                replay = bindings.Replay(python, record, run.preludes.own(), *began, late=late)
 
                 def again() -> None:
                     with self._writes.line(open_windows(), replay):

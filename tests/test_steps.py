@@ -58,8 +58,9 @@ def test_the_record_of_another_unit_waits_for_a_short_line_too(
     at_it, recorded = Steps(), []
 
     def tool() -> None:
-        with at_it.step("tool:t"):
-            recorded.append("tool")
+        at_it.begins("tool:t")
+        recorded.append("tool")
+        at_it.ends("tool:t")
 
     assert not at_it.begins("python:a")
     with at_it.code("python:a"):

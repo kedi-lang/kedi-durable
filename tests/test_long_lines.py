@@ -6,11 +6,15 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from conftest import SRC
 from kedi.errors import KediExecutionError
+from kedi.lang.compiler import environment
+from kedi.lang.compiler.statement_compiler import StatementCompiler
 from test_programs import Script, durable, script
 
 __all__ = ["script"]
@@ -141,9 +145,15 @@ def test_what_a_line_puts_into_a_value_is_one_object_for_those_that_take_it(
 
 
 SHARED = """```
-import time
+import threading, time
 
 LOG = []
+MEET = threading.Barrier(4, timeout=30)
+
+def after_all(value):
+    \"\"\"The lines go on once all of them have begun, and have the value.\"\"\"
+    MEET.wait()
+    return value
 
 def slow(x, n=1):
     time.sleep(0.03 * n * int(x))
@@ -222,7 +232,20 @@ BINDINGS = {
     "an object of a class": ("Book()", "`held.add(x)`", "(held.rows, held.sums)"),
     "taken out again": (
         "[old]",
-        "`(slow(x), held.append(row)) if x < '3' else (slow(x), held.pop().update(by=x))`",
+        "`(after_all(held), slow(x, 3), held.append(row) if x < '3' else held.pop().update(by=x))`",
+        "held",
+    ),
+    "given another number": ("0", "[held] := `held + int(slow(x))`", "held"),
+    "given another number with =": ("0", "`held = held * 2 + int(slow(x))`", "held"),
+    "given a longer list": ("[]", "[held] := `held + [slow(x)]`", "held"),
+    "given a list that has the rows of the old one": (
+        "[[0]]",
+        "[held] := `(after_all(held), slow(x), held[0].append(x), [*held, row])[3]`",
+        "(held, len(held[0]))",
+    ),
+    "one gives it another list, the others append": (
+        "[]",
+        "[held] := `held + [slow(x)] if x == '2' else (held.append(slow(x)), held)[1]`",
         "held",
     ),
 }
@@ -256,6 +279,90 @@ def test_a_line_that_comes_later_has_what_they_left(
     first = run("whole")
     assert "[1, 5]" in first or "[1,5]" in first.replace(" ", ""), first
     assert run("whole") == first
+
+
+@pytest.mark.parametrize(
+    "line, where, binds",
+    [
+        ("[held] := `after_all(held) + [slow(x)]`", StatementCompiler, "_assign_value"),
+        ("`held = after_all(held) + [slow(x)]`", environment, "write_owned_value"),
+    ],
+    ids=["a statement's", "Python's"],
+)
+def test_the_value_of_a_line_is_in_its_binding_before_another_line_ends(
+    line: str,
+    where: Any,
+    binds: str,
+    tmp_path: Path,
+    script: Script,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kedi puts it there a moment after the line's code is over. Which line did that last is told
+    by the order of the records."""
+    bind = getattr(where, binds)
+
+    def slowly(*args: Any) -> None:
+        if ["1"] in args:
+            time.sleep(0.15)
+        bind(*args)
+
+    monkeypatch.setattr(where, binds, staticmethod(slowly))
+    program = tmp_path / "p.kedi"
+    asks = ASKS["the program"]
+    program.write_text(SHARED.format(held="[]", line=line, told="held", after="a", asks=asks))
+    run = durable(program, tmp_path, script)
+    first = run("whole")
+    assert len(first) == len('fig / ["4"]'), first  # the lines did overlap
+    assert run("whole") == first
+
+
+LEAVES_A_REQUEST = """```
+import threading, time
+OVER = threading.Event()
+```
+@save(x: str) -> str:
+  [f] << Name a fruit for <x>
+  = <x>
+@first(x: str) -> str:
+  > tool:
+      risk: read_only
+  `held = held + [(str(save(x)), OVER.set())[0]]`
+  = done <x>
+@second(x: str) -> str:
+  > tool:
+      risk: read_only
+  `(OVER.wait(5), time.sleep(0.1))[0]`
+  `held = held + [x]`
+  = done <x>
+[held: Any] = `[]`
+> approval: allow
+> use: first
+> use: second
+[a] << Call first(1) second(2)
+`a`
+[b] << Name a fruit, after <a>
+= <b> / <`held`>
+"""
+
+
+def test_the_requests_of_a_line_end_before_its_value_is_in_a_binding(
+    tmp_path: Path, script: Script, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nobody waits for the answer. A line that began with the value, and ended before that one's
+    record was made, would have begun with something else on a resume."""
+    calls = script.calls
+
+    def slowly(prompt: str, tools: Any) -> Any:
+        if prompt == "Name a fruit for 1":
+            time.sleep(0.4)
+        return calls(prompt, tools)
+
+    monkeypatch.setattr(script, "calls", slowly)
+    program = tmp_path / "p.kedi"
+    program.write_text(LEAVES_A_REQUEST)
+    run = durable(program, tmp_path, script)
+    first = run("whole")
+    assert run("whole") == first == 'fig / ["1"]'
 
 
 INSIDE = """```
@@ -294,10 +401,36 @@ adapter = PydanticAdapter(FunctionModel(Script()), name="scripted")
 app._build_runtime_adapter = lambda *_, **__: adapter
 print(kedi_durable.run(sys.argv[1], run_id="r", journal=sys.argv[2], mode="agent").result)
 """
+IN_TURN = """import os
+from pathlib import Path
+CUT, ENDED = os.environ.get("CUT"), Path(os.environ["ENDED"])
+
+def in_turn(x):
+    \"\"\"The lines end one after another. The process dies in the third, once the records of the
+    others are on the disk.\"\"\"
+    turn = "1234"[:int(x) - 1]
+    while ENDED.read_text() != turn:
+        time.sleep(0.01)
+    if x == "3" and CUT:
+        time.sleep(0.3)
+        os._exit(9)
+    return x
+
+def ended(x):
+    ENDED.write_text(ENDED.read_text() + x)
+"""
 LINES_THAT_ARE_CUT = {
-    "had changed it": ("(held.append(x), slow(x), cut(x))", "would have it twice"),
-    "had not come to it": ("(slow(x), cut(x), held.append(x))", "would have it twice"),
-    "do not have it": ("(slow(x), cut(x))", "fig / []"),
+    "had changed it": ("`(after_all(held).append(x), in_turn(x))[0]`", "would have it twice"),
+    "had not come to it": (
+        "`(after_all(x), in_turn(x), held.append(x))[0]`",
+        "would have it twice",
+    ),
+    "do not have it": ("`in_turn(x)`", "fig / []"),
+    "give the binding another list": (
+        "[held] := `after_all(held) + [int(in_turn(x))]`",
+        "fig / [2,4]",
+    ),
+    "give it another list with =": ("`held = after_all(held) + [int(in_turn(x))]`", "fig / [2,4]"),
 }
 
 
@@ -307,19 +440,21 @@ def test_the_run_is_cut_in_a_line_beside_one_that_ended(
 ) -> None:
     """The other line's record has what the binding held then, and the line that was cut runs again.
     Whether it had come to the value cannot be told, so the resume stops, and nothing is there
-    twice."""
-    program = tmp_path / "p.kedi"
-    cut = (
-        "def cut(x):\n    if x == '3' and os.environ.get('CUT'):\n"
-        "        time.sleep(0.02)\n        os._exit(9)\n    return x\n"
-    )
-    text = SHARED.format(
-        held="[]", line=f"`{line}[0]`", after="a", told="held", asks=ASKS["the program"]
-    )
-    program.write_text(text.replace("import time\n", f"import os\nimport time\n{cut}", 1))
+    twice. A line that gives the binding another value begins with the value that it had then."""
+    program, ended = tmp_path / "p.kedi", tmp_path / "ended"
+    ended.touch()
+    line += "\n  `ended(x)`"
+    text = SHARED.format(held="[]", line=line, after="a", told="held", asks=ASKS["the program"])
+    for old, new in (
+        ("import threading, time\n", f"import threading, time\n{IN_TURN}"),
+        ("Barrier(4,", "Barrier(4 if CUT else 2,"),
+    ):
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    program.write_text(text)
     paths = [str(SRC), str(Path(__file__).parent), os.environ.get("PYTHONPATH", "")]
     command = [sys.executable, "-c", CUT, str(program), str(tmp_path / "journal.sqlite")]
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, paths))}
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, paths)), "ENDED": str(ended)}
 
     def start(**more: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(

@@ -106,8 +106,8 @@ class Line:
         """The line's code assigns these, and Kedi tells of each."""
         with watch.running():
             for name, value in values.items():
-                self.held[name] = value
-                bindings.assigned(self.held, name)
+                previous, self.held[name] = self.held.get(name), value
+                bindings.assigned(self.held, name, previous)
 
     def rebind(self, rebound: dict[str, Any], changed: dict[str, Any]) -> None:
         self.held.update({**rebound, **changed})
@@ -118,12 +118,12 @@ def recorded(answer: Answer) -> RecordedUnit:
     return RecordedUnit("python", "done", "d", data, "a line", 7)
 
 
-def replayed(line: Line, record: RecordedUnit) -> Any:
+def replayed(line: Line, record: RecordedUnit, **told: Any) -> Any:
     def stop(error: Exception) -> Exception:
         return error
 
     run: Any = SimpleNamespace(stop=stop, preludes=None)
-    replay = bindings.Replay(line, record)
+    replay = bindings.Replay(line, record, **told)
     replay.check(run, "a line")
     return replay.apply(run, "a line")["result"]
 
@@ -163,6 +163,30 @@ def test_what_runs_beside_a_line_can_assign_and_declare_bindings() -> None:
     again = Line({"mine": 0, "inner": 0, "theirs": 5}, "mine")
     replayed(again, record)
     assert again.held == {"mine": 1, "inner": 1, "theirs": 5}
+
+
+def test_a_line_ends_after_another_one_gave_its_bindings_other_values() -> None:
+    """On a resume too. What it began with is told where it began, and what it had changed of that
+    changes again, in no binding any more. If units went on without it, it can take the place of
+    what those did."""
+    line = Line({"n": 0, "rows": [1], "more": [1]}, "n", "rows", "more")
+    watch, rows = bindings.Watch(line), line.held["rows"]
+    line.held.update(n=5, rows=[2], more=[2])
+    rows.append("mine")
+    line.assign(watch, n=1, more=[1, "mine"])
+    record = recorded(watch.record("a line", None))
+    for late in (False, True):
+        again = Line({"n": 0, "rows": [1], "more": [1]}, "n", "rows", "more")
+        rows = again.held["rows"]
+        began = bindings.Replay(again, record)
+        again.held.update(n=5, rows=[2], more=[2])
+        if late:
+            with pytest.raises(Divergence, match="is not in the state it"):
+                replayed(again, record, began=began, late=True)
+        else:
+            replayed(again, record, began=began)
+            assert again.held == {"n": 1, "rows": [2], "more": [1, "mine"]}
+            assert rows == [1, "mine"]
 
 
 def test_every_object_that_a_line_changes_stays_the_object_it_is() -> None:
@@ -358,8 +382,8 @@ def test_an_assignment_replayed_over_another_value_stops_the_run(tmp_path: Any) 
 
         def assign() -> None:
             for name, value in {"n": 1, "out": ["a", "b"]}.items():
-                bindings[name] = value
-                assigned(bindings, name)
+                previous, bindings[name] = bindings[name], value
+                assigned(bindings, name, previous)
 
         hook.python(FakePython(bindings, "n = n + 1; out = out + ['b']", first), assign)
         first.ended()

@@ -260,7 +260,8 @@ refused, so use a new journal file.
     line that calls a procedure under it, the line records the value when it ends. A lock that no
     running unit accounts for stops the run.
   - A program that runs inside another (one the prelude compiled and a line runs) and changes a
-    value of its own prelude stops the run.
+    value of its own prelude stops the run, in the first attempt too. So does one in which calls
+    made at the same time change what one of its bindings holds.
 - **How units are named:** by the Kedi statement that made them (its call path in the source,
   through imported modules too), and by the loop iteration they ran in, so two statements that
   send the same request keep their own answers, and iterations in flight at once keep theirs.
@@ -416,8 +417,9 @@ Known gaps:
 - **Python at the same time:** two calls of a tool that is a Kedi procedure, made by one model
   response, run together, and so do two requests that do not need each other. A resume does what
   their Python did in the order that it began and ended in, so a list that all of them append to,
-  a prelude's or a binding's, has the same rows, and they are the same objects. It stops with
-  `Divergence` where that is not enough:
+  a prelude's or a binding's, has the same rows, and they are the same objects. A binding that
+  several of them give a value holds what the last one gave it. It stops with `Divergence` where
+  that is not enough:
   - Work that was cut while another call of the same answer went on to its end. The other's record
     holds the value as it was then, with what the cut one had done to it, or nothing of that yet:
     it does not say which. The cut one runs again, and the value could have its part twice.
@@ -425,7 +427,9 @@ Known gaps:
   - A line that failed after it had changed a value, which another line changed later. It runs
     again, and unless it does the same again, the later line's work does not fit any more.
   - An object that a line or a tool put into a value, that another one took out of it, and that
-    the first one then went on to change.
+    the first one then went on to change. The other one's record has the object as it took it. A
+    resume stops when a later request or a recorded value shows the difference. *Not found:* one
+    that only the program's result shows.
 - **An object in two places** is one object after a resume, or the run stops:
   - An approval or a hook's handler, or a tool, that puts what a binding holds into a prelude value
     stops the first attempt. A Python line of the program can do it.

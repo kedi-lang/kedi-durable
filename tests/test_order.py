@@ -329,6 +329,7 @@ def test_a_unit_goes_on_without_a_line_that_stays_away(
     assert capsys.readouterr().err == ""
     order.ended("python:d")
     assert not order.comes(unit("python:a"))  # it may still come
+    assert order.is_late("python:a") and not order.is_late("python:b")
 
 
 def test_a_unit_waits_as_long_as_there_is_work(monkeypatch: pytest.MonkeyPatch) -> None:

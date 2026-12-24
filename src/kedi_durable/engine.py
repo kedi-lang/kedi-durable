@@ -664,8 +664,12 @@ class DurableRun:
     ) -> Future[None]:
         if status == "started" or unit.kind in ("model", "wait"):
             return self._write(unit, status, payload)
-        with self.steps.step(unit.key):  # its record holds no part of a short line beside it
+        self.steps.begins(unit.key)  # its record holds no part of a short line beside it
+        try:
             return self._write(unit, status, payload)
+        finally:
+            if unit.kind != "python":  # the value of a line is not in its binding yet
+                self.steps.ends(unit.key)
 
     def _write(self, unit: Unit, status: str, payload: str | bytes | Answer | None) -> Future[None]:
         with self.preludes.lock:  # what the unit did to the values, and its place in the order
@@ -822,9 +826,9 @@ class DurableRun:
         try:
             value = code()
         except Exception:
-            self._end_requests(unit)
+            self.end_requests(unit)
             raise
-        self._end_requests(unit)
+        self.end_requests(unit)
         return value
 
     async def awhole(self, unit: Unit, code: Callable[[], Awaitable[Any]]) -> Any:
@@ -836,7 +840,7 @@ class DurableRun:
         await self._aend_requests(unit)
         return value
 
-    def _end_requests(self, unit: Unit) -> None:
+    def end_requests(self, unit: Unit) -> None:
         for request in unit.requests:  # there can be more of them by then
             with self._ends(unit, request), suppress(CancelledError):
                 request.exception()
@@ -1016,11 +1020,15 @@ class DurableRun:
             failed = False
             return payload
         finally:
-            self.steps.ends(unit.key)
             self.preludes.ends(unit.key)
             self.order.leaves(unit.key)
-            unit.ended(partial(self.order.ended, unit.key))
+            unit.ended(partial(self._is_over, unit.key))
             self._settled(unit, failed=failed)
+
+    def _is_over(self, key: str) -> None:
+        """The unit ended, and what its value is for has it: a statement gives it to a binding."""
+        self.steps.ends(key)
+        self.order.ended(key)
 
 
 def _wait_of(call: Unit) -> str:

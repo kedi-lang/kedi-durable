@@ -7,8 +7,10 @@ run, and the record of the one that ends first holds a part of what the other on
 So while a line is looked at, runs for a moment, and is recorded, the units beside it wait with
 their own looks and records: a short line and its record are one step for them. A long one (a slow
 call in the line) runs beside others, as it does in a plain run. It costs a unit that comes in its
-first moment that moment, and it waits for the short ones again when it ends. What runs inside a
-line does not wait for that line, which goes on when it has ended.
+first moment that moment, and it waits for the short ones again when it ends. The values that a line
+gives to bindings get there in the step that its record is made in, so the order of the records
+tells which one came last. What runs inside a line does not wait for that line, which goes on when
+it has ended.
 
 Every wait ends by itself, so it may also be on an event loop: a line's code counts for that moment
 only, and a look or a record (one can wait for an answer that a line put into a value) for a few
@@ -52,14 +54,6 @@ class Steps:
         with self._changed:
             if self._until.pop(unit, None) is not None:
                 self._changed.notify_all()
-
-    @contextmanager
-    def step(self, unit: str) -> Iterator[None]:
-        self.begins(unit)
-        try:
-            yield
-        finally:
-            self.ends(unit)
 
     @contextmanager
     def code(self, line: str) -> Iterator[None]:
