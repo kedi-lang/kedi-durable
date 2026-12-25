@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import os
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -13,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from kedi_durable import locks
 from kedi_durable.store import SCHEMA_VERSION, Journal, JournalError, RecordedUnit, RunInUse
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -172,6 +175,58 @@ def test_a_run_goes_on_in_one_journal_at_a_time(tmp_path: Path) -> None:
         first.release_run("r", status="failed", error="no answer")
         _claim(second)
     assert [*(tmp_path / "j.sqlite-locks").iterdir()] == []
+
+
+def test_a_forked_process_does_not_keep_the_run_of_one_that_died(tmp_path: Path) -> None:
+    """A worker of ``multiprocessing`` can live on after a crash of the process that made it."""
+    path = tmp_path / "j.sqlite"
+    script = textwrap.dedent(
+        f"""
+        import os, time
+        from kedi_durable.store import Journal
+        journal = Journal({str(path)!r})
+        journal.claim_run("r", program="p", files="{{}}", identity="{{}}", policy="rerun")
+        if worker := os.fork():
+            print(worker, flush=True)
+            os._exit(17)
+        os.close(1)
+        time.sleep(30)
+        """
+    )
+    environment = {**os.environ, "PYTHONPATH": str(SRC)}
+    died = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", script], env=environment, stdout=subprocess.PIPE
+    )
+    worker = int(died.stdout)
+    try:
+        assert died.returncode == 17
+        os.kill(worker, 0)  # it lives
+        with Journal(path, fullfsync=False) as journal:
+            assert [journal.state(run) for run in journal.runs()] == ["stopped"]
+            _claim(journal)
+    finally:
+        os.kill(worker, signal.SIGKILL)
+
+
+def test_a_lock_whose_file_was_just_removed_is_no_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The one before gives the run back between the opening of the file and its lock."""
+    path = tmp_path / "r.lock"
+    first = locks.take(path)
+    assert first is not None and locks.take(path) is None
+    flock, waiting = fcntl.flock, [first]
+
+    def slowly(lock: int, how: int) -> None:
+        if waiting:
+            locks.give_back(path, waiting.pop())
+        flock(lock, how)
+
+    monkeypatch.setattr(fcntl, "flock", slowly)
+    second = locks.take(path)
+    assert second is not None and path.exists() and locks.take(path) is None
+    locks.give_back(path, second)
+    assert not path.exists()
 
 
 def test_a_journal_is_not_usable_after_a_fork(tmp_path: Path) -> None:

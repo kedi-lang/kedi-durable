@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from filelock import FileLock, Timeout
+from . import locks
 
 SCHEMA_VERSION = 19
 
@@ -148,7 +148,7 @@ class Journal:
         for suffix in ("", "-wal", "-shm"):  # SQLite gives the two it makes the journal's mode
             owner_only(self.path.with_name(self.path.name + suffix), 0o600)
         self._pid = os.getpid()
-        self._held: dict[str, FileLock] = {}  # the runs that go on in this process
+        self._held: dict[str, int] = {}  # the locks of the runs that go on in this process
         self._queue: queue.SimpleQueue[Any] = queue.SimpleQueue()
         self._closed = False
         ready: Future[None] = Future()
@@ -260,7 +260,7 @@ class Journal:
         self._queue.put(_STOP)
         self._thread.join()
         for run_id in [*self._held]:
-            _let_go(self._held.pop(run_id))
+            self._let_go(run_id)
 
     def __enter__(self) -> Journal:
         return self
@@ -285,13 +285,16 @@ class Journal:
         Returns the run as it was before this call (None for a new run) and its recorded units.
         Raises :class:`RunInUse` when the run goes on somewhere else.
         """
-        if run_id not in self._held:
-            lock = self._lock(run_id)
-            try:
-                lock.acquire(timeout=0.2)  # one that asks for its state holds it for a moment
-            except Timeout:
-                raise RunInUse(self._in_use(run_id)) from None
-            self._held[run_id] = lock
+        for _ in range(10):
+            if run_id in self._held:
+                break
+            lock = locks.take(self._lock_of(run_id))
+            if lock is not None:
+                self._held[run_id] = lock
+            else:
+                time.sleep(0.02)  # one that asks for the run's state holds it for a moment
+        else:
+            raise RunInUse(self._in_use(run_id))
         pid, host, now = os.getpid(), socket.gethostname(), time.time()
 
         def op(db: sqlite3.Connection) -> tuple[RunInfo | None, dict[str, RecordedUnit]]:
@@ -324,13 +327,13 @@ class Journal:
 
         return self.submit(op).result()
 
-    def _lock(self, run_id: str) -> FileLock:
-        """What the process that a run goes on in holds. The system takes it back when that process
-        ends, in whatever way. (Its number can be another one's by then, and a machine can have
-        another name: a container that was made again, a laptop on another network.)"""
+    def _lock_of(self, run_id: str) -> Path:
         folder = self.path.with_name(f"{self.path.name}-locks")
         folder.mkdir(mode=0o700, exist_ok=True)
-        return FileLock(folder / f"{file_name(run_id)}.lock", mode=0o600, thread_local=False)
+        return folder / f"{file_name(run_id)}.lock"
+
+    def _let_go(self, run_id: str) -> None:
+        locks.give_back(self._lock_of(run_id), self._held.pop(run_id))
 
     def _in_use(self, run_id: str) -> str:
         run = next((run for run in self.runs() if run.run_id == run_id), None)
@@ -343,12 +346,10 @@ class Journal:
         """``run.status``, or "stopped" for a run whose process died."""
         if run.status != "running" or run.run_id in self._held:
             return run.status
-        lock = self._lock(run.run_id)
-        try:
-            lock.acquire(timeout=0)
-        except Timeout:
+        lock = locks.take(self._lock_of(run.run_id))
+        if lock is None:
             return "running"
-        _let_go(lock)
+        locks.give_back(self._lock_of(run.run_id), lock)
         return "stopped"
 
     def release_run(
@@ -366,7 +367,7 @@ class Journal:
 
         self.submit(op).result()
         if run_id in self._held:
-            _let_go(self._held.pop(run_id))
+            self._let_go(run_id)
 
     def update_files(self, run_id: str, *, files: str, edited: int) -> Future[None]:
         def op(db: sqlite3.Connection) -> None:
@@ -477,11 +478,3 @@ def _units(db: sqlite3.Connection, run_id: str) -> dict[str, RecordedUnit]:
             (run_id,),
         )
     }
-
-
-def _let_go(lock: FileLock) -> None:
-    """The file goes too, while the lock is held: one that waits for it sees that, and makes a new
-    one."""
-    with suppress(OSError):
-        os.unlink(lock.lock_file)
-    lock.release()

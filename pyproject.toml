@@ -18,7 +18,6 @@ authors = [
     {email = "yigit@neurograph.net"},
 ]
 dependencies = [
-    "filelock>=4.2,<5",
     "kedi>=0.2.5,<0.3",
 ]
 
