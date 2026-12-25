@@ -312,7 +312,7 @@ class _Walk:
             return [None if ident in stops else self._seen[ident] for ident in objects]
         kinds = set(map(type, objects.values()))
         if len(kinds) == 1 and not stops:
-            return self._take_all(*kinds, [*objects.values()])
+            return self._take_all(kinds.pop(), [*objects.values()])
         of_kind: dict[type, list[int]] = {kind: [] for kind in kinds}
         for ident, item in objects.items():
             of_kind[type(item)].append(ident)

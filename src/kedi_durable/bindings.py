@@ -112,7 +112,7 @@ def _goes_on() -> None:
         statement._is_told()
 
 
-def assigned(owner: Mapping[str, Any], name: str, previous: Any) -> None:
+def assigned(owner: dict[str, Any], name: str, previous: Any) -> None:
     """A binding of ``owner`` was assigned a value in place of ``previous``, by the line that runs
     here, if one does."""
     line = _running.get()
@@ -156,7 +156,7 @@ class _LineAnswer(Answer):
     ``adopted``: see :meth:`adopts`. ``stops``: see :meth:`stops_at`, which looks at what was
     ``held`` again."""
 
-    looks: Mapping[str, Look] = field(default_factory=dict)
+    looks: dict[str, Look] = field(default_factory=dict)
     others: Mapping[int, str] = field(default_factory=dict)
     after: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     assigned: Mapping[str, str] = field(default_factory=dict)
@@ -246,8 +246,8 @@ class _LineAnswer(Answer):
         )
         used = {name[1] for name, _ in theirs.values() if _is_given(name, record)}
         used |= {place for _, place, _ in kept}
-        called = codec.in_runs(name for name, _, _ in kept)
-        where = codec.in_runs((0, *where) for _, *where in kept)
+        called = codec.in_runs(each[0] for each in kept)
+        where = codec.in_runs((0, place, number) for _, place, number in kept)
         return pickle.dumps((self._expected(used), (called, where), done))
 
     def _expected(self, used: Set[Any]) -> _Expected:
@@ -440,7 +440,7 @@ class Watch:
         """Whether the line was given one of these objects (by their ids)."""
         return not self.ids.isdisjoint(objects)
 
-    def assigns(self, owner: Mapping[str, Any], name: str, previous: Any) -> None:
+    def assigns(self, owner: dict[str, Any], name: str, previous: Any) -> None:
         """The line, or code that it called, gave a binding of ``owner`` another value."""
         given = self._given.setdefault(name, {})
         before = given.get(id(owner)) or _Given(owner, self._before.get(name), False)
@@ -630,7 +630,7 @@ class Replay:
         self._inside: dict[str, dict[Any, list[Any]]] = {}  # the objects of each, by numbers
         self.given: tuple[tuple[Reference, Any], ...] = ()
         # A binding that does not hold what it held when the line ran:
-        self._strayed = self._changed_since(began) if self._began else self._differs()
+        self._strayed = self._changed_since(self._began) if self._began else self._differs()
         if self._strayed is None:
             names, places = map(codec.from_runs, kept)
             self.given = tuple((n, self._object(*at)) for n, (_, *at) in zip(names, places))

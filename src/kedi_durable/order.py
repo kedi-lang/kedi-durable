@@ -86,7 +86,7 @@ class Order:
         self._here: set[str] = set()  # the units that run, or replay, now
         self._waiting: list[_Waiter] = []
         self._late: set[str] = set()  # the lines that others went on without
-        self._began: dict[str, int] = {}
+        self._began: dict[str, float] = {}
         for key, unit in recorded.items():
             at, scope = place(key), self._comes_with(key)
             for outer in (key, *around(key)):
@@ -140,7 +140,7 @@ class Order:
     def _apart(self, key: str, other: str) -> bool:
         """Whether the two are in calls of a turn that was cut, and those did not run at the same
         time."""
-        outer = ""
+        outer = one = two = ""
         for one, two in zip((*around(key), key), (*around(other), other), strict=False):
             if one != two:
                 break

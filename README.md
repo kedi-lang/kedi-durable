@@ -65,7 +65,7 @@ outcome = kedi_durable.run("report.kedi", run_id="report-2026-12-20", args={"cit
 print(outcome.result)
 ```
 
-The journal is one SQLite file. Its schema is version 19: a journal an older kedi-durable wrote is
+The journal is one SQLite file. Its schema is version 20: a journal an older kedi-durable wrote is
 refused, so use a new journal file.
 
 ## What is recorded
@@ -131,7 +131,8 @@ refused, so use a new journal file.
   - Refused: a turn with code mode, with output fields its tools submit, or with live input.
 - **ACP agents:** each prompt to an ACP agent is a unit, as a whole. A finished one replays without
   the agent. One the run died in meets the `interrupted_tools` policy: what the agent did with it is
-  unknown. One that fails with an error leaves no record: a resume sends it again, without asking.
+  unknown. One that fails with an error has no recorded answer: a resume sends it again,
+  without asking.
 - **A2A agents:** each message to an A2A agent is a unit, as a whole. A finished one replays without
   the agent, and the conversation's next message goes on the context it came back with.
   - The agent works on a message as a task, which goes on when Kedi dies. The journal holds the

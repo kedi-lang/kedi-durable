@@ -15,7 +15,7 @@ class GoesBack(Divergence):
     """The records from ``record`` on do not fit a line that runs again: a lenient run drops them
     and starts over, so that what they told runs again too."""
 
-    def __init__(self, message: str, record: int | None) -> None:
+    def __init__(self, message: str, record: int) -> None:
         super().__init__(message)
         self.record = record
 

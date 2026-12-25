@@ -451,7 +451,7 @@ _ITEMS = "its items"
 """The attributes of a dict that is its own ``__dict__``."""
 
 
-def container_parts(obj: Any, items: Iterable[Any] | None = None) -> tuple[Any, ...]:
+def container_parts(obj: Any, items: Any = None) -> tuple[Any, ...]:
     """What the container was made with, its attributes, and then the items (those of a dict: a key,
     its value, a key...). ``items``: these, in another order. A frozenset is told as a class that
     makes its objects itself."""
@@ -497,9 +497,9 @@ def _reduced(obj: Any) -> tuple[Any, ...]:
     """What pickle writes: what makes the object, from what, its state, its items, its pairs, and
     what gives it the state."""
     check_locks(obj)
-    found = _made_error(obj) or _reduce(obj)
+    found: Any = _made_error(obj) or _reduce(obj)
     if isinstance(found, str):  # its module holds it by that name
-        found = _by_name, (pickle.whichmodule(obj, found), found)
+        found = _by_name, (pickle.whichmodule(obj, found), found)  # pyright: ignore
         if _by_name(*found[1]) is not obj:
             raise pickle.PicklingError(f"{obj!r} is not what its module has by that name")
     make, args, state, items, pairs, gives = (*found, None, None, None, None)[:6]
@@ -555,8 +555,8 @@ def comes_in_parts(kind: type) -> bool:
 
 def made_empty(kind: type) -> Any:
     """A new object of a class that :func:`comes_in_parts`."""
-    base = container(kind)
-    return (kind if base is None else base).__new__(kind)
+    base: Any = container(kind) or kind
+    return base.__new__(kind)
 
 
 def build(obj: Any, state: Any, items: Any, pairs: Any, gives: Any) -> None:

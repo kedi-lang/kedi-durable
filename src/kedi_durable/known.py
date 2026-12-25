@@ -134,7 +134,7 @@ class Known:
 
     # The objects as they are --------------------------------------------------------------------
 
-    def begin(self, values: Mapping[Name, Any]) -> None:
+    def begin(self, values: dict[Name, Any]) -> None:
         """The preludes made these values. (What is inside them: see :meth:`made`.)"""
         self._made.update(values)
         for name, value in values.items():
@@ -365,7 +365,7 @@ class Known:
         get. Also: what the values lost now, and the new names."""
         now = self._lost(looks)
         lost = self._look_at_lost([*now, *later], looks)
-        apart = [
+        apart: list[tuple[Name, Any, Look]] = [
             (name, name, looks[name] if looks[name].written else self._apart(name, value))
             for name, value in values.items()
             if value is not GONE

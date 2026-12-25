@@ -150,7 +150,7 @@ class Window:
                 return False
             # Such a class can make what it writes anew every time.
             marks = {look(each, value.runtime).mark for each in (one, other)}
-            return len(marks) == 1 and isinstance(*marks, bytes)
+            return len(marks) == 1 and isinstance(marks.pop(), bytes)
 
         state, covered = was, float(self._opened)
         for change in self._changes(item, self._opening, closed):

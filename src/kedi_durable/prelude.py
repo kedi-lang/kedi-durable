@@ -448,7 +448,7 @@ class Preludes:
         around = self._around(key)
         if not around:
             return {}
-        looks = self._changes(reached.intersection(set().union(*around.values())))
+        looks = self._changes(set(reached) & set().union(*around.values()))
         # An interrupted turn goes on, and does not do again what its steps did.
         again = not any(outer.startswith("turn:") for outer in around)
         return {
@@ -764,12 +764,12 @@ class Preludes:
             for name, did in said.items()
         }
         names = {**fresh, **self._known.names}
-        begun = {
+        made = {
             name: (it.mark, {number: names[ident][0] for ident, (number, _) in it.fresh.items()})
             for name, it in begun.items()
             if it.fresh
         }
-        return pickle.dumps((place, whole, dumped, begun)), {**fresh, **new}
+        return pickle.dumps((place, whole, dumped, made)), {**fresh, **new}
 
     def recorded(self, key: str, seq: int) -> None:
         """The record of what the unit left is the ``seq``-th."""

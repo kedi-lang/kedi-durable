@@ -272,8 +272,8 @@ class DurableRun:
         slot = (kind, site)
         with self._lock:
             repeated = bool(self._in_flight.get(slot))
+            n = self._occurrences.get(slot, 0)
             if not repeated:
-                n = self._occurrences.get(slot, 0)
                 self._occurrences[slot] = n + 1
                 self._in_flight[slot] = 1
         if repeated:
@@ -438,7 +438,7 @@ class DurableRun:
         again = self._ended_since(record)
         if _in_a_turn(again):
             message += ". No run goes back past a harness's turn, which keeps what it did"
-        if not again or _in_a_turn(again):
+        if record is None or not again or _in_a_turn(again):
             raise self.stop(Divergence(message))
         if self.divergence == "lenient":
             raise self.stop(GoesBack(message, record))
@@ -775,7 +775,7 @@ class DurableRun:
         return future
 
     def _failed(
-        self, unit: Unit, error: Exception, failure: Callable[[Exception], bytes | None] | None
+        self, unit: Unit, error: Exception, failure: Callable[[Exception], Any] | None
     ) -> Future[None]:
         """A unit raised. Its record holds the failure when the caller gives one, and what the unit
         did to the values of the preludes. Without a failure it answers for nothing, nor do the
@@ -946,7 +946,7 @@ class DurableRun:
         unit: Unit,
         call: Callable[[], Awaitable[Any]],
         *,
-        failure: Callable[[Exception], bytes | None] | None = None,
+        failure: Callable[[Exception], Any] | None = None,
         waits: tuple[type[Exception], ...] = (),
         goes_on: Callable[[], bool] = lambda: False,
     ) -> Any:
@@ -1026,7 +1026,7 @@ class DurableRun:
         unit: Unit,
         call: Callable[[], Any],
         *,
-        failure: Callable[[Exception], bytes | None] | None = None,
+        failure: Callable[[Exception], Any] | None = None,
     ) -> Any:
         failed = True
         try:

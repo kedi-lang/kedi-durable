@@ -46,9 +46,7 @@ class _Inventory:
 class Inventories:
     """The artifact inventories of one durable run (``DurableRun.artifacts``)."""
 
-    def __init__(
-        self, root: Path, rows: list[tuple[str, str]], lifetime: str | float = "default"
-    ) -> None:
+    def __init__(self, root: Path, rows: list[tuple[str, str]], lifetime: Any = "default") -> None:
         self.root = root
         self.lifetime = lifetime  # "default", "keep", or seconds after an artifact is made
         self._last = _fold(rows)

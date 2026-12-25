@@ -76,7 +76,8 @@ def attach() -> None:
 
     from .hooks import DurableHook
 
-    _durability._install(DurableHook(active_run))
+    # The names of some parameters differ from the protocol's; Kedi gives them by their places.
+    _durability._install(DurableHook(active_run))  # pyright: ignore[reportArgumentType]
 
 
 def detach() -> None:
