@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from math import inf
 from typing import Any, Protocol
@@ -31,7 +31,7 @@ class Write:
     found: Look | None
     began: float
     inside: tuple[Any, ...]  # the windows the line ran in, whose own change this is
-    left: Look | None = None
+    left: Look | None = None  # None: it runs
     out: Mapping[int, Any] = field(default_factory=dict)  # what was in it, and is not by the end
     ended: float = inf
 
@@ -112,19 +112,18 @@ class Writes:
         if not self._windows:
             self._writes = [write for write in self._writes if write.ended == inf]
 
-    def of(self, ident: int, since: float, until: float) -> list[Write]:
-        """The writes between two moments, or in part of that time, of values with an object in
-        them, by its id."""
+    def between(self, since: float, until: float) -> list[Write]:
+        """The writes between two moments, or in part of that time."""
         with self._lock:
-            found = [
-                write
-                for write in self._writes
-                if write.ended > since and write.began < until and write.has(ident)
-            ]
+            found = [each for each in self._writes if each.ended > since and each.began < until]
         return sorted(found, key=lambda write: write.began)
 
 
 def _taken_out(found: Look, left: Look) -> dict[int, Any]:
     """The own contents of the objects that are in the first look at a value only, as they are."""
-    gone = [found.met[ident][1] for ident in found.met.keys() - found.stops - left.met.keys()]
-    return {id(item): taker(type(item))(item) for item in gone}
+    out: dict[int, Any] = {}
+    for ident in found.met.keys() - found.stops - left.met.keys():
+        item = found.met[ident][1]
+        with suppress(Exception):  # it cannot be written any more: the line's record will tell
+            out[ident] = taker(type(item))(item)
+    return out

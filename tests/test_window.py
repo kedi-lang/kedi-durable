@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from typing import Any
 
+import pytest
 from kedi.promise import KediPromise
 
 from kedi_durable import codec, contents
@@ -146,6 +148,40 @@ def test_a_part_of_a_value_that_a_prelude_holds_for_a_while() -> None:
     assert window.changed() == []
     row["window"] = 1
     assert window.changed() == ["rows"]
+
+
+class Closes:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def __getstate__(self) -> dict[str, Any]:
+        if self.closed:
+            raise TypeError("closed")
+        return {"closed": False}
+
+
+@pytest.mark.parametrize("change", ["a lock", "a closed row"])
+def test_a_value_that_cannot_be_written_any_more(change: str) -> None:
+    def spoil() -> None:
+        if change == "a lock":
+            rows.append(threading.Lock())
+        else:
+            row.closed = True
+
+    program, row = Program(), Closes()
+    rows = program.scope["rows"] = [row, {"n": 1}]
+    window = program.window()
+    spoil()
+    assert window.changed() == ["rows"]
+
+    program, row = Program(), Closes()
+    rows = program.scope["rows"] = [row, {"n": 1}]
+    window = program.window()
+    with program.writes.line((), Values(rows)):
+        spoil()
+        assert window.changed() == []
+        rows.remove(row)
+    assert window.changed() == []
 
 
 class Counted:

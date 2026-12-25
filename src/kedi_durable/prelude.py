@@ -941,10 +941,6 @@ class Preludes:
         if not due:
             return
         self._look()
-        for name, state in due.items():
-            for other in self._running:  # one that ended before, and has done nothing yet this time
-                if name in self._changed_before.get(other, ()) and self._ended[other] < state.order:
-                    self._has_twice(name, other, [state.unit])
         beside, tops = self._beside(key), self._tops()
         for name in due:
             held = self._as_held(name)
@@ -959,6 +955,11 @@ class Preludes:
                     "lost",
                     self._first_of([due[name].unit]),
                 )
+            else:
+                for other in self._running:  # one that ended before has done nothing yet this time
+                    ran = name in self._changed_before.get(other, ())
+                    if ran and self._ended[other] < due[name].order:
+                        self._has_twice(name, other, [due[name].unit])
         try:
             self._give(due)
         except Unrecordable as error:

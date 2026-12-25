@@ -489,9 +489,9 @@ class Watch:
         """What the line did to the bindings, and what it returned: the bindings it ``rebound`` to
         another object, and the objects it changed in place. What lines inside it (Python in a
         procedure it called) did is there too."""
-        (rebound, moved), changed = self._assignments(), self._changed()
-        value = {"rebound": rebound, "result": result, **more}
         with codec.unrecordable(what):
+            (rebound, moved), changed = self._assignments(), self._changed()
+            value = {"rebound": rebound, "result": result, **more}
             codec.settle([value, *changed])
         return _LineAnswer(
             value,

@@ -3,8 +3,16 @@ does not hold the change, so the run stops rather than lose it on a resume."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from conftest import Harness
+from kedi.errors import KediExecutionError
+from test_programs import Script, script
+
+import kedi_durable
+
+__all__ = ["script"]
 
 ADAPTERS = ["pydantic", "langchain"]
 
@@ -97,3 +105,43 @@ def test_a_program_that_catches_what_stops_the_run_does_not_go_on(
     for phase in ("run", "resume", "again"):
         stopped = harness.run("pydantic", "text", PHASE=phase, MODE="direct", PROGRAM=program)
         assert "Unrecordable" in stopped.outcome.get("error", ""), stopped.outcome
+
+
+SPOILS = """```
+class Row:
+    closed = False
+    def __getstate__(self):
+        if self.closed:
+            raise TypeError("closed")
+        return {}
+    def close(self, x: str = "") -> str:
+        '''Close it.'''
+        self.closed = True
+        return x
+```
+[rows: Any] = `[Row()]`
+[close: Callable] = `rows[0].close`
+LINE
+> approval: allow
+> use: close
+[a] << Call close(1)
+= <a>
+"""
+
+
+@pytest.mark.parametrize(
+    "line, says",
+    [
+        ("`rows[0].close()`", r"Python at line \d+ .*a durable run cannot record \(closed\)"),
+        ("`rows.pop().close()`", r"Python at line \d+ .*a durable run cannot record \(closed\)"),
+        ("`len(rows)`", "'close' and the program's 'rows' changed while tool close"),
+    ],
+    ids=["a line", "a line that takes it out", "a tool"],
+)
+def test_a_value_that_cannot_be_written_any_more_stops_the_run(
+    line: str, says: str, tmp_path: Path, script: Script
+) -> None:
+    program = tmp_path / "p.kedi"
+    program.write_text(SPOILS.replace("LINE", line))
+    with pytest.raises(KediExecutionError, match=says):
+        kedi_durable.run(program, run_id="r", journal=tmp_path / "journal.sqlite", mode="agent")

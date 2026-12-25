@@ -15,6 +15,7 @@ from kedi_durable.errors import Divergence
 from kedi_durable.known import Answer
 from kedi_durable.prelude import Preludes
 from kedi_durable.store import RecordedUnit
+from kedi_durable.writes import Writes
 
 PRELUDE = """
 import itertools, sys, types
@@ -45,7 +46,9 @@ class Attempt:
         self.journal = journal
         self.space: dict[str, Any] = {}
         exec(PRELUDE, self.space)
-        self.preludes = Preludes(journal, asked_again=lambda _: False, conflict=self._conflict)
+        self.preludes = Preludes(
+            journal, Writes(), asked_again=lambda _: False, conflict=self._conflict
+        )
         self.runtime = SimpleNamespace(
             module_name="main",
             _prelude_env=self.space,
