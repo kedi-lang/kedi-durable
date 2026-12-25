@@ -459,6 +459,25 @@ class Journal:
 
         return self.submit(op).result()
 
+    def go_back(self, run_id: str, record: int) -> Future[None]:
+        """Drop the run's records from ``record`` on. A call among them started, and has no outcome
+        any more: the policy for such calls decides about it."""
+
+        def op(db: sqlite3.Connection) -> None:
+            since = "WHERE run_id = ? AND seq >= ?"
+            db.execute(
+                "UPDATE units SET status = 'started', payload = NULL, prelude = NULL, seq = began "
+                f"{since} AND began IS NOT NULL AND status != 'started'",
+                (run_id, record),
+            )
+            db.execute(f"DELETE FROM units {since} AND status != 'started'", (run_id, record))
+            db.execute(f"DELETE FROM inventories {since}", (run_id, record))
+            db.execute(
+                "UPDATE runs SET edited = min(edited, ?) WHERE run_id = ?", (record - 1, run_id)
+            )
+
+        return self.submit(op)
+
     def delete_units(self, run_id: str, keys: Sequence[str]) -> Future[None]:
         return self.submit(lambda db: _delete(db, run_id, keys))
 

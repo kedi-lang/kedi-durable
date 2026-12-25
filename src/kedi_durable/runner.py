@@ -209,8 +209,9 @@ def _open(
     return durable, before is not None
 
 
-def _recorded(store: Journal, durable: DurableRun, program: Callable[[], str]) -> str:
-    """Run the program while Kedi hands its units to ``durable``, and record how it ended."""
+def _recorded(store: Journal, durable: DurableRun, program: Callable[[], str]) -> str | None:
+    """Run the program while Kedi hands its units to ``durable``, and record how it ended. None: it
+    did not, and starts over from an earlier point."""
     activate(durable)
     attach()
     status, result, error = "failed", None, None
@@ -220,6 +221,9 @@ def _recorded(store: Journal, durable: DurableRun, program: Callable[[], str]) -
         status = "finished"
         return result
     except Exception as raised:
+        if durable.goes_back():
+            status = "running"
+            return None
         stop = durable.stopped
         exc = (stop.error if isinstance(stop, RequestFailed) else None) or raised
         error = f"{type(exc).__name__}: {exc}"
@@ -230,7 +234,8 @@ def _recorded(store: Journal, durable: DurableRun, program: Callable[[], str]) -
     finally:
         detach()
         deactivate(durable)
-        store.release_run(durable.run_id, status=status, result=result, error=error)
+        if status != "running":
+            store.release_run(durable.run_id, status=status, result=result, error=error)
 
 
 def run(
@@ -290,21 +295,24 @@ def run(
     owned = None if isinstance(journal, Journal) else Journal(journal or DEFAULT_JOURNAL)
     store = owned or cast(Journal, journal)
     try:
-        durable, resumed = _open(
-            store,
-            run_id,
-            path,
-            files,
-            identity,
-            interrupted_tools,
-            divergence,
-            lifetime,
-            confirm,
-        )
-        if started is not None:
-            started(resumed)
-        result = _recorded(store, durable, program)
-        return Outcome(run_id, result, resumed, durable.counts)
+        while True:
+            durable, resumed = _open(
+                store,
+                run_id,
+                path,
+                files,
+                identity,
+                interrupted_tools,
+                divergence,
+                lifetime,
+                confirm,
+            )
+            if started is not None:
+                started(resumed)
+                started = None
+            result = _recorded(store, durable, program)
+            if result is not None:
+                return Outcome(run_id, result, resumed, durable.counts)
     finally:
         if owned is not None:
             owned.close()

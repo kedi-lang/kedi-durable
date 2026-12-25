@@ -11,6 +11,15 @@ class Divergence(DurableError):
     """The program asked for a different unit than the one recorded at this point."""
 
 
+class GoesBack(Divergence):
+    """The records from ``record`` on do not fit a line that runs again: a lenient run drops them
+    and starts over, so that what they told runs again too."""
+
+    def __init__(self, message: str, record: int | None) -> None:
+        super().__init__(message)
+        self.record = record
+
+
 class UnknownOutcome(DurableError):
     """A unit started in an earlier attempt and never finished, and the policy is ``ask``."""
 

@@ -59,7 +59,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass, field
 from math import inf
 from operator import attrgetter
-from typing import Any
+from typing import Any, NoReturn
 
 from . import codec
 from .contents import BUSY, OPAQUE, Look, atom, look
@@ -144,7 +144,7 @@ class Preludes:
         recorded: Mapping[str, RecordedUnit],
         *,
         asked_again: Callable[[str], bool],
-        conflict: Callable[[str], None],
+        conflict: Callable[[str, int | None], NoReturn],
     ) -> None:
         self.lock = threading.RLock()
         self._recorded = recorded
@@ -258,9 +258,9 @@ class Preludes:
         if found is GONE:
             self._conflict(
                 f"a recorded value holds an object of {self._origin(reference)}, which this "
-                "attempt does not have"
+                "attempt does not have",
+                reference[0] or None,
             )
-            return None
         return found
 
     def cut(self, record: int) -> str | None:
@@ -333,13 +333,18 @@ class Preludes:
         attempt began it, is taken back or told, and they get the states of the units beside it."""
         with self.lock:
             self._look()
-            twice = [name for name in self._named_in.get(key, ()) if self._names(name, key)]
-            twice += [name for name, state in self._undo(key) if self._order(name) >= state.order]
-            for name in dict.fromkeys(twice):
+            twice = {name: self._names(name, key) for name in self._named_in.get(key, ())}
+            for name, own in self._undo(key):
+                if self._order(name) >= own.order:
+                    later = [state for state in self._states[name] if state.order > own.order]
+                    twice[name] = [*twice.get(name, ()), *later] or [own]
+            twice = {name: states for name, states in twice.items() if states}
+            if twice:
                 self._conflict(
-                    f"{self._said(name)} already holds what {self._label(key)} did to it, or part "
+                    f"{self._said(min(twice))} already holds what {self._label(key)} did to it, or part "
                     "of it, from the record of another unit, and that runs again now: the value "
-                    "would have it twice"
+                    "would have it twice",
+                    self._first_of(state.unit for states in twice.values() for state in states),
                 )
             reached = self._now.reach(code)
             self._catch_up(key, reached)
@@ -773,9 +778,9 @@ class Preludes:
         self._conflict(
             f"{unit.label} changed {self._said(name)}, and what "
             f"{self._label(next(self._waiting(name)).unit)} did to it in an earlier attempt is not "
-            "back yet: one of the two changes would be lost"
+            "back yet: one of the two changes would be lost",
+            self._first_of(state.unit for other in names for state in self._waiting(other)),
         )
-        return None
 
     # A unit that replays ----------------------------------------------------------------------
 
@@ -800,10 +805,10 @@ class Preludes:
                 if state.order <= held.order or (held.live and state.how == "aside"):
                     del due[name]
                 elif held.live and not self._is_as_made(name, state):
-                    del due[name]
                     self._conflict(
                         f"{self._said(name)} was changed in this attempt before {self._label(key)} "
-                        "replayed, which changed it too: one of the two changes would be lost"
+                        "replayed, which changed it too: one of the two changes would be lost",
+                        self._first_of([state.unit]),
                     )
             if due:
                 self._put({**self._passed(max(s.order for s in due.values())), **due}, key)
@@ -818,13 +823,15 @@ class Preludes:
                         self._conflict(
                             f"{self._label(key)} was given {name[1][-2]!r} with a part in it of "
                             "what a line beside it had done, which has no record: which objects "
-                            "it had cannot be told"
+                            "it had cannot be told",
+                            self._first_of([key]),
                         )
                 elif not self._known.is_given(name, item):
                     self._conflict(
                         f"{self._label(key)} put a value of the program into one of a prelude, "
                         "and a unit that ran beside it, and replayed before it, has that already: "
-                        "the two would not be one object any more"
+                        "the two would not be one object any more",
+                        self._first_of([key]),
                     )
 
     def _found_again(self, key: str) -> Iterator[tuple[codec.Reference, Any]]:
@@ -841,9 +848,9 @@ class Preludes:
                 self._conflict(
                     f"{self._said(name)} holds an object of the program's bindings, and not what "
                     f"it held when {self._label(key)} came to it in an earlier attempt: which "
-                    "object the record means cannot be told"
+                    "object the record means cannot be told",
+                    self._first_of([key]),
                 )
-                continue
             for number, item in fresh.values():
                 if number in names:
                     yield names[number], item
@@ -908,12 +915,15 @@ class Preludes:
                 self._conflict(
                     f"{self._said(name)} gets the state that {self._label(due[name].unit)} left it "
                     f"in, and {self._label(others[0])} is changing it now: that change would be "
-                    "lost"
+                    "lost",
+                    self._first_of([due[name].unit]),
                 )
         try:
             self._give(due)
         except Unrecordable as error:
-            self._conflict(f"{self._label(key)} cannot be given back: {error}")
+            self._conflict(
+                f"{self._label(key)} cannot be given back: {error}", self._first_of([key])
+            )
 
     def _give(self, due: Mapping[Name, _State]) -> None:
         """Give the values their states, and every object in them."""
@@ -961,7 +971,8 @@ class Preludes:
             if not self._is_back(name, state.mark, looks[name], tops):
                 self._conflict(
                     f"{self._said(name)} is not as {self._label(state.unit)} left it, once it was "
-                    "given that state"
+                    "given that state",
+                    self._first_of([state.unit]),
                 )
         for record, holders in self._known.left_out_of(looks).items():
             unit = self._known.unit(record)
@@ -970,7 +981,8 @@ class Preludes:
                     f"{self._label(unit)} ran again, and what it put into "
                     f"{self._said(min(holders))} is held by something else too: the records after "
                     "it have the object of its earlier run there, and the two would not be one "
-                    "object any more"
+                    "object any more",
+                    record,
                 )
         self._known.show(looks, given.names)
         shown = self._known.shown
@@ -979,7 +991,8 @@ class Preludes:
                 self._conflict(
                     f"{self._said(name)} holds an object together with "
                     f"{self._said(next(iter(due)))}, which got an earlier or a later state: the two "
-                    "do not belong together"
+                    "do not belong together",
+                    self._first_of(state.unit for state in due.values()),
                 )
         for item in given.replaced:
             holders = [
@@ -992,7 +1005,8 @@ class Preludes:
                 self._conflict(
                     f"an object{where} cannot be given its recorded state in place "
                     f"({type(item).__name__}), and something else holds it: that one would keep the "
-                    "old state"
+                    "old state",
+                    self._first_of(state.unit for state in due.values()),
                 )
 
     def _is_back(self, name: Name, recorded: bytes | None, now: Look, tops: codec.Own) -> bool:
@@ -1062,7 +1076,8 @@ class Preludes:
                 for name in dict.fromkeys(held):
                     self._conflict(
                         f"{self._said(name)} holds what {self._label(key)} did to it, from the "
-                        "record of another unit, and that is no part of the run any more"
+                        "record of another unit, and that is no part of the run any more",
+                        self._first_of([key]),
                     )
 
     def void_from(self, seq: int) -> None:
@@ -1093,8 +1108,15 @@ class Preludes:
         first = bisect_right(states, self._order(name), key=attrgetter("order"))
         return map(states.__getitem__, range(first, len(states)))
 
-    def _names(self, name: Name, key: str) -> bool:
-        return any(state.stands and key in state.beside for state in self._states.get(name, ()))
+    def _names(self, name: Name, key: str) -> list[_State]:
+        """The states of the value that hold what the unit had done by then."""
+        return [s for s in self._states.get(name, ()) if s.stands and key in s.beside]
+
+    def _first_of(self, units: Iterable[str]) -> int | None:
+        """The first record of these units."""
+        return min(
+            (self._recorded[unit].seq for unit in units if unit in self._recorded), default=None
+        )
 
     def _order(self, name: Name) -> int:
         return self._as_held(name).order

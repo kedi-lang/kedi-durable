@@ -183,7 +183,7 @@ def starts(program: Path, journal: Path, **more: str) -> subprocess.CompletedPro
 @pytest.mark.parametrize("line", LINES)
 def test_the_run_is_cut_in_one_of_them(line: str, who: str, tmp_path: Path) -> None:
     """It goes on as the run would have, or stops: what the lines did is nowhere twice, and never
-    lost."""
+    lost. A lenient run goes back to before the records that do not fit, and is right then."""
     program, journal = write(tmp_path, line, "the program"), tmp_path / "journal.sqlite"
     whole = starts(program, tmp_path / "whole.sqlite").stdout
     assert whole.startswith("fig / ")
@@ -191,19 +191,11 @@ def test_the_run_is_cut_in_one_of_them(line: str, who: str, tmp_path: Path) -> N
     again, third = starts(program, journal), starts(program, journal)
     if again.returncode:
         assert "Divergence" in again.stderr and third.returncode, again.stderr[-2000:]
+        back = starts(program, journal, DIVERGENCE="lenient")
+        assert "Going back to before that" in back.stderr, back.stderr[-2000:]
+        assert [back.stdout, starts(program, journal).stdout] == [whole, whole]
     else:
         assert again.stdout == third.stdout == whole
-
-
-def test_a_lenient_run_does_a_line_again_that_its_record_does_not_fit(tmp_path: Path) -> None:
-    program, journal = write(tmp_path, "a row beside it", "the program"), tmp_path / "j.sqlite"
-    whole = starts(program, tmp_path / "whole.sqlite").stdout
-    assert starts(program, journal, CUT="long").returncode == 9
-    strict = starts(program, journal)
-    assert strict.returncode and "at work on what that holds" in strict.stderr
-    again, third = [starts(program, journal, DIVERGENCE="lenient") for _ in range(2)]
-    assert again.stdout == third.stdout == whole, again.stderr[-2000:]
-    assert "no record has what it had done by then: running it again" in again.stderr
 
 
 @pytest.mark.parametrize("line", ["a row beside it", "another part", "the inner list"])

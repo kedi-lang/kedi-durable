@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
@@ -41,12 +41,10 @@ sys.modules["box"] = box
 class Attempt:
     """One attempt of a run over ``journal``: units that a test begins, ends and replays."""
 
-    def __init__(self, journal: dict[str, RecordedUnit], *, lenient: bool = False) -> None:
+    def __init__(self, journal: dict[str, RecordedUnit]) -> None:
         self.journal = journal
         self.space: dict[str, Any] = {}
         exec(PRELUDE, self.space)
-        self.lenient = lenient
-        self.warnings: list[str] = []
         self.preludes = Preludes(journal, asked_again=lambda _: False, conflict=self._conflict)
         self.runtime = SimpleNamespace(
             module_name="main",
@@ -58,10 +56,9 @@ class Attempt:
         self.preludes.started(self.runtime)
         self.seq = max((unit.seq for unit in journal.values()), default=0)
 
-    def _conflict(self, message: str) -> None:
-        if not self.lenient:
-            raise Divergence(message)
-        self.warnings.append(message)
+    def _conflict(self, message: str, record: int | None) -> NoReturn:
+        self.back_to = record
+        raise Divergence(message)
 
     def begins(self, key: str, code: str) -> None:
         self.preludes.begins(key, self.space[code])
@@ -151,10 +148,7 @@ def test_a_change_that_no_code_shows_beside_one_that_is_not_back_yet(
     again.space["hidden"]("b")
     with pytest.raises(Divergence, match="what a did to it .* is not back yet"):
         again.ends("b")
-    lenient = Attempt(dict(journal), lenient=True)
-    lenient.runs("b", "hidden", "b")
-    lenient.replays("a")
-    assert lenient.log == ["b"] and len(lenient.warnings) == 2, lenient.warnings
+    assert again.back_to == journal["a"].seq
 
 
 def test_a_replay_does_not_undo_what_a_unit_is_doing(journal: dict[str, RecordedUnit]) -> None:
@@ -268,8 +262,8 @@ def test_a_lenient_run_goes_on_from_the_units_before_the_one_that_differs(
     first = Attempt(journal)
     for key in "abc":
         first.runs(key, "add", key)
-    again = Attempt(journal, lenient=True)
+    again = Attempt(journal)
     again.replays("a")
     again.preludes.void_from(journal["b"].seq)
     again.runs("b", "add", "B")
-    assert again.log == ["a", "B"] and not again.warnings
+    assert again.log == ["a", "B"]

@@ -51,7 +51,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial, wraps
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 
 from kedi.engine import EndlessWaitError, waiting
 
@@ -60,6 +60,7 @@ from .errors import (
     Divergence,
     DuplicateUnit,
     DurableError,
+    GoesBack,
     RequestFailed,
     UnknownOutcome,
 )
@@ -72,6 +73,9 @@ from .store import Journal, RecordedUnit
 
 InterruptedTools = Literal["rerun", "ask"]
 DivergenceMode = Literal["strict", "lenient"]
+
+LAST_LINES = 30.0
+"""How long a run that goes back waits for the lines that still run, in seconds."""
 
 _current_unit: ContextVar[Unit | None] = ContextVar("kedi_durable_current_unit", default=None)
 _replaying: ContextVar[bool] = ContextVar("kedi_durable_replaying", default=False)
@@ -168,6 +172,8 @@ class DurableRun:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _seq: int = 0
     _first: int = 0  # the first record of this attempt
+    _at_work: set[str] = field(default_factory=set)  # the units whose code runs now
+    _idle: threading.Condition = field(default_factory=threading.Condition)
     _queued: Future[None] | None = None  # the last record nothing waits for
     _stopped: DurableError | None = None  # why the run stopped; no unit runs after it
     _stopped_in: set[str] = field(default_factory=set)  # the units whose code was told of that
@@ -321,6 +327,9 @@ class DurableRun:
         )
 
     def _settled(self, unit: Unit, *, failed: bool) -> None:
+        with self._idle:
+            self._at_work.discard(unit.key)
+            self._idle.notify_all()
         with self._lock:
             if unit.slot is not None:
                 self._in_flight.pop(unit.slot, None)
@@ -405,9 +414,7 @@ class DurableRun:
             self._make_void(unit, inside)
             return None
         if unit.astray is not None and self.divergence != "strict":
-            self._conflict(f"{unit.astray}: running it again")
-            self._make_void(unit, [unit.key])
-            return None
+            self._conflict(unit.astray, record.seq)
         return record
 
     def _taint(self, unit: Unit, changed: RecordedUnit) -> None:
@@ -423,11 +430,48 @@ class DurableRun:
             ]
         self._forgotten(unit, after)
 
-    def _conflict(self, message: str) -> None:
-        """A value of a prelude cannot be what the records and this attempt both say."""
-        if self.divergence == "strict":
+    def _conflict(self, message: str, record: int | None) -> NoReturn:
+        """A value cannot be what the records and this attempt both say. The ones from ``record``
+        on are those that do not fit: a lenient run goes back to before them."""
+        again = self._ended_since(record)
+        if not again:
             raise self.stop(Divergence(message))
+        if self.divergence == "lenient":
+            raise self.stop(GoesBack(message, record))
+        raise self.stop(
+            Divergence(f"{message}. With --lenient the run goes back to before that: {_run(again)}")
+        )
+
+    def _ended_since(self, record: int | None) -> list[RecordedUnit]:
+        """What the run did from that record on, and does again if it goes back to before it.
+        Empty: it cannot go back."""
+        if record is None or record >= self._first:
+            return []  # (what this attempt recorded is in nothing's way)
+        since = {key: unit for key, unit in list(self.recorded.items()) if unit.seq >= record}
+        ended = {key: unit for key, unit in since.items() if unit.status != "started"}
+        # A harness keeps what its turn did, whatever the records say.
+        return [] if any(map(_of_a_turn, ended)) else sorted(ended.values(), key=lambda u: u.seq)
+
+    def goes_back(self) -> bool:
+        """A lenient run that stopped at records that do not fit starts over without them. Returns
+        whether it does; otherwise the stop stands."""
+        back = self._stopped
+        if not isinstance(back, GoesBack):
+            return False
+        with self._idle:  # a line that still runs would do its work beside its next run
+            if not self._idle.wait_for(lambda: not self._at_work, LAST_LINES):
+                return False
+        again = self._ended_since(back.record)  # with those that ended since the stop
+        if not again:
+            return False
+        message = f"{back}. Going back to before that: {_run(again)}"
+        calls = any(unit.began is not None for unit in again)
+        if calls and self.interrupted_tools == "ask" and not self._agreed(f"{message}; go back?"):
+            print("kedi-durable: not going back: nobody agreed to it", file=sys.stderr, flush=True)
+            return False
+        self.journal.go_back(self.run_id, back.record).result()
         print(f"kedi-durable: warning: {message}", file=sys.stderr, flush=True)
+        return True
 
     # Approvals -------------------------------------------------------------------------------
 
@@ -596,16 +640,19 @@ class DurableRun:
 
     def _ask(self, message: str, question: str) -> None:
         """Ask whether to go on, or stop where there is nobody to ask, or the answer is no."""
-        confirm = self.confirm
-        if confirm is None and sys.stdin is not None and sys.stdin.isatty():
-            confirm = _ask_on_terminal
-        if confirm is None or not confirm(f"{message}; {question}"):
+        if not self._agreed(f"{message}; {question}"):
             raise self.stop(
                 UnknownOutcome(
                     f"{message}; its outcome is unknown. Check what it did, then continue the run "
                     "on a terminal, where Kedi asks, or with --interrupted-tools rerun"
                 )
             )
+
+    def _agreed(self, question: str) -> bool:
+        confirm = self.confirm
+        if confirm is None and sys.stdin is not None and sys.stdin.isatty():
+            confirm = _ask_on_terminal
+        return confirm is not None and confirm(question)
 
     def interrupted(self, unit: Unit) -> None:
         """The policy for a unit that an earlier attempt started and never finished."""
@@ -635,6 +682,8 @@ class DurableRun:
 
     def _starts(self, unit: Unit) -> Future[None] | None:
         """The unit's own code runs from here on. Returns the record of its start, if it has one."""
+        with self._idle:
+            self._at_work.add(unit.key)
         if unit.kind != "model" and self.steps.begins(unit.key):
             self._raise_if_stopped()
             unit.runs()
@@ -1039,6 +1088,18 @@ class DurableRun:
 def _wait_of(call: Unit) -> str:
     """The key of the record that a call which needs an approval has not begun."""
     return f"wait:{call.key.partition(':')[2]}"
+
+
+def _run(units: list[RecordedUnit]) -> str:
+    """Words for finished units that run again."""
+    calls = ", ".join(unit.label for unit in units if unit.began is not None)
+    among = f" ({calls} among them)" if calls else ""
+    return f"{len(units)} finished step{'s run' if len(units) > 1 else ' runs'} again{among}"
+
+
+def _of_a_turn(key: str) -> bool:
+    """Whether the unit is a harness's turn, or ran in one."""
+    return any(unit.startswith("turn:") for unit in (*around(key), key))
 
 
 def _only_failed(record: RecordedUnit) -> bool:

@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 import kedi_durable
+from kedi_durable import engine
 from kedi_durable.engine import (
     ConcurrentRepeat,
     Divergence,
@@ -324,6 +325,98 @@ def test_a_lenient_run_does_not_replay_what_was_recorded_after_a_changed_unit(
     ]
     assert answers == ["old a", "new b", "new c"]
     assert (resumed.counts.replayed, resumed.counts.live) == (1, 2)
+
+
+def three_steps(journal: Journal, kind: str = "tool") -> None:
+    """A request, a call and a request; and a call that never ended, which began beside the first."""
+    run = make_run(journal)
+    run.run(run.name("model", "d1", "the first request", site="a"), lambda: "one")
+    run._starts(run.name("tool", "d2", "tool cut()", call_id="cut"))
+    run.run(run.name(kind, "d3", "tool pay()", call_id="pay"), lambda: b"paid")
+    run.run(run.name("model", "d4", "the last request", site="b"), lambda: "two")
+    run.ended()
+
+
+def does_not_fit(run: DurableRun, key: str) -> None:
+    with pytest.raises(Divergence, match="a value would have it twice"):
+        run._conflict("a value would have it twice", run.recorded[key].seq)
+
+
+def test_a_lenient_run_goes_back_to_before_what_does_not_fit(
+    journal: Journal, capsys: pytest.CaptureFixture[str]
+) -> None:
+    three_steps(journal)
+    units_before = journal.units("r")
+    run = make_run(journal, divergence="lenient")
+    does_not_fit(run, "tool:s:pay")
+    journal.update_files("r", files="{}", edited=4)
+    assert run.goes_back()
+    # What is recorded from now on is not from before the program's files changed.
+    before, _ = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
+    assert before is not None and before.edited == units_before["tool:s:pay"].seq - 1
+    said = capsys.readouterr().err
+    assert "Going back to before that: 2 finished steps run again (tool pay() among them)" in said
+    units = journal.units("r")
+    # The call that had ended is one that started, and the policy for those decides about it.
+    assert {key: unit.status for key, unit in units.items()} == {
+        "model:a#0": "done",
+        "tool:s:cut": "started",
+        "tool:s:pay": "started",
+    }
+    assert (
+        units["tool:s:pay"].seq == units["tool:s:pay"].began and units["tool:s:pay"].payload is None
+    )
+
+
+@pytest.mark.parametrize("agrees", [True, False])
+def test_a_run_that_asks_about_cut_calls_asks_before_it_goes_back(
+    journal: Journal, agrees: bool
+) -> None:
+    three_steps(journal)
+    asked: list[str] = []
+    run = make_run(
+        journal,
+        divergence="lenient",
+        interrupted_tools="ask",
+        confirm=lambda question: asked.append(question) or agrees,
+    )
+    does_not_fit(run, "tool:s:pay")
+    assert run.goes_back() is agrees
+    assert len(asked) == 1 and asked[0].endswith("(tool pay() among them); go back?")
+    assert len(journal.units("r")) == (3 if agrees else 4)
+
+
+def test_a_run_does_not_go_back_where_that_would_not_help(
+    journal: Journal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    three_steps(journal)
+    strict = make_run(journal)
+    does_not_fit(strict, "tool:s:pay")
+    assert "With --lenient the run goes back" in str(strict.stopped) and not strict.goes_back()
+    # A line that never ends would do its work beside its next run.
+    monkeypatch.setattr(engine, "LAST_LINES", 0.01)
+    run = make_run(journal, divergence="lenient")
+    run._starts(run.name("tool", "d2", "tool cut()", call_id="cut"))
+    does_not_fit(run, "tool:s:pay")
+    assert not run.goes_back()
+    # What this attempt recorded is in nothing's way.
+    run = make_run(journal, divergence="lenient")
+    run.run(run.name("model", "d9", "a request", site="z"), lambda: "new")
+    does_not_fit(run, "model:z#0")
+    assert not run.goes_back()
+    assert len(journal.units("r")) == 5
+
+
+def test_a_run_does_not_go_back_past_a_harness_turn(journal: Journal) -> None:
+    """The harness keeps what its turn did, whatever the records say."""
+    run = make_run(journal)
+    run.run(run.name("model", "d1", "a request"), lambda: "one")
+    run.run(run.name("turn", "d2", "a turn", effectful=True), lambda: b"over")
+    run.ended()
+    resumed = make_run(journal, divergence="lenient")
+    does_not_fit(resumed, "model:s#0")
+    assert not resumed.goes_back()
+    assert [unit.status for unit in journal.units("r").values()] == ["done", "done"]
 
 
 def test_what_a_lenient_run_did_not_come_to_again_is_no_part_of_the_run(journal: Journal) -> None:

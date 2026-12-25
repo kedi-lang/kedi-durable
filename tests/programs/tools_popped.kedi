@@ -6,7 +6,7 @@ class User:
     def __init__(self, name):
         self.name, self.logins, self.tags = name, 0, []
 def wait(x):
-    time.sleep(0.2 * int(x))
+    time.sleep(0.3 * int(x))
 def first(x):
     if LOG:
         LOG[0]['by'] = x

@@ -34,7 +34,7 @@ folder.
 | `--run-id ID` | the run's name (default: a new one) |
 | `--journal PATH` | the journal file (default: `.kedi/durable.sqlite` in the working directory) |
 | `--interrupted-tools rerun\|ask` | a tool, or Python, the last attempt was cut in: run it again (the default), or ask first |
-| `--lenient` | run what changed since the run started live, instead of stopping |
+| `--lenient` | go on where the run would stop: run live what changed since it started, and go back where the records do not fit a call that was cut (*Python at the same time*, below) |
 | `--keep-artifacts`, `--artifact-expiry 24h` | see [Artifact lifetime](#artifact-lifetime) |
 
 The run records `--interrupted-tools` and the artifact setting, so a resume needs them only to
@@ -449,16 +449,22 @@ Known gaps:
     again, and the value could have its part twice.
     - An entry under a key of the call's own (`rows[key] = ...`) would come out right all the same,
       but the run cannot tell, and stops.
-    - `--lenient` goes on with a warning. In 191 such stops of generated programs whose calls append
-      to lists, count and set keys, the value was right in 110, and had a part twice in 81. A row
-      that the cut call had put there and not finished stays there unfinished, beside the new one.
-      It is a setting for the whole resume: it also accepts a request that has changed.
   - A line that failed after it had changed a value, which another line changed later. It runs
     again, and unless it does the same again, the later line's work does not fit any more.
   - An object that a line or a tool put into a value, that another one took out of it, and that
     the first one then went on to change. The other one's record has the object as it took it. A
     resume stops when a later request or a recorded value shows the difference. *Not found:* one
     that only the program's result shows.
+  - `--lenient` goes back: it drops the record that does not fit and all after it, and starts the
+    program over from the ones before. So the value is right, and what had finished since runs
+    again: Python lines, requests, and calls, which count as cut ones then (`--interrupted-tools ask`
+    asks before the run goes back past a call). The stop's message names them. All of 129 such stops
+    of generated programs came out as an uncut run does.
+    - It is a setting for the whole resume: it also accepts a request that has changed.
+    - The program starts over in the same process, so an imported Python module keeps what the lines
+      before the stop did to it.
+    - A run does not go back past a harness turn (Codex, Claude, ACP, A2A), or past a call that ran in
+      one: the harness keeps what its turn did. It stops there.
 - **An object in two places** is one object after a resume, or the run stops:
   - An approval or a hook's handler, or a tool, that puts what a binding holds into a prelude value
     stops the first attempt. A Python line of the program can do it.
