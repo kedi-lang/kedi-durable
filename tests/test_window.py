@@ -129,6 +129,51 @@ def test_a_line_that_was_given_a_part_of_a_value_records_its_change() -> None:
     assert window.changed() == ["rows"]
 
 
+def test_a_line_that_comes_to_an_object_by_way_of_another_line() -> None:
+    """One line puts the rows into a queue, and one that runs all the time takes them from there."""
+    program, row = Program(), {"n": 1}
+    program.scope |= {"rows": [row], "queue": []}
+    rows, queue = program.scope["rows"], program.scope["queue"]
+    window = program.window()
+    with program.writes.line((), Values(queue)):
+        with program.writes.line((), Values(rows, queue)):
+            queue.append(rows[0])
+        queue[0]["done"] = True
+    assert window.changed() == []
+
+
+def test_a_line_that_puts_a_value_back_as_it_was() -> None:
+    """What it was in between was there for a window that opened, and for a line that began."""
+    program = Program()
+    with program.line():
+        program.seen.append("for a while")
+        window = program.window()
+        program.seen.pop()
+    assert window.changed() == []
+    window = program.window()
+    with program.line():
+        program.seen.append("for a while")
+        beside = program.line()
+        with beside:
+            assert window.changed() == []
+        program.seen.pop()
+    assert window.changed() == []
+    program.seen.append("window")
+    with program.line(), program.line():
+        pass
+    assert window.changed() == OURS
+
+
+def test_a_window_that_takes_back_what_a_line_did_changes_the_value() -> None:
+    """The value is as it was when the window opened, and a resume would do the line's part."""
+    program = Program()
+    window = program.window()
+    with program.line():
+        program.seen.append("line")
+    program.seen.pop()
+    assert window.changed() == OURS
+
+
 def test_a_part_of_a_value_that_a_prelude_holds_for_a_while() -> None:
     """The preludes' records tell of it then, and lines of the rest of the value."""
     program, row = Program(), {"n": 1}
@@ -179,9 +224,7 @@ def test_a_value_that_cannot_be_written_any_more(change: str) -> None:
     window = program.window()
     with program.writes.line((), Values(rows)):
         spoil()
-        assert window.changed() == []
-        rows.remove(row)
-    assert window.changed() == []
+        assert window.changed() == []  # a line that did it stops the run itself
 
 
 class Counted:
@@ -255,14 +298,31 @@ def test_a_handler_that_restores_itself_may_change() -> None:
     assert other.changed() == ["policy"]
 
 
-def test_the_log_keeps_no_write_when_no_window_is_open() -> None:
+def test_what_is_kept_of_the_lines_that_are_over() -> None:
     program = Program()
+
+    def kept() -> list[tuple[Any, Any]]:
+        changes = [each for known in program.writes._changes.values() for each in known]
+        return [(change.found, change.left) for change in changes]
+
     window = program.window()
     with program.line():
         pass
-    assert len(program.writes._writes) == 1
-    window.close()
-    assert program.writes._writes == []
+    assert kept() == []
+    for n in range(20):
+        with program.line():
+            program.seen.append(n)
+    assert kept() == [([], [*range(20)])]  # one change, however many lines made it
+    later = program.window()
     with program.line():
-        assert len(program.writes._writes) == 1  # a window can open while it runs
-    assert program.writes._writes == []
+        program.seen.append("line")
+    assert [len(left) for _, left in kept()] == [20, 21]  # the later window needs the last alone
+    program.seen.append("window")
+    assert window.changed() == later.changed() == OURS
+    window.close()
+    assert [len(left) for _, left in kept()] == [21]
+    later.close()
+    assert kept() == []
+    with program.line():
+        program.seen.append("line")
+    assert kept() == []

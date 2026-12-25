@@ -21,6 +21,7 @@ from collections.abc import Callable, Iterator, Set
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from math import inf
 from types import BuiltinFunctionType, FunctionType, ModuleType
 from typing import Any
 
@@ -29,7 +30,7 @@ from kedi.promise import KediPromise
 from . import codec
 from .contents import Look, look
 from .objects import ATOMS, holds_the_same, writes_itself
-from .writes import Write, Writes
+from .writes import Change, Writes
 
 _open: ContextVar[tuple[Window, ...]] = ContextVar("kedi_durable_windows", default=())
 
@@ -86,7 +87,7 @@ class Window:
             _open.reset(token)
 
     def close(self) -> None:
-        self._writes.close_window()
+        self._writes.close_window(self._opening)
 
     def held(self, objects: Set[int]) -> dict[int, str]:
         """Which of the objects (by their ids) the program's bindings held, and no value of a
@@ -110,30 +111,33 @@ class Window:
             for ident, value in self._values.items()
             if ident not in own.names  # what becomes of these is told for the preludes
         ]
-        between = self._writes.between(self._opening, self._writes.moment())
-        writes = [write for write in between if self not in write.inside]
+        closed, theirs = self._writes.moment(), self._writes.changed()
         found = set(self._assigned)
         for value, left in now:
             was = value.look
-            if left.mark == was.mark or not isinstance(was.mark, bytes):
+            if value.value is self._handler or not isinstance(was.mark, bytes):
                 continue
-            if value.value is self._handler:
+            if left.mark == was.mark and theirs.isdisjoint([*left.met]):
                 continue
-            if not isinstance(left.mark, bytes):
-                recorded = _was_spoiled(was, writes)
-            else:
+            if isinstance(left.mark, bytes):
                 recorded = all(
                     self._recorded(
-                        value, item, was.inside(ident), left.inside(ident), closing, writes
+                        value, item, was.inside(ident), left.inside(ident), closing, closed
                     )
                     for ident, (_, item) in left.met.items()
                 )
+            else:  # It cannot be written now: a line that runs can hold a lock of an object in it.
+                recorded = any(self._changes(item, closing, inf) for _, item in was.met.values())
             if not recorded:
                 found.add(value.name)
         return sorted(found)
 
+    def _changes(self, item: Any, since: float, until: float) -> list[Change]:
+        """What the lines did to an object that did not run in the window."""
+        return [each for each in self._writes.of(item, since, until) if self not in each.inside]
+
     def _recorded(
-        self, value: _Value, item: Any, was: Any, now: Any, closing: float, writes: list[Write]
+        self, value: _Value, item: Any, was: Any, now: Any, closing: float, closed: float
     ) -> bool:
         """Whether an object of a value is as it was (its own contents), or lines' records account
         for the change: between the lines that could write it, and before the first and after the
@@ -148,28 +152,13 @@ class Window:
             marks = {look(each, value.runtime).mark for each in (one, other)}
             return len(marks) == 1 and isinstance(*marks, bytes)
 
-        if was is not None and same(was, now):
-            return True
         state, covered = was, float(self._opened)
-        for write in writes:
-            if not write.has(id(item)):
-                continue
-            found, left = write.states(id(item))
-            if write.began > covered and not same(state, found):
+        for change in self._changes(item, self._opening, closed):
+            if change.began > covered and not same(state, change.found):
                 return False
-            if write.ended >= covered:
-                state, covered = left, write.ended
+            if change.ended >= covered:
+                state, covered = change.left, change.ended
         return covered > closing or same(state, now)
-
-
-def _was_spoiled(was: Look, writes: list[Write]) -> bool:
-    """Whether a line did it that a value cannot be written any more. One that runs can hold a lock
-    of an object in the value for a while, and one that is over stops the run itself."""
-    return any(
-        (write.left is None or not isinstance(write.left.mark, bytes))
-        and any(map(write.has, was.met))
-        for write in writes
-    )
 
 
 def _is_fixed(value: Any) -> bool:
