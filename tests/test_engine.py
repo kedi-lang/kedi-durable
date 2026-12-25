@@ -415,6 +415,7 @@ def test_a_run_does_not_go_back_past_a_harness_turn(journal: Journal) -> None:
     run.ended()
     resumed = make_run(journal, divergence="lenient")
     does_not_fit(resumed, "model:s#0")
+    assert "No run goes back past a harness's turn" in str(resumed.stopped)
     assert not resumed.goes_back()
     assert [unit.status for unit in journal.units("r").values()] == ["done", "done"]
 

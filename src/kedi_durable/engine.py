@@ -45,7 +45,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator
 from concurrent.futures import CancelledError, Future
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -436,23 +436,24 @@ class DurableRun:
         """A value cannot be what the records and this attempt both say. The ones from ``record``
         on are those that do not fit: a lenient run goes back to before them."""
         again = self._ended_since(record)
-        if not again:
+        if _in_a_turn(again):
+            message += ". No run goes back past a harness's turn, which keeps what it did"
+        if not again or _in_a_turn(again):
             raise self.stop(Divergence(message))
         if self.divergence == "lenient":
             raise self.stop(GoesBack(message, record))
         raise self.stop(
-            Divergence(f"{message}. With --lenient the run goes back to before that: {_run(again)}")
+            Divergence(
+                f"{message}. With --lenient the run goes back to before that: {_run(again.values())}"
+            )
         )
 
-    def _ended_since(self, record: int | None) -> list[RecordedUnit]:
-        """What the run did from that record on, and does again if it goes back to before it.
-        Empty: it cannot go back."""
+    def _ended_since(self, record: int | None) -> dict[str, RecordedUnit]:
+        """What the run did from that record on, and does again if it goes back to before it."""
         if record is None or record >= self._first:
-            return []  # (what this attempt recorded is in nothing's way)
-        since = {key: unit for key, unit in list(self.recorded.items()) if unit.seq >= record}
-        ended = {key: unit for key, unit in since.items() if unit.status != "started"}
-        # A harness keeps what its turn did, whatever the records say.
-        return [] if any(map(_of_a_turn, ended)) else sorted(ended.values(), key=lambda u: u.seq)
+            return {}  # (what this attempt recorded is in nothing's way)
+        units = sorted(self.recorded.items(), key=lambda item: item[1].seq)
+        return {k: unit for k, unit in units if unit.seq >= record and unit.status != "started"}
 
     def goes_back(self) -> bool:
         """A lenient run that stopped at records that do not fit starts over without them. Returns
@@ -464,10 +465,10 @@ class DurableRun:
             if not self._idle.wait_for(lambda: not self._at_work, LAST_LINES):
                 return False
         again = self._ended_since(back.record)  # with those that ended since the stop
-        if not again:
+        if not again or _in_a_turn(again):
             return False
-        message = f"{back}. Going back to before that: {_run(again)}"
-        calls = any(unit.kind == "tool" for unit in again)
+        message = f"{back}. Going back to before that: {_run(again.values())}"
+        calls = any(unit.kind == "tool" for unit in again.values())
         if calls and self.interrupted_tools == "ask" and not self._agreed(f"{message}; go back?"):
             print("kedi-durable: not going back: nobody agreed to it", file=sys.stderr, flush=True)
             return False
@@ -1095,16 +1096,16 @@ def _wait_of(call: Unit) -> str:
     return f"wait:{call.key.partition(':')[2]}"
 
 
-def _run(units: list[RecordedUnit]) -> str:
+def _run(units: Collection[RecordedUnit]) -> str:
     """Words for finished units that run again."""
     calls = ", ".join(unit.label for unit in units if unit.kind == "tool")
     among = f" ({calls} among them)" if calls else ""
     return f"{len(units)} finished step{'s run' if len(units) > 1 else ' runs'} again{among}"
 
 
-def _of_a_turn(key: str) -> bool:
-    """Whether the unit is a harness's turn, or ran in one."""
-    return any(unit.startswith("turn:") for unit in (*around(key), key))
+def _in_a_turn(keys: Iterable[str]) -> bool:
+    """Whether one of the units is a harness's turn, or ran in one."""
+    return any(unit.startswith("turn:") for key in keys for unit in (*around(key), key))
 
 
 def _only_failed(record: RecordedUnit) -> bool:

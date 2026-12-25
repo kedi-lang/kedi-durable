@@ -458,13 +458,13 @@ Known gaps:
   - `--lenient` goes back: it drops the record that does not fit and all after it, and starts the
     program over from the ones before. So the value is right, and what had finished since runs
     again: Python lines, requests, and calls, which count as cut ones then (`--interrupted-tools ask`
-    asks before the run goes back past a call). The stop's message names them. All of 129 such stops
-    of generated programs came out as an uncut run does.
+    asks before the run goes back past a call). The stop's message names them. All of
+    more than 800 such stops of generated programs came out as an uncut run does.
     - It is a setting for the whole resume: it also accepts a request that has changed.
     - The program starts over in the same process, so an imported Python module keeps what the lines
       before the stop did to it.
     - A run does not go back past a harness turn (Codex, Claude, ACP, A2A), or past a call that ran in
-      one: the harness keeps what its turn did. It stops there.
+      one: the harness keeps what its turn did. It stops there, and says so.
 - **An object in two places** is one object after a resume, or the run stops:
   - An approval or a hook's handler, or a tool, that puts what a binding holds into a prelude value
     stops the first attempt. A Python line of the program can do it.
@@ -491,7 +491,8 @@ Known gaps:
   names what changed, also when the tool then fails. Keep the value in the prelude, or make the
   change in a Python line of the program or in a tool that is a Kedi procedure: all are recorded.
   - A Python line that runs at the same time (parallel requests, a tool that is a Kedi procedure)
-    records what it changes, so it does not stop the tool or the handler beside it.
+    records what it changes, so it does not stop the tool or the handler beside it. The run asks
+    this of each object in the value, by whatever name the line changed it.
   - What an approval handler with a `restore` method (the CLI's) keeps in itself is not compared:
     it is told of the recorded answers on a resume.
   - Not seen: a value pickle cannot write, and what an object only a calling procedure holds
