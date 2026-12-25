@@ -241,7 +241,9 @@ class _LineAnswer(Answer):
             theirs |= {ident: named(ident, item) for ident, item in changed.items()}
             done = table(found, self.runtime, known.defined, theirs)
         kept = dict.fromkeys(
-            each for given in (*self.called, names, before) for each in _called(given, self.looks)
+            each
+            for given in (*self.called, names, before)
+            for each in _called(given, self.looks, self.stops.keys())
         )
         used = {name[1] for name, _ in theirs.values() if _is_given(name, record)}
         used |= {place for _, place, _ in kept}
@@ -277,28 +279,32 @@ class _LineAnswer(Answer):
         }
         return expected | others
 
-    def _stops_in(self, found: Look) -> tuple[Reference, ...]:
-        """The names at which a look stopped, but for those that the preludes' objects have."""
-        looks = [each for _, each in with_aside((), found)]
-        met = dict.fromkeys(ident for each in looks for ident in each.met if ident in each.stops)
-        return tuple(self.stops[ident][0] for ident in met if ident in self.stops)
+    def _stops_in(self, found: Look) -> tuple[tuple[Reference, int | None], ...]:
+        """The names at which a look stopped, but for those that the preludes' objects have, each
+        with the number of the object in the look (None: in the one that goes with it)."""
+        at: dict[int, int | None] = {i: found.met[i][0] for i in found.met if i in found.stops}
+        if found.aside is not None:
+            at = dict.fromkeys(i for i in found.aside.met if i in found.aside.stops) | at
+        return tuple((self.stops[i][0], number) for i, number in at.items() if i in self.stops)
 
 
-_Expected = dict[
-    str, tuple[str | None, str | None, str | None, tuple[str, ...], bool, tuple[Reference, ...]]
-]
+_Stops = tuple[tuple[Reference, int | None], ...]
+_Expected = dict[str, tuple[str | None, str | None, str | None, tuple[str, ...], bool, _Stops]]
 """For each binding: the fingerprint of what it held as the line began, what the line did to it
 ("changed" or "assigned"; None: that cannot be told, and it need not hold the same again), the shape
 of what the classes in it leave out, if the line used that, the bindings that the look at it goes
 by, whether something beside the line gave it another value before the line ended, and the names of
-the objects that the look stopped at."""
+the objects that the look stopped at, with their numbers in it."""
 
 
-def _called(names: Named, looks: Mapping[str, Look]) -> Iterator[tuple[Reference, Any, int]]:
-    """The names of the objects in the looks at some bindings, each with where the object is."""
+def _called(
+    names: Named, looks: Mapping[str, Look], stops: Set[int]
+) -> Iterator[tuple[Reference, Any, int]]:
+    """The names of the objects in the looks at some bindings, each with where the object is. (Of
+    those that the looks stopped at only these ``stops``: the others are the preludes'.)"""
     for binding, look_at in list(looks.items()):
         for place, each in with_aside(_place(binding), look_at):
-            met = (each.met.keys() & names.keys()) - each.stops
+            met = (each.met.keys() & names.keys()) - (each.stops - stops)
             for number, ident in sorted((each.met[ident][0], ident) for ident in met):
                 yield names[ident][0], place, number
 
@@ -577,7 +583,8 @@ class Replay:
     there, and here only that nobody but the preludes' values changed that. A binding that held
     something else by the end of the line in the first attempt too counts as what it was there.
     ``late``: units that come after the line went on without it, and what they did to the bindings
-    is there now. ``find`` gives the object of a name, or GONE."""
+    is there now. ``find`` gives the object of a name, or GONE, and ``cut`` tells of a unit that
+    started with a record and never ended."""
 
     def __init__(
         self,
@@ -588,6 +595,7 @@ class Replay:
         *,
         late: bool = False,
         find: Callable[[Reference], Any] = lambda reference: GONE,
+        cut: Callable[[int], str | None] = lambda record: None,
     ) -> None:
         self._python = python
         self._runtime = python.runtime
@@ -609,11 +617,15 @@ class Replay:
         self._gone: dict[str, Reference] = {}  # and one of them that nothing here has
         for name, (*_, after, _, stops) in self._found.items():
             if name in self._held and type(self._held[name]) not in ATOMS:
-                known, there = own, [(at, find(at)) for at in stops]
-                if there:
-                    names = {id(item): (at, item) for at, item in there if item is not GONE}
-                    known = replace(own, names={**own.names, **names})
-                    self._gone |= {name: at for at, item in there if item is GONE}
+                known = own
+                for at, number in stops:
+                    item = find(at)
+                    if item is GONE and number is not None and cut(at[0]) is None:
+                        item = self._numbered(name, number, known)
+                    if item is GONE:
+                        self._gone[name] = at
+                    else:
+                        known = replace(known, names={**known.names, id(item): (at, item)})
                 if after:
                     looks = [(n, self._looks[n]) for n in after if n in self._looks]
                     earlier = [each for n, found in looks for each in with_aside(_place(n), found)]
@@ -630,6 +642,12 @@ class Replay:
         outer = _running.get()
         if outer is not None:
             outer.meets([self._held[name] for name in self._looks])
+
+    def _numbered(self, name: str, number: int, own: codec.Own) -> Any:
+        """The object of that number in a look at a binding. (The look goes into it here; what comes
+        before it has the numbers that it had when the look stopped there.)"""
+        met = _look(self._held[name], self._runtime, own).met.values()
+        return next((item for at, item in met if at == number), GONE)
 
     def _object(self, place: Any, number: int) -> Any:
         """An object the line was given. (Or :data:`~kedi_durable.reach.GONE`: see ``given``.)"""

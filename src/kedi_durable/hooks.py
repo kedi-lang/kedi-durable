@@ -1309,8 +1309,8 @@ class DurableHook:
         began: list[bindings.Replay] = []
 
         def replays(record: Any, *began: bindings.Replay, late: bool = False) -> bindings.Replay:
-            own, there = run.preludes.own(), run.preludes.there
-            return bindings.Replay(python, record, own, *began, late=late, find=there)
+            own, there, cut = run.preludes.own(), run.preludes.there, run.preludes.cut
+            return bindings.Replay(python, record, own, *began, late=late, find=there, cut=cut)
 
         def begins() -> None:
             """The units that ended beside it know what it put into the preludes' values by the names

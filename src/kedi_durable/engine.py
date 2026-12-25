@@ -502,7 +502,7 @@ class DurableRun:
         call = self.recorded[about]
         if within(unit.key, about):
             return True
-        if self._only_replays():
+        if self._only_replays(unit):
             return False  # the call itself ends the replay
         if call.status == "started":
             self.interrupted(Unit("tool", about, call.digest, call.label, True, risk=unit.risk))
@@ -591,14 +591,17 @@ class DurableRun:
             self._void.setdefault(unit.key, []).extend(keys)
         self.order.drop(keys)
 
-    def _only_replays(self) -> bool:
-        """Whether this is inside a finished call that runs again to replay, where nothing runs for
-        real. (A lenient run may have changed since, and runs what is new live.)"""
-        return _replaying.get() and self.divergence == "strict"
+    def _only_replays(self, unit: Unit) -> bool:
+        """Whether the unit is inside a finished call that runs again to replay, where nothing runs
+        for real. (A lenient run may have changed since, and runs what is new live.)"""
+        if not _replaying.get() or self.divergence == "strict":
+            return _replaying.get()
+        record = self.recorded.get(unit.key)
+        return record is not None and record.digest == unit.digest
 
     def _ends_replay(self, unit: Unit, payload: str | bytes | None) -> None:
         """A finished call that replays ran no further than its finished units."""
-        if self._only_replays():
+        if self._only_replays(unit):
             self.preludes.restore(unit.key, unit.given)
             if payload is not None:
                 unit.again()
@@ -954,7 +957,7 @@ class DurableRun:
                 self._settled(unit, failed=True)
         failed = True
         try:
-            await self.order.acomes(unit, live=not self._only_replays())
+            await self.order.acomes(unit, live=not self._only_replays(unit))
             replay = self._before(unit)
             if replay is _REENTER:
                 token, replays = _current_unit.set(unit), _replaying.set(True)
@@ -1027,7 +1030,7 @@ class DurableRun:
             began = self.order.begins(unit)
             if began:
                 self._came_to_its_start(unit)
-            unit.comes(self.order.comes(unit, live=not self._only_replays()) or began)
+            unit.comes(self.order.comes(unit, live=not self._only_replays(unit)) or began)
             replay = self._before(unit)
             if replay is _REENTER:
                 token, replays = _current_unit.set(unit), _replaying.set(True)

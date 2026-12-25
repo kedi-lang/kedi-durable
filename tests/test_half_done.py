@@ -208,3 +208,65 @@ def test_the_line_around_them_is_cut_and_runs_again(line: str, tmp_path: Path) -
     assert starts(program, journal, CUT="around").returncode == 9
     later = [starts(program, journal) for _ in range(3)]
     assert [start.stdout for start in later] == [whole] * 3, later[-1].stderr[-2000:]
+
+
+THREE = """```
+import threading
+FIRST, SECOND, THIRD, OVER = (threading.Event() for _ in range(4))
+
+def changes(row):  # it is in the middle of its work as `puts` begins, and ends before that
+    row["half"] = True
+    FIRST.set()
+    THIRD.wait(3)
+    row["whole"] = True
+
+def puts(held, row):
+    held.append(row)
+    SECOND.set()
+    OVER.wait(3)
+    return row
+```
+@one(x: str) -> str:
+  > tool:
+      risk: read_only
+  [row: Any] = `{"x": x}`
+  `held.append(row)`
+  `changes(row)`
+  `OVER.set()`
+  = done <x>
+@two(x: str) -> str:
+  > tool:
+      risk: read_only
+  `FIRST.wait(3)`
+  [row: Any] = `puts(held, {"x": x})`
+  `row.update(end=x)`
+  = done <x>
+@three(x: str) -> str:
+  > tool:
+      risk: read_only
+  `SECOND.wait(3)`
+  `held.append(x)`
+  `THIRD.set()`
+  = done <x>
+[held: Any] = `[]`
+> approval: allow
+> use: one
+> use: two
+> use: three
+[a] << Call one(1) two(2) three(3)
+[b] << Name a fruit, after <a>
+= <b> / <`held`>
+"""
+
+
+def test_a_line_begins_in_the_middle_of_one_that_ends_before_it(
+    tmp_path: Path, script: Script
+) -> None:
+    """Its record says which objects the other was at work on then. And the record of a line that
+    finds the list with the half of what this one does names the list."""
+    program = tmp_path / "p.kedi"
+    program.write_text(THREE)
+    run = durable(program, tmp_path, script)
+    first = run("whole")
+    assert first.startswith("fig / ")
+    assert [run("whole"), run("whole")] == [first, first]

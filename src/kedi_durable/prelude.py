@@ -126,6 +126,10 @@ class _Running:
     cancelled: bool = False  # it left no record of what it did
     lost: list[Lost] = field(default_factory=list)  # what units inside it took out of the values
     line: Any = None  # what watches the bindings of a Python line
+    stops: codec.Named = field(default_factory=dict)  # see `_adopt`
+    # Units that failed beside it: their records hold what it had done to these values, and do not
+    # stand when they run again.
+    owed: dict[Name, set[str]] = field(default_factory=dict)
 
 
 class Preludes:
@@ -470,22 +474,28 @@ class Preludes:
         given_up: set[Name] = set()
         if ran.line is not None:
             if answer is not None:
-                answer = self._adopt(unit, ran.line, answer)
+                answer = self._adopt(unit, ran, answer)
             given_up = self._give_up()
         before = self._known.names
         self._look()
         stale = self._not_reached(unit.key) if done else []
         held = {} if answer is None else self._known.taken(answer)
         reached = self._reach(ran) | given_up
-        looks = self._changes(reached if unit.kind == "python" else self._now.names, ran.found)
+        looks = self._changes(
+            reached if unit.kind == "python" else self._now.names, {*ran.found, *ran.owed}
+        )
+        self._look_beside(reached, looks)
         later = self._known.changed_later(ran.lost, looks)
-        said = self._said_of(unit, reached, looks, ran.found, {lost.name for lost in later})
+        said = self._said_of(unit, ran, reached, looks, {lost.name for lost in later})
         for name in self._known.values_of(held) - said.keys():
             if self._is_unrecorded(name):
                 said[name] = "pinned", (), ()
         place = self._place(unit, _changed(said))
         if place is not None:  # the records after that place hold what comes with their state
             said = {name: did for name, did in said.items() if did[0] != "aside"}
+        for name, (_, beside, _) in said.items() if not done else ():
+            for running in (self._running[key] for key in beside if key in self._running):
+                running.owed.setdefault(name, set()).add(unit.key)
         did = None
         if said:
             did, new = self._written(unit, record, said, looks, answer, place, ran.found, later)
@@ -505,12 +515,26 @@ class Preludes:
                 self._held.pop(name, None)
         return did, payload, stale
 
-    def _adopt(self, unit: Any, ended: Any, answer: Any) -> Answer:
+    def _look_beside(self, reached: set[Name], looks: dict[Name, Look]) -> None:
+        """Adds the values that only the units beside can reach, and changed, if they hold an object
+        together with one whose state is written now: both have it as it is at this moment."""
+        left = self._runs() - reached
+        written = looks.keys() & reached
+        while left and written:
+            objects = set().union(*map(self._known.showing, written))
+            held = {name for name in left if not objects.isdisjoint(self._known.showing(name))}
+            left -= held
+            reached |= held
+            found = self._changes(held)
+            looks.update(found)
+            written = found.keys()
+
+    def _adopt(self, unit: Any, ran: _Running, answer: Any) -> Answer:
         """A line ended. What a binding holds becomes a value, where a line that runs beside it was
         given an object too that it changed, or is at work on what it gives the program. Returns
         its answer, which is told of the objects of all such values, and of those that the others
         were at work on as it began."""
-        key, start = unit.key, self._began(unit.key)
+        key, start, ended = unit.key, self._began(unit.key), ran.line
         beside = {
             other: run.line
             for other, run in self._running.items()
@@ -523,10 +547,12 @@ class Preludes:
                 del gives[ident]
             for line in beside.values() if gives else ():
                 self._adopt_those(line.work_in([*gives.values()], ended), unit, ended, beside)
-        stops: dict[int, tuple[codec.Reference, Any]] = {}
+        stops = dict(ran.stops)
         for other in sorted(beside, key=self._began, reverse=True):
             if self._began(other) < start:
                 stops |= beside[other].work_before(ended, self._began(other))
+            else:  # it runs on, and its record will come after this one's
+                self._running[other].stops |= ended.work_before(beside[other], start)
         self._tell(stops)
         adopted = set().union(*map(self._known.showing, self._adopted))
         named = ((ident, self._known.names[ident]) for ident in adopted & ended.ids)
@@ -605,14 +631,15 @@ class Preludes:
     def _said_of(
         self,
         unit: Any,
+        ran: _Running,
         reached: set[Name],
         looks: Mapping[Name, Look],
-        begun: Mapping[Name, _Found],
         lost: Set[Name],
     ) -> _Changes:
         """How ``unit`` changed the values, and which other units could have. ``lost``: they do not
         hold what it changed any more."""
         said: _Changes = {}
+        begun, owed = ran.found, ran.owed
         if not looks and not lost:
             return said
         beside, around, runs = self._beside(unit.key), self._around(unit.key), self._runs()
@@ -620,7 +647,8 @@ class Preludes:
         def could(units: dict[str, set[Name]], name: Name) -> tuple[str, ...]:
             # A change that no names show can be anyone's.
             anyone = name in looks and name not in reached
-            return tuple(key for key, names in units.items() if anyone or name in names)
+            failed = owed.get(name, ()) if units is beside else ()
+            return (*(key for key, names in units.items() if anyone or name in names), *failed)
 
         for name, found in looks.items():
             if name in runs and (name not in reached or found.mark is BUSY):
@@ -632,7 +660,8 @@ class Preludes:
                     "without it"
                 )
             self._check_recordable(unit, name, found)
-            if self._is_aside(name, found) and (name not in begun or begun[name].is_aside):
+            as_begun = name not in begun or begun[name].is_aside
+            if self._is_aside(name, found) and as_begun and name not in owed:
                 if not any(self._waiting(name)):  # a state that comes holds all of it
                     said[name] = "aside", (), could(around, name)
                 continue
@@ -976,13 +1005,14 @@ class Preludes:
                 )
         for record, holders in self._known.left_out_of(looks).items():
             unit = self._known.unit(record)
-            if self._ended.get(unit, record) != record:  # the states are of its earlier objects
+            first = self._ended.get(unit, record)
+            if first != record:  # the states since then are of its earlier objects
                 self._conflict(
                     f"{self._label(unit)} ran again, and what it put into "
                     f"{self._said(min(holders))} is held by something else too: the records after "
                     "it have the object of its earlier run there, and the two would not be one "
                     "object any more",
-                    record,
+                    first,
                 )
         self._known.show(looks, given.names)
         shown = self._known.shown

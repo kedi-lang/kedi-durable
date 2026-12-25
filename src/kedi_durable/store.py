@@ -30,7 +30,7 @@ from typing import Any
 
 from . import locks
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 _SCHEMA = """
 CREATE TABLE runs (
