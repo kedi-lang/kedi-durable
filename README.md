@@ -5,9 +5,22 @@ each model request, tool call and Python execution as it finishes. If the proces
 the same run ID again resumes it: what finished is replayed from the record and does not run
 again, and the program continues live from where it stopped.
 
-**Status:** early, local development. It needs the Kedi build from Kedi's `durable-execution`
-branch, which has a private durability hook (see
-[How it connects to Kedi](#how-it-connects-to-kedi)).
+**Status: in development, not ready to use.** An ordinary program that is resumed can still end
+with a wrong result without a word. The known cases, and what is still to be decided, are in
+[kedi-lang/kedi#119](https://github.com/kedi-lang/kedi/issues/119).
+
+## Install
+
+The package is not on PyPI. It needs the Kedi of the `durable-execution` branch, which has a
+private durability hook (see [How it connects to Kedi](#how-it-connects-to-kedi)), and that
+branch installs this package from GitHub:
+
+```sh
+git clone --recurse-submodules --branch durable-execution https://github.com/kedi-lang/kedi
+cd kedi
+uv sync --extra durable
+uv run kedi durable --help
+```
 
 ## Use
 
@@ -539,7 +552,8 @@ still reaches into: `kedi.app.run_program_cli`, and the package adapter it refus
 ## Development
 
 ```sh
-PYTHONPATH=src:tests python -m pytest tests
+uv sync --extra test  # with the Kedi of its durable-execution branch
+uv run pytest
 ```
 
 `tests/test_crash_matrix.py` kills real Kedi runs (with scripted models) at chosen points,

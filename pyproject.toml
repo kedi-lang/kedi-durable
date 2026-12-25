@@ -39,8 +39,11 @@ path = "src/kedi_durable/_version.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/kedi_durable"]
 
+# Until Kedi's durable-execution branch is merged, its tests need the Kedi of that branch. Only the
+# test extra says so: Kedi installs this package from its repository too, and is itself the Kedi
+# it needs there.
 [tool.uv.sources]
-kedi = { path = "..", editable = true }
+kedi = { git = "https://github.com/kedi-lang/kedi", branch = "durable-execution", extra = "test" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
