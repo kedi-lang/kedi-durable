@@ -1,0 +1,20 @@
+```
+import time
+LOG = []
+def note(x):
+    LOG.append('n ' + x)
+def go(f, x):
+    row = {'t': time.time_ns()}
+    LOG.append(row)
+    f(x)
+    row['n'] = 1
+```
+@mark(x: str) -> Any:
+  `note(x)`
+  [f] << Name a fruit for <x>
+  = `(f, 0)[1]`
+@work(x: str) -> str:
+  `go(mark, x)`
+  [b] << Name a fruit for <x>
+  = <`(b, len(LOG), LOG[0]['n'])[1:]`>
+= <work(q)>

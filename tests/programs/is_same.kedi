@@ -1,0 +1,5 @@
+[rows: Any] = `[{'n': 0}, {'n': 0}]`
+[last: Any] = `rows[-1]`
+[both: Any] = `{'rows': rows, 'last': last}`
+[b] << Name a fruit for Oslo
+= <`(b, [row is last for row in rows])[1]`> / <`b and both['rows'] is rows and both['last'] is rows[1]`> / <b>

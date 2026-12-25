@@ -13,24 +13,31 @@ after its own operation is on disk.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import queue
+import re
 import socket
 import sqlite3
 import threading
 import time
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-SCHEMA_VERSION = 1
+from . import locks
+
+SCHEMA_VERSION = 20
 
 _SCHEMA = """
 CREATE TABLE runs (
     run_id TEXT PRIMARY KEY,
     program TEXT NOT NULL,
-    program_digest TEXT NOT NULL,
+    files TEXT NOT NULL,
+    identity TEXT NOT NULL,
     policy TEXT NOT NULL,
     status TEXT NOT NULL,
     result TEXT,
@@ -38,20 +45,34 @@ CREATE TABLE runs (
     owner_pid INTEGER,
     owner_host TEXT,
     created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    artifact_lifetime TEXT,
+    edited INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE units (
     run_id TEXT NOT NULL REFERENCES runs(run_id),
     key TEXT NOT NULL,
+    seq INTEGER NOT NULL,
     kind TEXT NOT NULL,
     status TEXT NOT NULL,
     digest TEXT NOT NULL,
-    payload TEXT,
+    payload BLOB,
     label TEXT NOT NULL,
     updated_at REAL NOT NULL,
+    prelude BLOB,
+    began INTEGER,
     PRIMARY KEY (run_id, key)
 );
+CREATE TABLE inventories (
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    seq INTEGER NOT NULL,
+    session TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq, session)
+);
 """
+"""``inventories`` holds what an artifact inventory became by a finished unit, written with that
+unit's record (its ``seq``): its records, and the history events since its previous row."""
 
 
 class JournalError(RuntimeError):
@@ -64,26 +85,48 @@ class RunInUse(JournalError):
 
 @dataclass(frozen=True)
 class RecordedUnit:
-    kind: str
-    status: str  # "started" (a tool began and has no outcome yet) or "done"
+    kind: str  # "model", "tool", "python", "text", "approval", "hook", "turn" or "wait"
+    status: str  # "started" (began, and has no outcome yet), "done", or "failed" (it raised)
     digest: str
-    payload: str | None
+    payload: str | bytes | None
+    """A model response's JSON text, or pickled Python values. Of a turn that started: what its
+    agent calls the work that goes on outside Kedi (an A2A task's id)."""
     label: str
+    seq: int = 0  # the order of the records of a run: a unit is recorded after its inputs
+    prelude: bytes | None = None  # what it did to the preludes' values (prelude.Preludes)
+    began: int | None = None  # the ``seq`` of the record of its start, if it had one
 
 
 @dataclass(frozen=True)
 class RunInfo:
     run_id: str
     program: str
-    program_digest: str
+    files: str  # JSON: the files the program is made of, each with its digest
+    identity: str  # JSON: the adapter, model, mode, arguments and package versions it started with
     policy: str
-    status: str  # "running", "finished" or "failed"
+    status: str  # "running", "finished", "failed" or "interrupted"
     result: str | None
     error: str | None
     owner_pid: int | None
     owner_host: str | None
     created_at: float
     updated_at: float
+    artifact_lifetime: str | None = None  # "keep", seconds, or None: the durable default
+    edited: int = 0  # the last record of the program as it was before its files changed
+
+
+def owner_only(path: Path, mode: int) -> None:
+    """Close ``path`` to other users: a run's files hold what its units recorded, in the clear. One
+    that is another user's, or on a disk that keeps no modes, stays as it is."""
+    with suppress(OSError):
+        path.chmod(mode)
+
+
+def file_name(run_id: str) -> str:
+    """A name for the run's own files. A run id is told by its hash as well as its text: a disk may
+    take ``Job`` and ``job`` for one name, and an id need not be a file name at all."""
+    text = re.sub(r"[^A-Za-z0-9._-]+", "-", run_id).strip(".-")[:48]
+    return f"{text or 'run'}-{hashlib.sha256(run_id.encode()).hexdigest()[:12]}"
 
 
 _STOP = object()
@@ -98,9 +141,14 @@ class Journal:
     """
 
     def __init__(self, path: str | os.PathLike[str], *, fullfsync: bool = True) -> None:
-        self.path = Path(path)
+        self.path = Path(path).absolute()  # the program may change directory
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        with suppress(FileExistsError):
+            self.path.touch(mode=0o600, exist_ok=False)
+        for suffix in ("", "-wal", "-shm"):  # SQLite gives the two it makes the journal's mode
+            owner_only(self.path.with_name(self.path.name + suffix), 0o600)
         self._pid = os.getpid()
+        self._held: dict[str, int] = {}  # the locks of the runs that go on in this process
         self._queue: queue.SimpleQueue[Any] = queue.SimpleQueue()
         self._closed = False
         ready: Future[None] = Future()
@@ -114,7 +162,11 @@ class Journal:
 
     def _connect(self, fullfsync: bool) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=True)
-        db.execute("PRAGMA journal_mode=WAL")
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.DatabaseError as error:
+            db.close()
+            raise JournalError(f"{self.path} is not a journal: {error}") from error
         db.execute("PRAGMA synchronous=FULL")
         db.execute(f"PRAGMA fullfsync={'ON' if fullfsync else 'OFF'}")
         db.execute("PRAGMA busy_timeout=5000")
@@ -128,11 +180,12 @@ class Journal:
                         db.execute(statement.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS"))
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.execute("COMMIT")
-        elif version > SCHEMA_VERSION:
+        elif version != SCHEMA_VERSION:
             db.close()
+            newer = "a newer" if version > SCHEMA_VERSION else "an older"
             raise JournalError(
-                f"{self.path} was written by a newer kedi-durable (journal schema {version}; "
-                f"this version reads up to {SCHEMA_VERSION})"
+                f"{self.path} was written by {newer} kedi-durable (journal schema {version}; "
+                f"this version reads {SCHEMA_VERSION}); use another journal file"
             )
         return db
 
@@ -158,7 +211,9 @@ class Journal:
                 self._commit(db, batch)
         db.close()
 
-    def _commit(self, db: sqlite3.Connection, batch: list[tuple[Callable[..., Any], Future[Any]]]) -> None:
+    def _commit(
+        self, db: sqlite3.Connection, batch: list[tuple[Callable[..., Any], Future[Any]]]
+    ) -> None:
         """Run a batch in one transaction. If the batch fails, run each operation on its own, so
         one bad operation fails only its own caller."""
         live = [(op, fut) for op, fut in batch if fut.set_running_or_notify_cancel()]
@@ -204,6 +259,8 @@ class Journal:
         self._closed = True
         self._queue.put(_STOP)
         self._thread.join()
+        for run_id in [*self._held]:
+            self._let_go(run_id)
 
     def __enter__(self) -> Journal:
         return self
@@ -214,31 +271,51 @@ class Journal:
     # Runs -----------------------------------------------------------------------------------
 
     def claim_run(
-        self, run_id: str, *, program: str, program_digest: str, policy: str
+        self,
+        run_id: str,
+        *,
+        program: str,
+        files: str,
+        identity: str,
+        policy: str,
+        artifact_lifetime: str | None = None,
     ) -> tuple[RunInfo | None, dict[str, RecordedUnit]]:
         """Take ownership of ``run_id`` for this process and load what it recorded.
 
         Returns the run as it was before this call (None for a new run) and its recorded units.
-        Raises :class:`RunInUse` when a live process on this host owns the run. A run owned by a
-        process on another host is refused too: this host cannot tell whether that process lives.
+        Raises :class:`RunInUse` when the run goes on somewhere else.
         """
+        for _ in range(10):
+            if run_id in self._held:
+                break
+            lock = locks.take(self._lock_of(run_id))
+            if lock is not None:
+                self._held[run_id] = lock
+            else:
+                time.sleep(0.02)  # one that asks for the run's state holds it for a moment
+        else:
+            raise RunInUse(self._in_use(run_id))
         pid, host, now = os.getpid(), socket.gethostname(), time.time()
 
         def op(db: sqlite3.Connection) -> tuple[RunInfo | None, dict[str, RecordedUnit]]:
             row = db.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             before = RunInfo(*row) if row else None
-            if before is not None and before.owner_pid is not None and before.owner_pid != pid:
-                if before.owner_host != host:
-                    raise RunInUse(
-                        f"run {run_id!r} is owned by process {before.owner_pid} on "
-                        f"{before.owner_host}; this host cannot check whether it is still running"
-                    )
-                if _alive(before.owner_pid):
-                    raise RunInUse(f"run {run_id!r} is running in process {before.owner_pid}")
             if before is None:
                 db.execute(
-                    "INSERT INTO runs VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?)",
-                    (run_id, program, program_digest, policy, pid, host, now, now),
+                    "INSERT INTO runs VALUES "
+                    "(?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?, ?, 0)",
+                    (
+                        run_id,
+                        program,
+                        files,
+                        identity,
+                        policy,
+                        pid,
+                        host,
+                        now,
+                        now,
+                        artifact_lifetime,
+                    ),
                 )
             else:
                 db.execute(
@@ -246,20 +323,38 @@ class Journal:
                     "updated_at = ? WHERE run_id = ?",
                     (pid, host, now, run_id),
                 )
-            units = {
-                key: RecordedUnit(kind, status, digest, payload, label)
-                for key, kind, status, digest, payload, label in db.execute(
-                    "SELECT key, kind, status, digest, payload, label FROM units WHERE run_id = ?",
-                    (run_id,),
-                )
-            }
-            return before, units
+            return before, _units(db, run_id)
 
         return self.submit(op).result()
 
+    def _lock_of(self, run_id: str) -> Path:
+        folder = self.path.with_name(f"{self.path.name}-locks")
+        folder.mkdir(mode=0o700, exist_ok=True)
+        return folder / f"{file_name(run_id)}.lock"
+
+    def _let_go(self, run_id: str) -> None:
+        locks.give_back(self._lock_of(run_id), self._held.pop(run_id))
+
+    def _in_use(self, run_id: str) -> str:
+        run = next((run for run in self.runs() if run.run_id == run_id), None)
+        if run is None or run.owner_pid is None:
+            return f"run {run_id!r} is running in another process"
+        where = "" if run.owner_host == socket.gethostname() else f" on {run.owner_host}"
+        return f"run {run_id!r} is running in process {run.owner_pid}{where}"
+
+    def state(self, run: RunInfo) -> str:
+        """``run.status``, or "stopped" for a run whose process died."""
+        if run.status != "running" or run.run_id in self._held:
+            return run.status
+        lock = locks.take(self._lock_of(run.run_id))
+        if lock is None:
+            return "running"
+        locks.give_back(self._lock_of(run.run_id), lock)
+        return "stopped"
+
     def release_run(
         self, run_id: str, *, status: str, result: str | None = None, error: str | None = None
-    ) -> Future[None]:
+    ) -> None:
         """Record how the run ended and give up ownership."""
         now = time.time()
 
@@ -270,13 +365,15 @@ class Journal:
                 (status, result, error, now, run_id),
             )
 
-        return self.submit(op)
+        self.submit(op).result()
+        if run_id in self._held:
+            self._let_go(run_id)
 
-    def update_program(self, run_id: str, *, program_digest: str) -> Future[None]:
+    def update_files(self, run_id: str, *, files: str, edited: int) -> Future[None]:
         def op(db: sqlite3.Connection) -> None:
             db.execute(
-                "UPDATE runs SET program_digest = ?, updated_at = ? WHERE run_id = ?",
-                (program_digest, time.time(), run_id),
+                "UPDATE runs SET files = ?, edited = ?, updated_at = ? WHERE run_id = ?",
+                (files, edited, time.time(), run_id),
             )
 
         return self.submit(op)
@@ -290,6 +387,15 @@ class Journal:
 
         return self.submit(op)
 
+    def update_artifact_lifetime(self, run_id: str, *, lifetime: str | None) -> Future[None]:
+        def op(db: sqlite3.Connection) -> None:
+            db.execute(
+                "UPDATE runs SET artifact_lifetime = ?, updated_at = ? WHERE run_id = ?",
+                (lifetime, time.time(), run_id),
+            )
+
+        return self.submit(op)
+
     def runs(self) -> list[RunInfo]:
         def op(db: sqlite3.Connection) -> list[RunInfo]:
             return [RunInfo(*row) for row in db.execute("SELECT * FROM runs ORDER BY created_at")]
@@ -297,43 +403,97 @@ class Journal:
         return self.submit(op).result()
 
     def units(self, run_id: str) -> dict[str, RecordedUnit]:
-        def op(db: sqlite3.Connection) -> dict[str, RecordedUnit]:
-            return {
-                key: RecordedUnit(kind, status, digest, payload, label)
-                for key, kind, status, digest, payload, label in db.execute(
-                    "SELECT key, kind, status, digest, payload, label FROM units "
-                    "WHERE run_id = ? ORDER BY updated_at",
-                    (run_id,),
-                )
-            }
-
-        return self.submit(op).result()
+        """A run's recorded units, in the order they were recorded."""
+        return self.submit(lambda db: _units(db, run_id)).result()
 
     # Units ----------------------------------------------------------------------------------
 
-    def put_unit(self, run_id: str, key: str, unit: RecordedUnit) -> Future[None]:
+    def put_unit(
+        self,
+        run_id: str,
+        key: str,
+        unit: RecordedUnit,
+        inventories: Sequence[tuple[str, str]] = (),
+        forget: Sequence[str] = (),
+    ) -> Future[None]:
+        """Record ``unit``, and in the same transaction the artifact inventories it leaves
+        (``(session, state)``) and without the units it makes void (``forget``, by key): on disk
+        all of it is there, or nothing."""
         now = time.time()
 
         def op(db: sqlite3.Connection) -> None:
+            _delete(db, run_id, forget)
             db.execute(
-                "INSERT OR REPLACE INTO units VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (run_id, key, unit.kind, unit.status, unit.digest, unit.payload, unit.label, now),
+                "INSERT OR REPLACE INTO units VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    key,
+                    unit.seq,
+                    unit.kind,
+                    unit.status,
+                    unit.digest,
+                    unit.payload,
+                    unit.label,
+                    now,
+                    unit.prelude,
+                    unit.began,
+                ),
+            )
+            db.executemany(
+                "INSERT OR REPLACE INTO inventories VALUES (?, ?, ?, ?)",
+                [(run_id, unit.seq, session, state) for session, state in inventories],
             )
 
         return self.submit(op)
 
-    def delete_unit(self, run_id: str, key: str) -> Future[None]:
+    def inventories(self, run_id: str) -> list[tuple[str, str]]:
+        """A run's artifact inventory rows, ``(session, state)``, in the order they were made."""
+
+        def op(db: sqlite3.Connection) -> list[tuple[str, str]]:
+            return list(
+                db.execute(
+                    "SELECT session, state FROM inventories WHERE run_id = ? ORDER BY seq, session",
+                    (run_id,),
+                )
+            )
+
+        return self.submit(op).result()
+
+    def go_back(self, run_id: str, record: int) -> Future[None]:
+        """Drop the run's records from ``record`` on. A tool call among them started, and has no
+        outcome any more: the policy for such calls and its approval decide about it."""
+
         def op(db: sqlite3.Connection) -> None:
-            db.execute("DELETE FROM units WHERE run_id = ? AND key = ?", (run_id, key))
+            since = "WHERE run_id = ? AND seq >= ?"
+            db.execute(
+                "UPDATE units SET status = 'started', payload = NULL, prelude = NULL, seq = began "
+                f"{since} AND kind = 'tool' AND status != 'started'",
+                (run_id, record),
+            )
+            db.execute(f"DELETE FROM units {since} AND status != 'started'", (run_id, record))
+            db.execute(f"DELETE FROM inventories {since}", (run_id, record))
+            db.execute(
+                "UPDATE runs SET edited = min(edited, ?) WHERE run_id = ?", (record - 1, run_id)
+            )
 
         return self.submit(op)
 
+    def delete_units(self, run_id: str, keys: Sequence[str]) -> Future[None]:
+        return self.submit(lambda db: _delete(db, run_id, keys))
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+
+def _delete(db: sqlite3.Connection, run_id: str, keys: Sequence[str]) -> None:
+    db.executemany(
+        "DELETE FROM units WHERE run_id = ? AND key = ?", [(run_id, key) for key in keys]
+    )
+
+
+def _units(db: sqlite3.Connection, run_id: str) -> dict[str, RecordedUnit]:
+    return {
+        key: RecordedUnit(*unit)
+        for key, *unit in db.execute(
+            "SELECT key, kind, status, digest, payload, label, seq, prelude, began FROM units "
+            "WHERE run_id = ? ORDER BY seq",
+            (run_id,),
+        )
+    }

@@ -1,0 +1,20 @@
+```
+class Basket:
+    def __init__(self):
+        self.items, self.total = [], 0
+    def add(self, price):
+        self.items.append(price)
+        self.total += price
+    def __getstate__(self):
+        return (self.items, 'v1')
+    def __setstate__(self, state):
+        self.items, _ = state
+        self.total = sum(self.items)
+BASKET = Basket()
+```
+`BASKET.add(3)`
+[b] << Name a fruit for Oslo
+`BASKET.add(4)`
+[c] << Name a fruit for Rome
+`BASKET.add(5)`
+= <`(b, c, BASKET.items, BASKET.total)[2:]`>

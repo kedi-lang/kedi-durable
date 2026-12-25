@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 # Pydantic AI 2.81 message schema: fields that change between two sends of the same request.
 _PYDANTIC_REQUEST_MESSAGE_DROP = frozenset(
@@ -74,5 +75,21 @@ def call_path(frames: Iterable[Any]) -> str:
     return ">".join(parts)
 
 
-def program_digest(*texts: str) -> str:
-    return digest_of(list(texts))
+INSIDE = ">>"
+"""A unit inside another is keyed "<kind>:<the other's key>>><its own call path>". (A call path is
+written with a single ``>``.)"""
+
+
+def within(key: str, outer: str) -> bool:
+    """Whether the unit ``key`` runs inside the unit ``outer``, at any depth."""
+    return f":{outer}{INSIDE}" in key
+
+
+def around(key: str) -> list[str]:
+    """The keys of the units that ``key`` runs inside of, the outermost first."""
+    first, *rest = key.split(INSIDE)
+    *kinds, first = first.split(":", len(rest) + 1)  # its own, and theirs from the innermost on
+    sites = [first, *rest]
+    return [
+        f"{':'.join(kinds[-count:])}:{INSIDE.join(sites[:count])}" for count in range(1, len(sites))
+    ]

@@ -1,0 +1,13 @@
+```
+class User:
+    def __init__(self, name):
+        self.name, self.logins = name, 0
+USERS = [User('ann'), User('bob')]
+def report():
+    return [user.logins for user in USERS]
+```
+[u: Any] = `USERS[0]`
+`setattr(u, 'logins', u.logins + 1)`
+[b] << Name a fruit for Oslo
+`(b, setattr(u, 'logins', u.logins + 1))`
+= <`report()`> / <b>

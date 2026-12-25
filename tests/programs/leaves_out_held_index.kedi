@@ -1,0 +1,19 @@
+```
+class Index:
+    def __init__(self):
+        self.docs, self.by_name = [], {}
+    def add(self, name):
+        doc = {"name": name}
+        self.docs.append(doc)
+        self.by_name[name] = doc
+    def __getstate__(self):
+        return {"docs": self.docs}
+INDEX = Index()
+```
+`INDEX.add("a")`
+[index: Any] = `INDEX.by_name`
+[b] << Name a fruit for Oslo
+`INDEX.add("b")`
+[c] << Name a fruit for Rome
+`index["a"].update(n=1)`
+= <`(b, c, sorted(index), INDEX.docs, index is INDEX.by_name)[2:]`>

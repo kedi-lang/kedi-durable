@@ -1,0 +1,14 @@
+```
+STATE = {'depth': 0}
+def enter():
+    STATE['depth'] += 1
+def leave():
+    STATE['depth'] -= 1
+```
+@work(x: str) -> Any:
+  `leave()`
+  [f] << Name a fruit for <x>
+  = `(f, STATE['depth'])[1]`
+[n: Any] = `(enter(), work('x'), STATE['depth'])[1:]`
+[b] << Name a fruit
+= <`(b, STATE, n)[1:]`>

@@ -1,0 +1,13 @@
+```
+ROWS = [{"n": 1}, {"n": 2}]
+```
+@take() -> str:
+  `ROWS.pop(0)`
+  [f] << Name a fruit for a
+  = <f>
+[kept: Any] = `ROWS[0]`
+[b] << Name a fruit for Oslo
+[x: str] = `(str(take()), kept.update(late=1), "done")[-1]`
+[c] << Name a fruit for Rome
+`kept.update(end=1)`
+= <`(b, x, c, kept, ROWS)[1:2]`> <`(kept, ROWS)`>

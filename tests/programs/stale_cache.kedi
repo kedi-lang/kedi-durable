@@ -1,0 +1,20 @@
+```
+from functools import cached_property
+class Doc:
+    def __init__(self, words):
+        self.words = words
+    @cached_property
+    def count(self):
+        return len(self.words)
+    def add(self, word):
+        self.words.append(word)
+        self.__dict__.pop('count', None)
+    def __getstate__(self):
+        return {'words': self.words}
+DOC = Doc(['zero'])
+FIRST = DOC.count
+```
+`DOC.add('a')`
+[b] << Name a fruit for Oslo
+[q: Any] = `(b, DOC.count, DOC.words)[1:]`
+= <q> / <b>

@@ -1,0 +1,30 @@
+```
+import kedi, time
+USERS = [{'name': 'ann', 'seen': []}, {'name': 'bob', 'seen': []}]
+BY_NAME = {user['name']: user for user in USERS}
+LAST = [USERS[0]]
+def wait(x):
+    time.sleep(0.05 * int(x))
+def see(x):
+    BY_NAME['ann']['seen'].append(x)
+@kedi.tool(risk='read_only')
+def note(x: str) -> str:
+    """Notes x."""
+    wait(x)
+    LAST.append(x)
+    return 'noted ' + x
+def report():
+    return USERS, LAST, LAST[0] is USERS[0]
+```
+@visit(x: str) -> str:
+  > tool:
+      risk: read_only
+  `wait(x)`
+  `see(x)`
+  = seen <x>
+> approval: allow
+> use: visit
+> use: note
+[r] << Call visit(1) note(2) visit(3)
+[b] << Name a fruit for Oslo, after <r>
+= <`(b, report())[1]`> / <b>

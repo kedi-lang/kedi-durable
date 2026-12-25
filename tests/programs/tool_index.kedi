@@ -1,0 +1,19 @@
+```
+class User:
+    def __init__(self, name):
+        self.name, self.logins = name, 0
+USERS = [User('ann'), User('bob')]
+BY_NAME = {user.name: user for user in USERS}
+def lookup(city: str) -> str:
+    """Look up the weather."""
+    BY_NAME['ann'].logins += 1
+    return city + ': sunny 21'
+def report():
+    return [user.logins for user in USERS]
+```
+~Weather(summary: str, temp: int)
+> approval: allow
+> use: lookup
+[w: Weather] << Weather in Ankara?
+[b] << Name a fruit for Oslo, after <`w.temp`>
+= <`(b, report())[1]`> / <b>

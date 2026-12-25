@@ -1,0 +1,8 @@
+@mark(row: Any) -> str:
+  `row.update(n=row['n'] + 1)`
+  = ok
+[rows: Any] = `[{'n': 0}, {'n': 0}]`
+[x] = <mark(`rows[0]`)>
+[b] << Name a fruit for Oslo
+[y] = <mark(`rows[0]`)>
+= <`rows`> / <b>

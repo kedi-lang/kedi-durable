@@ -2,14 +2,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_core import to_jsonable_python
 
 from kedi_durable.naming import (
+    around,
     call_path,
     canonical_langchain_messages,
     canonical_pydantic_messages,
     digest_of,
+    within,
 )
 
 
@@ -40,9 +49,21 @@ def test_tool_arguments_named_like_volatile_fields_stay_in_the_digest() -> None:
     def history(record_id: int, usage: str, timestamp: str) -> list:
         return [
             ModelResponse(
-                parts=[ToolCallPart("record", {"id": record_id, "usage": usage, "timestamp": timestamp}, tool_call_id="c1")]
+                parts=[
+                    ToolCallPart(
+                        "record",
+                        {"id": record_id, "usage": usage, "timestamp": timestamp},
+                        tool_call_id="c1",
+                    )
+                ]
             ),
-            ModelRequest(parts=[ToolReturnPart("record", {"id": record_id, "metadata": usage}, tool_call_id="c1")]),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        "record", {"id": record_id, "metadata": usage}, tool_call_id="c1"
+                    )
+                ]
+            ),
         ]
 
     base = pydantic_digest(history(1, "a", "t"))
@@ -84,3 +105,18 @@ class Frame:
 def test_call_path_names_kind_procedure_label_and_offset() -> None:
     frames = [Frame("procedure", "main", None), Frame("invoke", "raw invoke x", Span(42), "main")]
     assert call_path(frames) == "procedure::main@>invoke:main:raw invoke x@42"
+
+
+def test_a_unit_is_found_inside_every_unit_around_it() -> None:
+    """A line in a procedure that a tool calls, which a line in another procedure of a tool did."""
+    program = "program::main@"
+    line = f"python:{program}>python_inline::x@7#0"
+    call = f"tool:{line}>>model::ask@9:call-1"
+    turn = f"turn:{call}>>agent::a@3#0"
+    ended = f"tool:{turn}>>0123456789abcdef#0"
+    inner = f"python:{ended}>>procedure:p:p@1>python_inline::y@2#1"
+    units = [line, call, turn, ended, inner]
+    for place, key in enumerate(units):
+        assert around(key) == units[:place]
+        assert [unit for unit in units if within(key, unit)] == units[:place]
+    assert around(f"wait:{call.partition(':')[2]}") == [line]

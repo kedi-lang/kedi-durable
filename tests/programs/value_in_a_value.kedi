@@ -1,0 +1,17 @@
+```
+LOG = []
+STORE = {'log': LOG, 'names': set()}
+def add(x):
+    LOG.append(x)
+    STORE['names'].add(x['name'])
+    STORE['last'] = x
+def rename(name):
+    STORE['last']['name'] = name
+def report():
+    return STORE['log'] is LOG, STORE['last'] is LOG[-1], LOG, sorted(STORE['names'])
+```
+`add({'name': 'ann'})`
+`add({'name': 'bob'})`
+[b] << Name a fruit for Oslo
+`(b, rename('cem'))`
+= <`report()`> / <b>

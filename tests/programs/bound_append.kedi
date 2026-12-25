@@ -1,0 +1,5 @@
+[rows: Any] = `[]`
+[add: Any] = `rows.append`
+[b] << Name a fruit for Oslo
+`add(b)`
+= <`rows`> / <b>

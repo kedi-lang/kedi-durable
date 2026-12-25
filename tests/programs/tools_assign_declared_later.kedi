@@ -1,0 +1,20 @@
+```
+import time
+def wait(seconds, value=None):
+    time.sleep(seconds)
+    return value
+```
+~Weather(summary: str, temp: int)
+@put(x: str) -> str:
+  > tool:
+      risk: read_only
+  `wait(0.4)`
+  `results.append(x)`
+  = done <x>
+> approval: allow
+> use: put
+[r] << Call put(3)
+[results: list] = `[]`
+[more: int] = `1`
+[b] << Name a fruit for Oslo, after <r>
+= <`(b, results, more)[1:]`>

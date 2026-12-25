@@ -1,0 +1,19 @@
+```
+from dataclasses import dataclass
+@dataclass(frozen=True)
+class Key:
+    city: str
+    day: int
+CACHE = {}
+def keep(key, value):
+    CACHE[key] = value
+```
+@price(city: str) -> str:
+  [k: Any] = `Key(city, 1)`
+  `keep(k, len(city))`
+  = priced
+[r] = `price('Oslo')`
+[b] << Name a fruit for Oslo
+`keep(Key('Rome', 2), 9)`
+[c] << Name a fruit for Rome
+= <`(b, c, CACHE.get(Key('Oslo', 1)), sorted((k.city, v) for k, v in CACHE.items()))[2:]`>

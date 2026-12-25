@@ -1,0 +1,29 @@
+```
+import kedi, time
+LOG = []
+@kedi.tool(risk="read_only")
+def slow(x: str) -> str:
+    """It runs all the time that the other tool's lines need, and changes nothing."""
+    time.sleep(0.4)
+    return "slow " + x
+def put(held, x):
+    row = {"x": x}
+    held.append(row)
+    return row
+```
+@rows(x: str) -> str:
+  > tool:
+      risk: read_only
+  [row: Any] = `put(held, x)`
+  `row.update(first=1)`
+  `LOG.append(row)`
+  `held.append(x)`
+  `row.update(second=2)`
+  = rows <x>
+[held: Any] = `[]`
+> approval: allow
+> use: slow
+> use: rows
+[a] << Call slow(1) rows(2)
+[b] << Name a fruit, after <a>
+= <b> / <`(held, LOG, held[0] is LOG[0])`>

@@ -1,0 +1,16 @@
+```
+LOG = []
+def note(x):
+    LOG.append('n ' + x)
+```
+@mark(x: str) -> Any:
+  `note(x)`
+  [f] << Name a fruit for <x>
+  = `(f, 0)[1]`
+@work(x: str) -> str:
+  [rows: Any] = `[{'a': x}, {'a': x + x}]`
+  `(LOG.append(rows[1]), mark('x'), rows[1].update(n=1))`
+  [b] << Name a fruit for <x>
+  `(b, rows[1].update(z=2))`
+  = <`(b, LOG, rows)[1:]`>
+= <work(q)>

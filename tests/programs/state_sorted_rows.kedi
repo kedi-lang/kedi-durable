@@ -1,0 +1,22 @@
+```
+class Row:
+    def __init__(self, id, rank):
+        self.id, self.rank = id, rank
+class Ranked:
+    def __init__(self, rows=()):
+        self.rows = sorted(rows, key=lambda row: row.rank)
+    def add(self, *row):
+        self.rows = sorted([*self.rows, Row(*row)], key=lambda row: row.rank)
+    def __reduce__(self):
+        return Ranked, (self.rows,)
+TOP = Ranked([Row('a', 1), Row('b', 2)])
+def swap():
+    for row in TOP.rows:
+        row.rank = -row.rank
+    TOP.rows.sort(key=lambda row: row.rank)
+```
+[b] << Name a fruit for Oslo
+`swap()`
+[c] << Name a fruit for Rome
+`TOP.add('c', 0)`
+= <`(b, c, [(row.id, row.rank) for row in TOP.rows])[2]`>

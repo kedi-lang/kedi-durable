@@ -1,0 +1,20 @@
+```
+ROWS = [{'n': 0}, {'n': 0}]
+SEEN = {}
+def bump():
+    ROWS[0]['n'] += 1
+def see():
+    SEEN['row'] = ROWS[0]
+def report():
+    return ROWS, SEEN['row'] is ROWS[0]
+```
+@inner(x: str) -> str:
+  `bump()`
+  = ok
+@outer(x: str) -> str:
+  [y] = `inner(x + '!')`
+  = <y>
+[a] = `outer('one')`
+`see()`
+[b] << Name a fruit for Oslo
+= <`(b, report())[1]`> / <b>

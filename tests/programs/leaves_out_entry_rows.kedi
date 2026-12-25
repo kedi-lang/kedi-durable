@@ -1,0 +1,27 @@
+```
+class Entry:
+    def __init__(self, row):
+        self.row, self.seen = row, 0
+class Store:
+    def __init__(self):
+        self.rows, self.by_name = [], {}
+    def add(self, name):
+        row = {"name": name}
+        self.rows.append(row)
+        self.by_name[name] = Entry(row)
+        return self.by_name[name]
+    def __getstate__(self):
+        return {"rows": self.rows}
+STORE = Store()
+```
+@inside(name: str) -> str:
+  [n: int] = `len(STORE.by_name)`
+  `STORE.by_name[name].row.update(at=n)`
+  [f] << Name a fruit for <name>
+  = <f>
+@late(e: Any) -> str:
+  `(setattr(e, "seen", 1), e.row.update(late=1))`
+  = done
+[x: str] = `(e := STORE.add("a"), str(inside("a")), str(late(e)))[1]`
+[b] << Name a fruit for Oslo
+= <`(b, x, [(e.row, e.seen, e.row is STORE.rows[0]) for e in STORE.by_name.values()], STORE.rows)[2:]`>

@@ -1,0 +1,20 @@
+```
+class Rows(list):
+    """A list that counts what was put into it, which is no part of its state."""
+    def __init__(self):
+        super().__init__()
+        self.count, self.last = 0, None
+    def put(self, row):
+        self.append(row)
+        self.count += 1
+        self.last = row
+    def __getstate__(self):
+        return {}
+ROWS = Rows()
+```
+`ROWS.put({"n": 1})`
+[b] << Name a fruit for Oslo
+`ROWS.put({"n": 2})`
+[c] << Name a fruit for Rome
+`ROWS.last.update(z=1)`
+= <`(b, c, ROWS.count, list(ROWS), ROWS.last is ROWS[-1])[2:]`>

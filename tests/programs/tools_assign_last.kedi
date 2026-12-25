@@ -1,0 +1,19 @@
+```
+import time
+def wait(x):
+    time.sleep(0.2 * int(x))
+```
+~Row(name: str, n: int)
+@put(x: str) -> str:
+  > tool:
+      risk: read_only
+  `wait(x)`
+  [last] := `{'name': 'r' + x, 'n': int(x)}`
+  = done <x>
+> approval: allow
+> use: put
+[last: Row] = `{'name': 'none', 'n': 0}`
+[r] << Call put(3) put(1) put(2)
+[b] << Name a fruit for Oslo, after <r>
+[c: str] = `str(b)`
+= <`(c, last.name)[1]`>

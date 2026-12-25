@@ -1,0 +1,23 @@
+```
+class Basket:
+    """Its total is no part of its state."""
+    total = 0
+    def __init__(self):
+        self.items = []
+    def add(self, n):
+        self.items.append(n)
+        self.total += n
+    def count(self):
+        self.total += 100
+        return self
+    def __getstate__(self):
+        return {"items": self.items}
+```
+[baskets: Any] = `[Basket(), Basket()]`
+`baskets[0].add(1)`
+`baskets[1].add(2)`
+[b] << Name a fruit for Oslo
+[one: Any] = `baskets.pop().count()`
+[c] << Name a fruit for Rome
+`one.add(3)`
+= <`(b, c, one.items, one.total, [x.total for x in baskets])[2:]`>

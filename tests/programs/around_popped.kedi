@@ -1,0 +1,13 @@
+```
+LOG = []
+```
+@take(x: str) -> Any:
+  [r: Any] = `LOG.pop()`
+  [f] << Name a fruit for <x>
+  = `(f, r)[1]`
+@work(x: str) -> str:
+  [row: Any] = `{'a': x}`
+  [n: Any] = `(LOG.append(row), take('x').update(n=1), len(LOG))[2]`
+  [b] << Name a fruit for <x>
+  = <`(b, LOG, row, n)[1:]`>
+= <work(q)>

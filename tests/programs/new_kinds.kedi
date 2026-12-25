@@ -1,0 +1,52 @@
+```
+from collections import Counter, OrderedDict, defaultdict, deque
+class Bag(list):
+    """Has items, an attribute, and itself."""
+class Words(set):
+    pass
+class Registry(dict):
+    pass
+class Point:
+    __slots__ = ("x", "next")
+HELD = {}
+def fill():
+    one, bag, point = {"n": 1}, Bag(), Point()
+    bag.extend([one, 2, bag])
+    bag.label = "bag"
+    point.x, point.next = one, point
+    registry = Registry(a=one)
+    registry.owner = bag
+    HELD.update(
+        one=one, bag=bag, words=Words({"a"}), registry=registry, point=point,
+        queue=deque([one], maxlen=2), order=OrderedDict(b=one, a=2),
+        rows=defaultdict(list, k=[one]), count=Counter("aab"),
+    )
+def use(n):
+    HELD["one"]["n"] += n
+    HELD["bag"].append(n)
+    HELD["words"].add(str(n))
+    HELD["registry"][n] = HELD["point"]
+    HELD["queue"].append(n)
+    HELD["order"].move_to_end("b")
+    HELD["rows"][n].append(n)
+    HELD["count"].update("b" * n)
+def told():
+    one, bag, point = HELD["one"], HELD["bag"], HELD["point"]
+    same = [
+        bag[0] is one, bag[2] is bag, point.x is one, point.next is point,
+        HELD["registry"]["a"] is one, HELD["registry"].owner is bag, HELD["registry"][1] is point,
+        HELD["order"]["b"] is one, HELD["rows"]["k"][0] is one,
+    ]
+    return [
+        same, one, bag[1], bag[3:], bag.label, sorted(HELD["words"]), list(HELD["queue"]),
+        HELD["queue"].maxlen, list(HELD["order"]), list(HELD["rows"].items()), HELD["count"].most_common(),
+        [type(value).__name__ for value in HELD.values()],
+    ]
+```
+`fill()`
+[b] << Name a fruit for Oslo
+`use(1)`
+[c] << Name a fruit for Rome
+`use(2)`
+[d] << Name a fruit for Bern
+= <`(b, c, d, told())[3]`>
