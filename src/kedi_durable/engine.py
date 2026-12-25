@@ -128,6 +128,7 @@ class Unit:
     site: str | None = None  # a turn's call: the statement of its turn, where it is approved
     code: Any = None  # the program's code that runs, if known (reach.Values.reach); () for none
     given: tuple[Any, ...] = ()  # what a line that replays put into the preludes (bindings.Replay)
+    astray: str | None = None  # why a line's record does not fit what the bindings hold now
     # A line's: it is where it began, before a unit that ended beside it; its turn has come (it had
     # to wait for that); it runs now, after it waited for lines beside it; what a replay does to the
     # bindings.
@@ -402,6 +403,10 @@ class DurableRun:
             # value) is done again too.
             self.preludes.void([unit.key])
             self._make_void(unit, inside)
+            return None
+        if unit.astray is not None and self.divergence != "strict":
+            self._conflict(f"{unit.astray}: running it again")
+            self._make_void(unit, [unit.key])
             return None
         return record
 

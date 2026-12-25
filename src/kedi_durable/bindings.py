@@ -694,28 +694,24 @@ class Replay:
             for target, (value, _) in self.found().items()
         }
 
-    def check(self, run: DurableRun, label: str) -> None:
-        """Before a write, its value must be in the state the write found it in."""
+    def astray(self, run: DurableRun, label: str) -> str | None:
+        """Before a write, its value must be in the state the write found it in. This tells what
+        is not, and why."""
         name = self._strayed
-        if name is not None:
-            did = self._found[name][1]
-            cut = run.preludes.cut(self._gone[name][0]) if name in self._gone else None
-            if cut is not None:
-                raise run.stop(
-                    Divergence(
-                        f"{label} {did} {name!r} while {cut} was at work on what that holds. The "
-                        "run ended before that line did, so no record has what it had done by then"
-                    )
-                )
-            raise run.stop(
-                Divergence(
-                    f"{label} {did} {name!r}, and on resume {name!r} is not in the state "
-                    f"it {did} it from: units that write one value replayed in another "
-                    "order than they ran, or the value comes from something that is not "
-                    "recorded (the prelude) and differs now. The run stops rather than "
-                    "lose a write."
-                )
+        if name is None:
+            return None
+        did = self._found[name][1]
+        cut = run.preludes.cut(self._gone[name][0]) if name in self._gone else None
+        if cut is not None:
+            return (
+                f"{label} {did} {name!r} while {cut} was at work on what that holds. The run "
+                "ended before that line did, so no record has what it had done by then"
             )
+        return (
+            f"{label} {did} {name!r}, and on resume {name!r} is not in the state it {did} it "
+            "from: units that write one value replayed in another order than they ran, or the "
+            "value comes from something that is not recorded (the prelude) and differs now"
+        )
 
     def apply(self, run: DurableRun, label: str) -> dict[str, Any]:
         """Make the writes. Returns the record: the line's ``result``, or its ``error``."""

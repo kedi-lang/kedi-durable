@@ -124,7 +124,9 @@ def replayed(line: Line, record: RecordedUnit, **told: Any) -> Any:
 
     run: Any = SimpleNamespace(stop=stop, preludes=None)
     replay = bindings.Replay(line, record, **told)
-    replay.check(run, "a line")
+    astray = replay.astray(run, "a line")
+    if astray is not None:
+        raise Divergence(astray)
     return replay.apply(run, "a line")["result"]
 
 

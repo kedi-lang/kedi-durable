@@ -1332,10 +1332,12 @@ class DurableHook:
 
                 def again() -> None:
                     with self._writes.line(open_windows(), replay):
-                        replay.check(run, unit.label)
+                        if unit.astray is not None:
+                            raise run.stop(Divergence(unit.astray))
                         did.append(replay.apply(run, unit.label))
 
                 unit.given, unit.again = replay.given, again
+                unit.astray = replay.astray(run, unit.label)
 
         def runs() -> None:
             unit.code = Line(runtime, python.names(), python.bindings())

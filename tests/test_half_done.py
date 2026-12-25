@@ -195,6 +195,17 @@ def test_the_run_is_cut_in_one_of_them(line: str, who: str, tmp_path: Path) -> N
         assert again.stdout == third.stdout == whole
 
 
+def test_a_lenient_run_does_a_line_again_that_its_record_does_not_fit(tmp_path: Path) -> None:
+    program, journal = write(tmp_path, "a row beside it", "the program"), tmp_path / "j.sqlite"
+    whole = starts(program, tmp_path / "whole.sqlite").stdout
+    assert starts(program, journal, CUT="long").returncode == 9
+    strict = starts(program, journal)
+    assert strict.returncode and "at work on what that holds" in strict.stderr
+    again, third = [starts(program, journal, DIVERGENCE="lenient") for _ in range(2)]
+    assert again.stdout == third.stdout == whole, again.stderr[-2000:]
+    assert "no record has what it had done by then: running it again" in again.stderr
+
+
 @pytest.mark.parametrize("line", ["a row beside it", "another part", "the inner list"])
 def test_the_line_around_them_is_cut_and_runs_again(line: str, tmp_path: Path) -> None:
     """Its record tells what they did, though it began again after that."""
