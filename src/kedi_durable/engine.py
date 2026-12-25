@@ -465,7 +465,7 @@ class DurableRun:
         if not again:
             return False
         message = f"{back}. Going back to before that: {_run(again)}"
-        calls = any(unit.began is not None for unit in again)
+        calls = any(unit.kind == "tool" for unit in again)
         if calls and self.interrupted_tools == "ask" and not self._agreed(f"{message}; go back?"):
             print("kedi-durable: not going back: nobody agreed to it", file=sys.stderr, flush=True)
             return False
@@ -1092,7 +1092,7 @@ def _wait_of(call: Unit) -> str:
 
 def _run(units: list[RecordedUnit]) -> str:
     """Words for finished units that run again."""
-    calls = ", ".join(unit.label for unit in units if unit.began is not None)
+    calls = ", ".join(unit.label for unit in units if unit.kind == "tool")
     among = f" ({calls} among them)" if calls else ""
     return f"{len(units)} finished step{'s run' if len(units) > 1 else ' runs'} again{among}"
 

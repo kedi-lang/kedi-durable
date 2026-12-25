@@ -153,6 +153,7 @@ class Assembly:
         self._held: dict[int, Held] = {}  # of those whose classes have a say in what is written
         self._others: dict[int, Any] = {}  # those in the tables that get none
         self._late = False  # whether objects are made of their contents
+        self._apart: set[int] = set()  # those in the tables, if so
         self._later: dict[Reference, _Later] = {}
         self.names: Named = {}
         """The names of the objects that got contents, by their ids."""
@@ -241,11 +242,13 @@ class Assembly:
     def _give_all(self) -> None:
         late = any(type(obj) is _Later for _, obj, _ in self._contents.values())
         self._late = late or bool(self._later)
+        if self._late:
+            self._apart = {id(obj) for _, _, _, objects, *_ in self._loads for obj in objects}
         waiting: dict[int, None] = {}
         for ident, (_, obj, parts) in self._contents.items():
             own, is_new = self._held.get(ident), ident in self._new
             asks = type(obj) is _Later or not asks_nothing(type(obj), parts, own, is_new)
-            if asks or (self._late and (_is_late(parts) or (own and _is_late(own)))):
+            if asks or (self._late and (self._is_late(parts) or (own and self._is_late(own)))):
                 waiting[ident] = None
             else:
                 give(obj, parts, own, is_new)
@@ -307,13 +310,26 @@ class Assembly:
     def _made(self, obj: Any) -> Any:
         return obj._made if type(obj) is _Later else obj
 
+    def _is_late(self, parts: Any) -> bool:
+        """Whether an object that was not there when the parts were loaded is in them. What another
+        object in them holds is not theirs."""
+        kind = type(parts)
+        if kind is dict:
+            parts = (*parts, *parts.values())
+        elif kind is not list and not isinstance(parts, tuple):
+            return kind is _Later
+        return kind is _LaterMethod or any(
+            type(part) is _Later or (id(part) not in self._apart and self._is_late(part))
+            for part in parts
+        )
+
     def _with_made(self, parts: Any) -> Any:
         """These parts, with the objects in them that were made since."""
-        if not self._late or not _is_late(parts):
-            return parts
         kind = type(parts)
         if kind is _Later:
             return parts._made
+        if not self._late or id(parts) in self._apart or not self._is_late(parts):
+            return parts
         if kind is _LaterMethod:
             return getattr(parts[0]._made, parts[1])
         if kind is dict:
@@ -332,13 +348,3 @@ def _told(what: Any) -> Iterator[None]:
     except Exception as error:
         name = getattr(what, "__qualname__", what)
         raise Unrecordable(f"{name} does not take its recorded state: {error!r}") from error
-
-
-def _is_late(parts: Any) -> bool:
-    """Whether an object that was not there when the parts were loaded is in them."""
-    kind = type(parts)
-    if kind is dict:
-        return any(map(_is_late, (*parts, *parts.values())))
-    if kind is list or isinstance(parts, tuple):
-        return kind is _LaterMethod or any(map(_is_late, parts))
-    return kind is _Later
