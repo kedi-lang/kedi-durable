@@ -64,15 +64,9 @@ def artifact_lifetime(keep: bool, expiry: str | float | None) -> str | None:
         return "keep"
     if expiry is None:
         return None
-    from kedi.artifacts.policy import ArtifactPolicyError, parse_duration
+    from kedi.artifacts.policy import parse_duration
 
-    try:
-        seconds = parse_duration(expiry, field_name="artifact_expiry")
-    except ArtifactPolicyError as error:
-        raise ValueError(str(error)) from error
-    if seconds is None or seconds <= 0:
-        raise ValueError("artifact_expiry must be a positive duration, such as '24h'")
-    return repr(float(seconds))
+    return repr(parse_duration(expiry, field_name="artifact_expiry"))
 
 
 def versions() -> dict[str, str]:

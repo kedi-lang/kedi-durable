@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import itertools
+import sys
 import threading
 from concurrent.futures import Future
 from contextvars import Context
@@ -11,6 +13,7 @@ from typing import Any
 
 import pytest
 
+import kedi_durable
 from kedi_durable.engine import (
     ConcurrentRepeat,
     Divergence,
@@ -105,6 +108,53 @@ def test_ask_stops_an_interrupted_tool_unless_confirmed(journal: Journal) -> Non
     assert (
         confirmed.run(confirmed.name("tool", "d", "tool t()", call_id="c1"), lambda: "ok") == "ok"
     )
+
+
+@pytest.mark.parametrize(
+    ("typed", "goes_on"), [("y\n", True), (" YES \n", True), ("\n", False), ("", False)]
+)
+def test_ask_asks_on_a_terminal(
+    journal: Journal,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    typed: str,
+    goes_on: bool,
+) -> None:
+    terminal = io.StringIO(typed)
+    monkeypatch.setattr(terminal, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdin", terminal)
+    started = RecordedUnit("tool", "started", "d", None, "tool t()")
+    journal.put_unit("r", "tool:s:c1", started).result()
+    run = make_run(journal, interrupted_tools="ask")
+    unit = run.name("tool", "d", "tool t()", call_id="c1")
+    if goes_on:
+        assert run.run(unit, lambda: "ok") == "ok"
+    else:
+        with pytest.raises(UnknownOutcome, match="its outcome is unknown"):
+            run.run(unit, lambda: "ok")
+    out, err = capsys.readouterr()
+    assert not out and err.startswith("kedi-durable: tool t() started in an earlier attempt")
+    assert "; run it again? [y/N] " in err
+
+
+@pytest.mark.parametrize(
+    ("settings", "what"),
+    [
+        ({"interrupted_tools": "again"}, "interrupted_tools must be 'rerun' or 'ask'"),
+        ({"divergence": "loose"}, "divergence must be 'strict' or 'lenient'"),
+        ({"artifact_expiry": "0s"}, "artifact_expiry must be greater than zero"),
+        ({"artifact_expiry": "soon"}, "artifact_expiry must be seconds or a value such as"),
+        ({"artifact_expiry": "1h", "keep_artifacts": True}, "not both"),
+    ],
+)
+def test_a_wrong_setting_is_told_before_anything_is_recorded(
+    tmp_path: Path, settings: dict[str, Any], what: str
+) -> None:
+    program = tmp_path / "p.kedi"
+    program.write_text("= done\n")
+    with pytest.raises(ValueError, match=what):
+        kedi_durable.run(program, run_id="r", journal=tmp_path / "j.sqlite", **settings)
+    assert [*tmp_path.iterdir()] == [program]
 
 
 def test_a_tool_that_raises_forgets_its_start(journal: Journal) -> None:
