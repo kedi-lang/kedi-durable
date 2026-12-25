@@ -257,6 +257,42 @@ def test_a_line_that_runs_again_and_puts_another_row_into_a_value(
     assert run("r") == '[{"n":0,"z":1},"x"]'
 
 
+REFUSES = """```
+import os
+import threading
+ROWS = []
+class Row:
+    def __init__(self, n):
+        self.n, self.lock = n, threading.Lock()
+    def __getstate__(self):
+        return {'n': self.n}
+    def __setstate__(self, state):
+        if os.environ.get('REFUSES'):
+            raise KeyError('no such row')
+        self.__init__(**state)
+```
+`ROWS.append(Row(1))`
+[a] << Name a fruit for Oslo
+`(a, vars(ROWS[0]).update(n=ROWS[0].n + 1))`
+= <`str(ROWS[0].n)`>
+"""
+
+
+def test_a_class_that_does_not_take_its_recorded_state_stops_the_run(
+    tmp_path: Path, script: Script, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = tmp_path / "refuses.kedi"
+    program.write_text(REFUSES)
+    run = durable(program, tmp_path, script)
+    assert run("r", 1) == "cut"
+    monkeypatch.setenv("REFUSES", "1")
+    what = r"Row does not take its recorded state: KeyError\('no such row'\)"
+    with pytest.raises(KediExecutionError, match=what):
+        run("r")
+    monkeypatch.delenv("REFUSES")
+    assert run("r") == "2"
+
+
 KEEPER = """```
 import kedi
 LOG = []
