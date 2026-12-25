@@ -17,7 +17,7 @@ that only a calling procedure holds.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Set
+from collections.abc import Callable, Iterator, Set
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -27,9 +27,9 @@ from typing import Any
 from kedi.promise import KediPromise
 
 from . import codec
-from .contents import OPAQUE, Look, look, mark, mark_of
-from .objects import ATOMS
-from .writes import Target, Writes
+from .contents import Look, look
+from .objects import ATOMS, holds_the_same, writes_itself
+from .writes import Writes
 
 _open: ContextVar[tuple[Window, ...]] = ContextVar("kedi_durable_windows", default=())
 
@@ -45,12 +45,11 @@ class _Value:
     runtime: Any  # the program it is a value of
     value: Any
     look: Look
-    mark: Any
 
 
 class Window:
     """``scopes``: the scopes the running statement sees, each with its program's runtime.
-    ``own``: the objects of the preludes, which a binding can be, or hold.
+    ``own`` gives the objects of the preludes, which a binding can be, or hold.
     ``handler``: an approval handler that is told of a recorded answer, so it keeps its own state
     across a resume, and what it does to itself is not a change the run would lose."""
 
@@ -58,7 +57,7 @@ class Window:
         self,
         writes: Writes,
         scopes: list[tuple[Any, dict[str, Any]]],
-        own: codec.Own = codec.NOTHING,
+        own: Callable[[], codec.Own] = lambda: codec.NOTHING,
         handler: Any = None,
     ) -> None:
         self._writes = writes
@@ -67,16 +66,15 @@ class Window:
         self._handler = handler
         self._assigned: list[str] = []
         self._opening = writes.open_window()
-        self._values: dict[Target, _Value] = {}
+        self._values: dict[int, _Value] = {}  # by their ids
+        names = own()
         for owner, scope in scopes:
             for name, raw in list(dict.items(scope)):
                 value = codec.settled(raw)
-                target = "object", id(value)
                 # A value that cannot change in place can only be assigned over: see `assigned`.
-                if target in self._values or id(value) in own.names or _is_fixed(value):
+                if id(value) in self._values or id(value) in names.names or _is_fixed(value):
                     continue
-                found = look(value, owner, own)
-                self._values[target] = _Value(name, owner, value, found, mark_of(value, found))
+                self._values[id(value)] = _Value(name, owner, value, look(value, owner, names))
         self._opened = writes.moment()
 
     @contextmanager
@@ -106,33 +104,53 @@ class Window:
 
     def changed(self) -> list[str]:
         """The names of the values the code in the window changed."""
-        closing = self._writes.moment()
-        now = {
-            target: mark(value.value, value.runtime, self._own)
-            for target, value in self._values.items()
-        }
+        closing, own = self._writes.moment(), self._own()
+        now = [
+            (value, look(value.value, value.runtime, own))
+            for ident, value in self._values.items()
+            if ident not in own.names  # what becomes of these is told for the preludes
+        ]
         closed = self._writes.moment()
         found = set(self._assigned)
-        for target, value in self._values.items():
-            was, left = value.mark, now[target]
-            if value.value is self._handler or was is OPAQUE:
+        for value, left in now:
+            was = value.look
+            if value.value is self._handler or not isinstance(was.mark, bytes):
                 continue
-            if left != was and not self._recorded(target, was, left, closing, closed):
+            if left.mark != was.mark and not all(
+                self._recorded(value, item, was.inside(ident), left.inside(ident), closing, closed)
+                for ident, (_, item) in left.met.items()
+            ):
                 found.add(value.name)
         return sorted(found)
 
-    def _recorded(self, target: Target, was: Any, now: Any, closing: float, closed: float) -> bool:
-        """Whether lines' records account for the change: between the lines that could write the
-        value, and before the first and after the last, it must not have changed."""
+    def _recorded(
+        self, value: _Value, item: Any, was: Any, now: Any, closing: float, closed: float
+    ) -> bool:
+        """Whether an object of a value is as it was (its own contents), or lines' records account
+        for the change: between the lines that could write it, and before the first and after the
+        last, it must not have changed. (None: other records tell of it, or it was not there.)"""
+
+        def same(one: Any, other: Any) -> bool:
+            if one is None or other is None or holds_the_same(type(item), one, other):
+                return True
+            if not writes_itself(type(item)):
+                return False
+            # Such a class can make what it writes anew every time.
+            marks = {look(each, value.runtime).mark for each in (one, other)}
+            return len(marks) == 1 and isinstance(*marks, bytes)
+
+        if was is not None and same(was, now):
+            return True
         state, covered = was, float(self._opened)
-        for write in self._writes.of(target, self._opening, closed):
+        for write in self._writes.of(id(item), self._opening, closed):
             if self in write.inside:
                 continue
-            if write.began > covered and write.found != state:
+            found, left = write.states(id(item))
+            if write.began > covered and not same(state, found):
                 return False
             if write.ended >= covered:
-                state, covered = write.left, write.ended
-        return covered > closing or state == now
+                state, covered = left, write.ended
+        return covered > closing or same(state, now)
 
 
 def _is_fixed(value: Any) -> bool:

@@ -57,6 +57,7 @@ import threading
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass, field
+from functools import partial
 from math import inf
 from operator import attrgetter
 from typing import Any, NoReturn
@@ -69,6 +70,7 @@ from .naming import around, within
 from .objects import ATOMS, comes_in_parts, is_definition, is_same_view, writes_itself
 from .reach import GONE, Line, Name, Values, adopted_name, is_adopted
 from .store import RecordedUnit
+from .writes import Writes
 
 
 @dataclass
@@ -135,7 +137,8 @@ class _Running:
 class Preludes:
     """The values of the preludes of a run's program and of the Kedi modules it imports.
 
-    ``recorded``: the run's units (the engine's, as they are now). ``asked_again``: whether a
+    ``recorded``: the run's units (the engine's, as they are now). ``writes`` is told of what a
+    binding holds, when that is no value here any more. ``asked_again``: whether a
     finished approval is asked again when the run comes to it. ``conflict`` is told of a value
     that the records and this attempt cannot both be right about: it raises to stop the run, or
     returns for a run that goes on with the value as it is.
@@ -146,12 +149,14 @@ class Preludes:
     def __init__(
         self,
         recorded: Mapping[str, RecordedUnit],
+        writes: Writes,
         *,
         asked_again: Callable[[str], bool],
         conflict: Callable[[str, int | None], NoReturn],
     ) -> None:
         self.lock = threading.RLock()
         self._recorded = recorded
+        self._writes = writes
         self._conflict = conflict
         self._modules: dict[str, Any] = {}  # each module's runtime
         self._main = ""  # the program, among them
@@ -344,12 +349,8 @@ class Preludes:
                     twice[name] = [*twice.get(name, ()), *later] or [own]
             twice = {name: states for name, states in twice.items() if states}
             if twice:
-                self._conflict(
-                    f"{self._said(min(twice))} already holds what {self._label(key)} did to it, or part "
-                    "of it, from the record of another unit, and that runs again now: the value "
-                    "would have it twice",
-                    self._first_of(state.unit for states in twice.values() for state in states),
-                )
+                units = (state.unit for states in twice.values() for state in states)
+                self._has_twice(min(twice), key, units)
             reached = self._now.reach(code)
             self._catch_up(key, reached)
             self._running[key] = _Running(code, reached, self._finds(key, reached))
@@ -471,7 +472,7 @@ class Preludes:
         still come to them, when it runs again.)"""
         answer = payload if isinstance(payload, Answer) else None
         ran = self._running.pop(unit.key, _Running(None, set()))
-        given_up: set[Name] = set()
+        given_up: dict[Name, Any] = {}
         if ran.line is not None:
             if answer is not None:
                 answer = self._adopt(unit, ran, answer)
@@ -480,7 +481,7 @@ class Preludes:
         self._look()
         stale = self._not_reached(unit.key) if done else []
         held = {} if answer is None else self._known.taken(answer)
-        reached = self._reach(ran) | given_up
+        reached = self._reach(ran) | given_up.keys()
         looks = self._changes(
             reached if unit.kind == "python" else self._now.names, {*ran.found, *ran.owed}
         )
@@ -513,6 +514,8 @@ class Preludes:
             self._known.forget(name)
             if name not in self._states:
                 self._held.pop(name, None)
+        for (module, _), value in given_up.items():
+            self._writes.recorded(partial(look, value, self._modules[module], self.own()))
         return did, payload, stale
 
     def _look_beside(self, reached: set[Name], looks: dict[Name, Look]) -> None:
@@ -615,18 +618,16 @@ class Preludes:
         """The record of the start of a line that runs."""
         return self._recorded[key].seq
 
-    def _give_up(self) -> set[Name]:
+    def _give_up(self) -> dict[Name, Any]:
         """What a binding holds is no value here any more once no line runs that was given a part of
         it. The record that comes next has its objects, as what the value lost."""
         lines = [run.line for run in self._running.values() if run.line is not None]
-        over = {
+        over = [
             name
             for name in self._adopted
             if not any(line.has(self._known.showing(name)) for line in lines)
-        }
-        for name in over:
-            del self._adopted[name]
-        return over
+        ]
+        return {name: self._adopted.pop(name) for name in over}
 
     def _said_of(
         self,
@@ -922,6 +923,13 @@ class Preludes:
         record = self._recorded.get(key)
         return record is not None and record.status == "done"
 
+    def _has_twice(self, name: Name, key: str, units: Iterable[str]) -> None:
+        self._conflict(
+            f"{self._said(name)} already holds what {self._label(key)} did to it, or part of it, from "
+            "the record of another unit, and that runs again now: the value would have it twice",
+            self._first_of(units),
+        )
+
     def _put(self, due: Mapping[Name, _State], key: str) -> None:
         for name in [name for name, state in due.items() if self._is_as_made(name, state)]:
             held, state = self._as_held(name), due[name]
@@ -933,6 +941,10 @@ class Preludes:
         if not due:
             return
         self._look()
+        for name, state in due.items():
+            for other in self._running:  # one that ended before, and has done nothing yet this time
+                if name in self._changed_before.get(other, ()) and self._ended[other] < state.order:
+                    self._has_twice(name, other, [state.unit])
         beside, tops = self._beside(key), self._tops()
         for name in due:
             held = self._as_held(name)

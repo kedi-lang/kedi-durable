@@ -11,7 +11,7 @@ from kedi.promise import KediPromise
 
 from kedi_durable import codec, contents
 from kedi_durable.window import Window, open_windows
-from kedi_durable.writes import Target, Writes
+from kedi_durable.writes import Writes
 
 
 class Values:
@@ -20,11 +20,10 @@ class Values:
     def __init__(self, *objects: Any) -> None:
         self.objects = objects
 
-    def found(self) -> dict[Target, tuple[Any, Any]]:
-        return {("object", id(o)): (o, contents.mark(o, None)) for o in self.objects}
+    def found(self) -> dict[int, contents.Look]:
+        return {id(o): contents.look(o, None) for o in self.objects}
 
-    def left(self) -> dict[Target, Any]:
-        return {("object", id(o)): contents.mark(o, None) for o in self.objects}
+    left = found
 
 
 class Program:
@@ -74,7 +73,8 @@ def test_a_binding_that_is_or_holds_a_preludes_object_did_not_change_with_it() -
     program = Program()
     log: list[str] = []
     program.scope.update(log=log, table={"log": log})
-    window = program.window(own=codec.Own({id(log): ((0, ("main", "LOG"), 0), log)}))
+    own = codec.Own({id(log): ((0, ("main", "LOG"), 0), log)})
+    window = program.window(own=lambda: own)
     log.append("a")
     assert window.changed() == []
     program.scope["table"]["other"] = 1
@@ -112,6 +112,62 @@ def test_a_change_before_or_between_lines_is_the_windows() -> None:
     with program.line():
         reads.append(len(program.seen))
     assert reads == [2] and window.changed() == OURS
+
+
+def test_a_line_that_was_given_a_part_of_a_value_records_its_change() -> None:
+    program, row = Program(), {"n": 1}
+    program.scope["rows"] = [row]
+    window = program.window()
+    with program.writes.line((), Values(row)):
+        row["line"] = 1
+    with program.writes.line((), Values(program.scope["rows"])):
+        program.scope["rows"].append("line")
+    assert window.changed() == []
+    row["window"] = 1
+    assert window.changed() == ["rows"]
+
+
+def test_a_part_of_a_value_that_a_prelude_holds_for_a_while() -> None:
+    """The preludes' records tell of it then, and lines of the rest of the value."""
+    program, row = Program(), {"n": 1}
+    rows = program.scope["rows"] = [row]
+    names: dict[int, Any] = {}
+    window = program.window(own=lambda: codec.Own(dict(names)))
+    with program.writes.line((), Values(rows)):
+        rows.append({"n": 2})
+    names[id(row)] = (0, ("main", "LOG"), 1), row
+    row["tool"] = 1
+    assert window.changed() == []
+    names[id(rows)] = (0, ("main", "HELD"), 0), rows
+    rows.append({"n": 3})
+    assert window.changed() == []
+    names.clear()
+    program.writes.recorded(lambda: contents.look(rows, None))
+    assert window.changed() == []
+    row["window"] = 1
+    assert window.changed() == ["rows"]
+
+
+class Counted:
+    """Its state is a new list every time."""
+
+    def __init__(self) -> None:
+        self.n = 0
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"n": [self.n]}
+
+
+def test_a_value_whose_class_writes_it_anew_every_time() -> None:
+    program, counted = Program(), Counted()
+    rows = program.scope["rows"] = [counted]
+    window = program.window()
+    for _ in range(2):
+        with program.writes.line((), Values(rows)):
+            rows.append("line")
+    assert window.changed() == []
+    counted.n += 1
+    assert window.changed() == ["rows"]
 
 
 def test_a_line_that_was_running_when_a_window_opened_records_the_change() -> None:

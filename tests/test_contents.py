@@ -20,7 +20,7 @@ import pytest
 from kedi.promise import KediPromise
 
 from kedi_durable import codec
-from kedi_durable.contents import BUSY, OPAQUE, SKIP, look, look_aside, mark, snapshot, state
+from kedi_durable.contents import BUSY, OPAQUE, SKIP, look, look_aside, snapshot, state
 from kedi_durable.objects import fill, is_definition
 
 
@@ -77,8 +77,8 @@ def test_a_value_that_holds_itself() -> None:
 
 def test_what_a_value_shows_of_its_type() -> None:
     assert not alike([1], [True]) and not alike([0.0], [-0.0]) and not alike([1], (1,))
-    assert mark(0.0, runtime()) != mark(-0.0, runtime()) and mark(1, runtime()) != mark(1.0, None)
-    assert snapshot("text", runtime()) is SKIP and mark("text", None) == mark("text", None)
+    assert state(0.0, runtime()) != state(-0.0, runtime()) and state(1, None) != state(1.0, None)
+    assert snapshot("text", runtime()) is SKIP
     assert state("text", runtime()) == state("text", runtime()) != state("other", runtime())
 
 
@@ -96,7 +96,7 @@ def test_an_answer_that_has_not_come_is_not_waited_for() -> None:
 def test_what_pickle_cannot_write_has_no_contents() -> None:
     stray = eval("lambda: 1", {"__builtins__": {}})
     for value in (threading.Lock(), (i for i in ()), [stray], {"a": sys.stdout}):
-        assert contents(value, runtime()) is OPAQUE and mark(value, runtime()) is OPAQUE
+        assert contents(value, runtime()) is OPAQUE and state(value, runtime()) is None
     assert contents([json, print, Node, len], runtime()) != contents([os, print, Node, len], None)
 
 
@@ -113,8 +113,7 @@ def test_a_value_whose_lock_is_held_is_being_changed() -> None:
     held = Guarded()
     own = codec.Own({id(held): ((0, ("main", "STORE"), 0), held)})
     with held.lock:
-        assert contents([held], runtime()) is BUSY
-        assert mark(held, runtime()) is OPAQUE and state(held, runtime()) is None
+        assert contents([held], runtime()) is BUSY and state(held, runtime()) is None
         assert isinstance(contents([held], runtime(), own), bytes)  # it goes by its name there
     assert isinstance(contents([held], runtime()), bytes)
 

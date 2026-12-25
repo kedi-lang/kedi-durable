@@ -45,7 +45,6 @@ from .naming import (
 )
 from .reach import GONE, Line
 from .window import Window, open_windows
-from .writes import Writes
 
 _RESPONSE = TypeAdapter(ModelResponse)
 _WAITS = (ApprovalRequired, CallDeferred)
@@ -463,7 +462,6 @@ class DurableHook:
         # The turn calls named in this process: a turn that failed and is tried again here has
         # them behind it, so the calls of the new try are new.
         self._named_calls: set[str] = set()
-        self._writes = Writes()
 
     def run_started(self, runtime: Any) -> None:
         """A program starts, its prelude has run. (A module the program imports is one too: its own
@@ -560,7 +558,7 @@ class DurableHook:
             return
         told = handler if callable(getattr(handler, "restore", None)) else None
         values = run.preludes.marks() if kept is not None else {}
-        window = Window(self._writes, _durability()._scopes(), run.preludes.own(), told)
+        window = Window(run.writes, _durability()._scopes(), run.preludes.own, told)
         unit.windows.append(window)
 
         def check() -> None:
@@ -1331,7 +1329,7 @@ class DurableHook:
                 replay = replays(record, *began, late=late)
 
                 def again() -> None:
-                    with self._writes.line(open_windows(), replay):
+                    with run.writes.line(open_windows(), replay):
                         if unit.astray is not None:
                             raise run.stop(Divergence(unit.astray))
                         did.append(replay.apply(run, unit.label))
@@ -1350,7 +1348,7 @@ class DurableHook:
             program = run.preludes.watched(unit.key, partial(bindings.Watch, python))
             watched.append(program)
             with (
-                self._writes.line(open_windows(), program),
+                run.writes.line(open_windows(), program),
                 program.running(),
                 _restorable(run, unit),
                 run.steps.code(unit.key),

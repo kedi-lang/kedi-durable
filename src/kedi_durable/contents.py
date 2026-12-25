@@ -86,6 +86,12 @@ class Look:
         """All objects in it."""
         return self.met.keys() if self.aside is None else self.met.keys() | self.aside.met.keys()
 
+    def inside(self, ident: int) -> Any:
+        """The own contents of the object of that id. None: it is not in it, or the look stopped
+        there."""
+        at = self.met.get(ident)
+        return None if at is None or ident in self.stops else self.parts[at[0]]
+
     @cached_property
     def objects(self) -> int:
         """Tells one look from another in this process that found the same contents in other
@@ -209,19 +215,6 @@ def snapshot(value: Any, runtime: Any, own: Own = NOTHING) -> Any:
     name in it counts by that (``own``)."""
     found = look(value, runtime, own).mark
     return OPAQUE if found is BUSY else found
-
-
-def mark(value: Any, runtime: Any, own: Own = NOTHING) -> Any:
-    """What tells one state of a value from another in this process: its snapshot, or the value
-    itself when it cannot change."""
-    return mark_of(value, look(value, runtime, own))
-
-
-def mark_of(value: Any, found: Look) -> Any:
-    """The same, from a look at the value."""
-    if found.mark is SKIP:
-        return atom(value)
-    return OPAQUE if found.mark is BUSY else found.mark
 
 
 def atom(value: Any) -> tuple[type, Any]:

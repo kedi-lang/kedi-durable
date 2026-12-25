@@ -70,6 +70,7 @@ from .order import Order
 from .prelude import Preludes
 from .steps import Steps
 from .store import Journal, RecordedUnit
+from .writes import Writes
 
 InterruptedTools = Literal["rerun", "ask"]
 DivergenceMode = Literal["strict", "lenient"]
@@ -187,8 +188,9 @@ class DurableRun:
     def __post_init__(self) -> None:
         self._seq = self._first = max((u.seq for u in self.recorded.values()), default=0) + 1
         self._parents.update(k for key in self.recorded for k in around(key) if k in self.recorded)
+        self.writes = Writes()
         self.preludes = Preludes(
-            self.recorded, asked_again=self._asks_again, conflict=self._conflict
+            self.recorded, self.writes, asked_again=self._asks_again, conflict=self._conflict
         )
         self.order = Order(self.recorded, self.preludes.place, self.edited)
         self.steps = Steps()

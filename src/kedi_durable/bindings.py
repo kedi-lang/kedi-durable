@@ -41,7 +41,6 @@ from .objects import ATOMS, has_a_say, holds_the_same, is_changeable, taker
 from .reach import GONE
 from .store import RecordedUnit
 from .tables import Assembly, table
-from .writes import Target
 
 _running: ContextVar[Watch | None] = ContextVar("kedi_durable_line", default=None)
 """The line that this code runs in. A line inside it (in a procedure that it called) can change what
@@ -465,17 +464,13 @@ class Watch:
                 moved.add(name)
         return rebound, moved
 
-    def found(self) -> dict[Target, tuple[Any, Any]]:
-        """The objects the line names, each with its mark, as they were."""
-        return {
-            ("object", id(self._held[name])): (self._held[name], found.mark)
-            for name, found in self._named.items()
-            if found.mark is not contents.SKIP
-        }
+    def found(self) -> dict[int, Look]:
+        """Looks at the objects the line names, by their ids, as they were."""
+        return {id(self._held[name]): found for name, found in self._named.items()}
 
-    def left(self) -> dict[Target, Any]:
-        """The line is over: the marks of the objects it names, as it left them."""
-        return {target: self._end(value).mark for target, (value, _) in self.found().items()}
+    def left(self) -> dict[int, Look]:
+        """The line is over: the same, as it left them."""
+        return {id(self._held[name]): self._end(self._held[name]) for name in self._named}
 
     def _end(self, value: Any) -> Look:
         if id(value) not in self._ends:
@@ -694,23 +689,12 @@ class Replay:
                     return name
         return None
 
-    def found(self) -> dict[Target, tuple[Any, Any]]:
-        def plain(name: str, found: Look) -> Any:
-            """The mark by the names that everything else looks at a value with."""
-            if self._owns[name] is self._own:
-                return found.mark
-            return contents.mark(self._held[name], self._runtime, self._own)
+    def found(self) -> dict[int, Look]:
+        return {id(self._held[name]): found for name, found in self._looks.items()}
 
-        return {
-            ("object", id(self._held[name])): (self._held[name], plain(name, found))
-            for name, found in self._looks.items()
-        }
-
-    def left(self) -> dict[Target, Any]:
-        return {
-            target: contents.mark(value, self._runtime, self._own)
-            for target, (value, _) in self.found().items()
-        }
+    def left(self) -> dict[int, Look]:
+        held = [self._held[name] for name in self._looks]
+        return {id(value): look(value, self._runtime, self._own) for value in held}
 
     def astray(self, run: DurableRun, label: str) -> str | None:
         """Before a write, its value must be in the state the write found it in. This tells what
