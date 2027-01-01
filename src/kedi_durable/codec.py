@@ -19,6 +19,7 @@ A journal holds pickles, and loading a pickle can run code: load only journals y
 
 from __future__ import annotations
 
+import ast
 import gc
 import importlib
 import io
@@ -31,7 +32,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
-from itertools import groupby
+from itertools import count, groupby
 from operator import itemgetter
 from types import FunctionType, MappingProxyType, ModuleType
 from typing import Any
@@ -202,6 +203,8 @@ class Naming(pickle.Pickler):
             return getattr, (library, obj.__name__)
         if type(obj) is MappingProxyType:
             return _read_only, tuple(gc.get_referents(obj))
+        if type(obj) is count:
+            return _counter(obj)
         if isinstance(obj, KediPromise):
             return _same, (self.answer(obj),)
         return NotImplemented
@@ -249,6 +252,15 @@ class _Pickler(Naming):
                 self.made_by.add(type(obj))
             found = remade(obj)
         return found
+
+
+def _counter(counter: count[Any]) -> Any:
+    """An ``itertools.count``, which pickle cannot write from Python 3.14 on: the numbers that it
+    shows, its next one and its step."""
+    try:
+        return count, tuple(ast.literal_eval(f"[{repr(counter)[len('count(') : -1]}]"))
+    except (ValueError, SyntaxError):
+        return NotImplemented  # it counts in something else than numbers
 
 
 def of_kedi(module: Any) -> bool:

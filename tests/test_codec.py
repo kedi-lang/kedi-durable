@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import types
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -219,7 +220,6 @@ def test_every_object_that_a_line_changes_stays_the_object_it_is() -> None:
 def test_an_iterator_that_only_a_binding_holds_gives_way_to_its_later_self() -> None:
     """It cannot be given its later state in place. Where something else holds it too, that one
     would keep the old state: the run stops."""
-    import itertools
 
     def program(**more: Any) -> Line:
         return Line({"numbers": itertools.count(1), **more}, "numbers")
@@ -233,6 +233,15 @@ def test_an_iterator_that_only_a_binding_holds_gives_way_to_its_later_self() -> 
     held.held["other"] = [held.held["numbers"]]
     with pytest.raises(Unrecordable, match=r"changed an object \(count\) that cannot be given"):
         replayed(held, record)
+
+
+@pytest.mark.parametrize("numbers", [(), (5,), (3, -2), (0.5, 0.25), (2**70,)])
+def test_a_counter_goes_on(numbers: tuple[Any, ...]) -> None:
+    """Python 3.14's pickle cannot write one."""
+    counter = itertools.count(*numbers)
+    next(counter)
+    again = codec.loads(codec.dumps(counter, Runtime({}), what="a counter"), Runtime({}))
+    assert [next(again) for _ in range(3)] == [next(counter) for _ in range(3)]
 
 
 def answered(value: Any) -> Any:

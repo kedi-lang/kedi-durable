@@ -268,12 +268,14 @@ def _answers(script: str, fails: list[str]) -> list[str]:
 
     def answer(messages: list[Any], info: AgentInfo) -> ModelResponse:
         prompts = [p for m in messages for p in m.parts if p.part_kind == "user-prompt"]
-        prompt = " ".join(str(prompts[-1].content).split())
+        texts = [p.content for p in prompts if isinstance(p.content, str)]
+        # (What a capability tells the model comes after the program's own prompt.)
+        prompt = " ".join([t for t in texts if not t.startswith("<system>")][-1].split())
         asked.append(prompt)
         if any(text in prompt for text in fails):
             raise ModelHTTPError(500, "scripted", f"no answer to {prompt!r}")
         returned = [p for p in messages[-1].parts if p.part_kind == "tool-return"]
-        calls = re.findall(r"CALL (\w+) (\{.*?\})", prompt)
+        calls = re.findall(r"CALL (\w+) (\{.*?\})(?!\")", prompt)
         if calls and not returned:
             return ModelResponse(
                 parts=[
