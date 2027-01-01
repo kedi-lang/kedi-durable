@@ -6,6 +6,7 @@ import io
 import itertools
 import sys
 import threading
+import time
 from concurrent.futures import Future
 from contextvars import Context
 from pathlib import Path
@@ -495,19 +496,56 @@ def test_an_error_as_a_unit_is_done_again_stops_the_run(journal: Journal) -> Non
     assert resumed.stopped is stopped.value and type(stopped.value.__cause__) is KeyError
 
 
-def test_python_records_reach_the_disk_before_the_next_request_is_sent(journal: Journal) -> None:
+def test_a_line_waits_until_its_record_is_there(
+    journal: Journal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What ended does not run again, however soon the process dies after it."""
     run = make_run(journal)
-    python = run.name("python", "dp", "Python at line 1", site="p", effectful=True, batched=True)
-    assert run.run(python, lambda: b"value") == b"value"
-    seen: list[bool] = []
+    left: list[int] = []
+    _write = journal._commit
 
-    def send() -> str:
-        seen.append(run._queued is not None and run._queued.done())
-        return "answer"
+    def slow(db: Any, batch: Any) -> None:
+        time.sleep(0.02)
+        _write(db, batch)
 
-    run.run(run.name("model", "dm", "a request", site="m"), send)
-    assert seen == [True]
-    assert [unit.kind for unit in journal.units("r").values()] == ["python", "model"]
+    monkeypatch.setattr(journal, "_commit", slow)
+    for number in range(3):
+        line = run.name(
+            "python", "d", f"line {number}", site=str(number), effectful=True, light=True
+        )
+        run.run(line, lambda: b"value")
+        left.append(journal._queue.qsize())
+        assert run.recorded[line.key] in journal.units("r").values()
+    assert left == [0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    ("kind", "light", "policy", "flushed"),
+    [
+        ("python", True, "rerun", [False, False]),
+        ("python", True, "ask", [True, False]),
+        ("tool", False, "rerun", [True, True]),
+    ],
+)
+def test_what_a_power_cut_must_not_take_is_flushed(
+    journal: Journal,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    light: bool,
+    policy: Any,
+    flushed: list[bool],
+) -> None:
+    run = make_run(journal, interrupted_tools=policy, confirm=lambda question: True)
+    asked: list[bool] = []
+    put_unit = journal.put_unit
+
+    def put(*args: Any, flush: bool) -> Future[None]:
+        asked.append(flush)
+        return put_unit(*args, flush=flush)
+
+    monkeypatch.setattr(journal, "put_unit", put)
+    run.run(run.name(kind, "d", "it", site="s", effectful=True, light=light), lambda: b"value")
+    assert asked == flushed
 
 
 def test_a_python_start_is_on_disk_before_it_runs_under_ask(journal: Journal) -> None:
@@ -519,7 +557,7 @@ def test_a_python_start_is_on_disk_before_it_runs_under_ask(journal: Journal) ->
         return b"value"
 
     run.run(
-        run.name("python", "dp", "Python at line 1", site="p", effectful=True, batched=True), body
+        run.name("python", "dp", "Python at line 1", site="p", effectful=True, light=True), body
     )
     assert seen == ["started"]
 
@@ -528,9 +566,9 @@ def cannot_write(journal: Journal, monkeypatch: pytest.MonkeyPatch, nth: int = 1
     """The journal's ``nth`` record from here on does not reach the disk; the others do."""
     written = itertools.count(1)
 
-    def put_unit(*args: Any) -> Future[None]:
+    def put_unit(*args: Any, **how: Any) -> Future[None]:
         if next(written) != nth:
-            return Journal.put_unit(journal, *args)
+            return Journal.put_unit(journal, *args, **how)
         lost: Future[None] = Future()
         lost.set_exception(OSError("disk full"))
         return lost
@@ -538,12 +576,16 @@ def cannot_write(journal: Journal, monkeypatch: pytest.MonkeyPatch, nth: int = 1
     monkeypatch.setattr(journal, "put_unit", put_unit)
 
 
-def test_a_record_nothing_waited_for_that_failed_stops_the_run(
-    journal: Journal, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("nth", [1, 2])
+def test_a_record_that_failed_stops_the_run(
+    journal: Journal, monkeypatch: pytest.MonkeyPatch, nth: int
 ) -> None:
+    """The record of its start (the first one) or of its end."""
     run = make_run(journal)
-    cannot_write(journal, monkeypatch)
-    run.run(run.name("python", "dp", "Python", site="p", batched=True), lambda: b"v")
+    cannot_write(journal, monkeypatch, nth)
+    line = run.name("python", "dp", "Python", site="p", effectful=True, light=True)
+    with pytest.raises(DurableError, match="disk full"):
+        run.run(line, lambda: b"v")
     with pytest.raises(DurableError, match="disk full"):
         run.run(run.name("model", "dm", "a request", site="m"), lambda: "answer")
     with pytest.raises(DurableError, match="disk full"):
@@ -602,7 +644,7 @@ def test_a_unit_inside_another_is_named_under_it(journal: Journal) -> None:
 
     def tool() -> bytes:
         inner.append(
-            run.name("python", "dp", "Python at line 3", site="p", effectful=True, batched=True).key
+            run.name("python", "dp", "Python at line 3", site="p", effectful=True, light=True).key
         )
         return b"done"
 
@@ -614,9 +656,7 @@ def test_a_finished_tool_with_units_inside_runs_again_and_they_replay(journal: J
     first = make_run(journal)
 
     def tool() -> bytes:
-        inner = first.name(
-            "python", "dp", "Python at line 3", site="p", effectful=True, batched=True
-        )
+        inner = first.name("python", "dp", "Python at line 3", site="p", effectful=True, light=True)
         first.run(inner, lambda: b"inner")
         return b"done"
 
@@ -627,7 +667,7 @@ def test_a_finished_tool_with_units_inside_runs_again_and_they_replay(journal: J
 
     def again() -> bytes:
         inner = resumed.name(
-            "python", "dp", "Python at line 3", site="p", effectful=True, batched=True
+            "python", "dp", "Python at line 3", site="p", effectful=True, light=True
         )
         ran.append(resumed.run(inner, lambda: b"live"))
         return b"done"
@@ -650,7 +690,7 @@ def test_kedi_inside_a_tool_that_is_not_a_procedure_stops_the_first_attempt(
     run = make_run(journal)
 
     def tool() -> bytes:
-        run.name("python", "dp", "Python at line 3", site="p", effectful=True, batched=True)
+        run.name("python", "dp", "Python at line 3", site="p", effectful=True, light=True)
         return b"done"  # pragma: no cover - refused before
 
     with pytest.raises(DurableError, match="is not a Kedi procedure"):

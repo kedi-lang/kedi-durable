@@ -1296,7 +1296,7 @@ class DurableHook:
             _python_label(python),
             site=_site(run, python.frames),
             effectful=True,
-            batched=True,
+            light=True,
         )
         statement = bindings.statement_of(python)
         if statement is not None:
@@ -1394,7 +1394,7 @@ class DurableHook:
             digest_of({"subject": text.subject}),
             f"the text of <{text.subject}>",
             site=_site(run, text.frames),
-            batched=True,
+            light=True,
             code=(),
         )
         live: list[Any] = []

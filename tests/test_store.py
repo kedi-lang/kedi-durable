@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import multiprocessing
 import os
 import signal
 import sqlite3
@@ -12,10 +13,11 @@ import textwrap
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from kedi_durable import locks
+from kedi_durable import locks, store
 from kedi_durable.store import SCHEMA_VERSION, Journal, JournalError, RecordedUnit, RunInUse
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -334,3 +336,43 @@ def test_a_runs_artifact_lifetime_is_recorded_and_replaced(tmp_path: Path) -> No
         assert before is not None and before.artifact_lifetime == "keep"
         journal.update_artifact_lifetime("r", lifetime="3600.0").result()
         assert journal.runs()[0].artifact_lifetime == "3600.0"
+
+
+def _opens(path: Path, together: Any, said: Any) -> None:
+    for number in range(20):
+        together.wait()
+        try:
+            with Journal(path / f"{number}.sqlite", fullfsync=False) as journal:
+                journal.claim_run(
+                    str(os.getpid()), program="p", files="{}", identity="{}", policy="rerun"
+                )
+            said.put("opened")
+        except JournalError as error:
+            said.put(str(error))
+
+
+def test_two_runs_can_make_the_journal_at_the_same_moment(tmp_path: Path) -> None:
+    spawn = multiprocessing.get_context("spawn")
+    together, said = spawn.Barrier(2), spawn.Queue()
+    both = [spawn.Process(target=_opens, args=(tmp_path, together, said)) for _ in range(2)]
+    for process in both:
+        process.start()
+    found = [said.get(timeout=60) for _ in range(40)]
+    for process in both:
+        process.join()
+    assert found == ["opened"] * 40
+
+
+def test_a_journal_that_others_keep_is_busy_and_not_broken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(store, "BUSY", 0.05)
+    path = tmp_path / "j.sqlite"
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute("BEGIN EXCLUSIVE")
+    with pytest.raises(store.JournalBusy, match="in use by other processes"):
+        Journal(path)
+    other.execute("ROLLBACK")
+    other.close()
+    with Journal(path, fullfsync=False) as journal:
+        assert journal.runs() == []

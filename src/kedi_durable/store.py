@@ -8,7 +8,11 @@ loops, or a thread with no loop, can wait on it.
 
 Operations that arrive while a commit is in progress are committed together in the next
 transaction. Many concurrent units then share one disk flush, and each caller still continues only
-after its own operation is on disk.
+after its own operation is there.
+
+A commit is in the hands of the operating system when it is done, so the death of the process takes
+nothing. It is on the disk too, and a power cut takes nothing either, if one of its operations
+asks for that (``flush``). Everything committed before is on the disk then as well.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import os
 import queue
+import random
 import re
 import socket
 import sqlite3
@@ -79,6 +84,10 @@ class JournalError(RuntimeError):
     """The journal cannot be used as asked."""
 
 
+class JournalBusy(JournalError):
+    """Other processes kept the journal to themselves for too long."""
+
+
 class RunInUse(JournalError):
     """Another live process owns this run."""
 
@@ -131,13 +140,20 @@ def file_name(run_id: str) -> str:
 
 _STOP = object()
 
+BUSY = 10.0
+"""For how many seconds a process waits for the others that use the journal."""
+
+
+def _is_busy(error: sqlite3.Error) -> bool:
+    code = getattr(error, "sqlite_errorcode", 0) & 0xFF  # the kind, without the details
+    return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
 
 class Journal:
     """A durable-run journal in one SQLite file.
 
-    ``fullfsync`` makes macOS flush the disk's own cache on every commit, so a committed unit
-    survives a power loss, not only a crash of the process. It costs a few milliseconds per
-    commit, which is small beside a model request.
+    ``fullfsync`` makes macOS flush the disk's own cache as well, for the commits that are flushed.
+    It costs a few milliseconds per commit, which is small beside a model request.
     """
 
     def __init__(self, path: str | os.PathLike[str], *, fullfsync: bool = True) -> None:
@@ -161,15 +177,30 @@ class Journal:
     # The writer thread ---------------------------------------------------------------------
 
     def _connect(self, fullfsync: bool) -> sqlite3.Connection:
-        db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=True)
-        try:
-            db.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.DatabaseError as error:
-            db.close()
-            raise JournalError(f"{self.path} is not a journal: {error}") from error
+        """Two runs can make the journal at the same moment. SQLite then refuses one of them at
+        once, however long it was told to wait, so that one tries again."""
+        until = time.monotonic() + BUSY
+        while True:
+            db = sqlite3.connect(self.path, timeout=BUSY, isolation_level=None)
+            try:
+                return self._opened(db, fullfsync)
+            except sqlite3.DatabaseError as error:
+                db.close()
+                if not _is_busy(error):
+                    raise JournalError(f"{self.path} is not a journal: {error}") from error
+                if time.monotonic() > until:
+                    raise JournalBusy(
+                        f"{self.path} is in use by other processes: {error}. Start the run again"
+                    ) from error
+                time.sleep(random.uniform(0.005, 0.05))
+            except BaseException:
+                db.close()
+                raise
+
+    def _opened(self, db: sqlite3.Connection, fullfsync: bool) -> sqlite3.Connection:
+        db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=FULL")
         db.execute(f"PRAGMA fullfsync={'ON' if fullfsync else 'OFF'}")
-        db.execute("PRAGMA busy_timeout=5000")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version == 0:
             db.execute("BEGIN IMMEDIATE")
@@ -181,7 +212,6 @@ class Journal:
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.execute("COMMIT")
         elif version != SCHEMA_VERSION:
-            db.close()
             newer = "a newer" if version > SCHEMA_VERSION else "an older"
             raise JournalError(
                 f"{self.path} was written by {newer} kedi-durable (journal schema {version}; "
@@ -212,13 +242,15 @@ class Journal:
         db.close()
 
     def _commit(
-        self, db: sqlite3.Connection, batch: list[tuple[Callable[..., Any], Future[Any]]]
+        self, db: sqlite3.Connection, batch: list[tuple[Callable[..., Any], Future[Any], bool]]
     ) -> None:
         """Run a batch in one transaction. If the batch fails, run each operation on its own, so
         one bad operation fails only its own caller."""
-        live = [(op, fut) for op, fut in batch if fut.set_running_or_notify_cancel()]
+        flush = any(flush for *_, flush in batch)
+        live = [(op, fut) for op, fut, _ in batch if fut.set_running_or_notify_cancel()]
         if not live:
             return
+        db.execute(f"PRAGMA synchronous={'FULL' if flush else 'NORMAL'}")
         try:
             db.execute("BEGIN IMMEDIATE")
             results = [op(db) for op, _ in live]
@@ -241,7 +273,7 @@ class Journal:
         for (_, fut), result in zip(live, results):
             fut.set_result(result)
 
-    def submit(self, op: Callable[[sqlite3.Connection], Any]) -> Future[Any]:
+    def submit(self, op: Callable[[sqlite3.Connection], Any], *, flush: bool = True) -> Future[Any]:
         """Queue ``op`` for the writer. The future resolves after the commit that includes it."""
         if os.getpid() != self._pid:
             raise JournalError(
@@ -250,7 +282,7 @@ class Journal:
         if self._closed:
             raise JournalError("the journal is closed")
         future: Future[Any] = Future()
-        self._queue.put((op, future))
+        self._queue.put((op, future, flush))
         return future
 
     def close(self) -> None:
@@ -415,6 +447,8 @@ class Journal:
         unit: RecordedUnit,
         inventories: Sequence[tuple[str, str]] = (),
         forget: Sequence[str] = (),
+        *,
+        flush: bool = True,
     ) -> Future[None]:
         """Record ``unit``, and in the same transaction the artifact inventories it leaves
         (``(session, state)``) and without the units it makes void (``forget``, by key): on disk
@@ -444,7 +478,7 @@ class Journal:
                 [(run_id, unit.seq, session, state) for session, state in inventories],
             )
 
-        return self.submit(op)
+        return self.submit(op, flush=flush)
 
     def inventories(self, run_id: str) -> list[tuple[str, str]]:
         """A run's artifact inventory rows, ``(session, state)``, in the order they were made."""

@@ -31,13 +31,14 @@ unit runs, the run looks it up by its key:
   tool and arguments and their occurrence in the turn: a turn's calls are recorded as they
   finish, so a turn that dies keeps the calls it finished.
 
-Records reach the journal in the order they are made, through one writer, so a record on disk
-always has every record made before it there as well. A tool's start, and every model response,
-is on disk before the unit goes on, and every earlier record is on disk before a model request is
-sent or a tool starts. Python units do not wait for the disk themselves: their records reach it
-with the next request or tool, or when the run ends. Python that finished after the last of
-those, when the process died, runs again on resume. With ``interrupted_tools="ask"`` a Python
-unit's start is on disk before it runs, so a resume can ask about it.
+Records reach the journal in the order they are made, through one writer, so a record that is there
+always has every record made before it there as well. Each step waits until its record is there, so
+what ended does not run again, whenever the process dies. The record of a Python line is in the
+hands of the operating system then, which writes it to the disk in its own time; that of a request,
+a tool or a harness turn is on the disk itself, and so is every record before it. Only a power cut
+can take the lines since the last of those. A tool's start is on the disk before its code runs. A
+Python line's start is so only with ``interrupted_tools="ask"``, which asks about every line that
+was cut.
 """
 
 from __future__ import annotations
@@ -126,7 +127,7 @@ class Unit:
     slot: tuple[str, str] | None = None  # (kind, site) while counted by occurrence
     occurrence: int | None = None
     risk: str | None = None  # a tool's declared risk, when Kedi passes it
-    batched: bool = False  # its records do not wait for the disk (Python)
+    light: bool = False  # its records outlive the process, not a power cut (Python)
     reentrant: bool = False  # everything it does is units: a Kedi procedure, a harness's turn
     failed: bool = False  # a call recorded as failed, named again to replay that
     about: str | None = None  # an approval: the key of the tool call it decides
@@ -175,7 +176,6 @@ class DurableRun:
     _first: int = 0  # the first record of this attempt
     _at_work: set[str] = field(default_factory=set)  # the units whose code runs now
     _idle: threading.Condition = field(default_factory=threading.Condition)
-    _queued: Future[None] | None = None  # the last record nothing waits for
     _stopped: DurableError | None = None  # why the run stopped; no unit runs after it
     _stopped_in: set[str] = field(default_factory=set)  # the units whose code was told of that
     _turns: list[Callable[[], None]] = field(default_factory=list)  # what ends each open turn
@@ -207,7 +207,7 @@ class DurableRun:
         site: str | None = None,
         risk: str | None = None,
         effectful: bool | None = None,
-        batched: bool = False,
+        light: bool = False,
         reentrant: bool = False,
         about: str | None = None,
         code: Any = None,
@@ -265,7 +265,7 @@ class DurableRun:
                 label,
                 effectful,
                 risk=risk,
-                batched=batched,
+                light=light,
                 reentrant=reentrant,
                 code=code,
             )
@@ -293,7 +293,7 @@ class DurableRun:
             slot,
             n,
             risk,
-            batched,
+            light,
             reentrant,
             about=about,
             code=code,
@@ -765,14 +765,22 @@ class DurableRun:
                     # What the unit did to the artifact inventories goes to disk with its record.
                     ended = status != "started"
                     changed = self.artifacts.changes() if ended and self.artifacts else ()
-                    future = self.journal.put_unit(self.run_id, unit.key, record, changed, void)
+                    future = self.journal.put_unit(
+                        self.run_id,
+                        unit.key,
+                        record,
+                        changed,
+                        void,
+                        flush=self._flushes(unit, ended),
+                    )
                     if ended and did is not None:
                         self.preludes.recorded(unit.key, record.seq)
-                if unit.batched:
-                    self._queued = future
-        if unit.batched:
-            future.add_done_callback(self._noted)
         return future
+
+    def _flushes(self, unit: Unit, ended: bool) -> bool:
+        """Whether a power cut must not take the record either. (Where a run asks about what was
+        cut, it must not miss a start.)"""
+        return not unit.light or (not ended and self.interrupted_tools == "ask")
 
     def _failed(
         self, unit: Unit, error: Exception, failure: Callable[[Exception], Any] | None
@@ -818,10 +826,6 @@ class DurableRun:
                 await asyncio.shield(asyncio.wrap_future(record))
         self._kept(record)
 
-    def _noted(self, record: Future[None]) -> None:
-        with suppress(DurableError):
-            self._kept(record)
-
     def stop(self, error: DurableError) -> DurableError:
         """Stop the run: no unit runs or replays after this one, and the open turns end. Returns
         the error to raise, here: a unit this code runs in is not recorded."""
@@ -856,10 +860,8 @@ class DurableRun:
             raise self.stop(self._stopped)
 
     def ended(self) -> None:
-        """The program came to its end. What nothing waited for is on disk, or the run stops here;
-        one that stopped before did not end, though the program caught that error."""
-        if self._queued is not None:
-            self._kept(self._queued)
+        """The program came to its end. A run that stopped did not, though the program caught that
+        error."""
         self._raise_if_stopped()
 
     def _raise_swallowed_stop(self, unit: Unit) -> None:
@@ -939,7 +941,7 @@ class DurableRun:
             raise error
 
     def _start_waits(self, unit: Unit) -> bool:
-        return not unit.batched or self.interrupted_tools == "ask"
+        return not unit.light or self.interrupted_tools == "ask"
 
     async def arun(
         self,
@@ -981,9 +983,6 @@ class DurableRun:
                 self._replayed(unit)
                 failed = False
                 return replay.payload
-            if not unit.batched and self._queued is not None:
-                await self._akept(self._queued)
-                self._raise_if_stopped()
             started = self._starts(unit)
             if started is not None and self._start_waits(unit):
                 await self._akept(started)
@@ -1003,15 +1002,11 @@ class DurableRun:
                     self._left_open(unit)
                 elif unit.kind != "model" and error is not self._stopped:
                     self._raise_swallowed_stop(unit)
-                    settled = self._failed(unit, error, failure)
-                    if not unit.batched:
-                        await self._akept(settled)
+                    await self._akept(self._failed(unit, error, failure))
                 raise
             finally:
                 _current_unit.reset(token)
-            done = self._record(unit, "done", payload)
-            if not unit.batched:
-                await self._akept(done)
+            await self._akept(self._record(unit, "done", payload))
             self.counts.live += 1
             failed = False
             return payload
@@ -1054,9 +1049,6 @@ class DurableRun:
                 self._replayed(unit)
                 failed = False
                 return replay.payload
-            if not unit.batched and self._queued is not None:
-                self._kept(self._queued)
-                self._raise_if_stopped()
             started = self._starts(unit)
             if started is not None and self._start_waits(unit):
                 self._kept(started)
@@ -1067,15 +1059,13 @@ class DurableRun:
             except Exception as error:
                 if unit.kind != "model" and error is not self._stopped:
                     self._raise_swallowed_stop(unit)
-                    settled = self._failed(unit, error, failure)
-                    if not unit.batched:
-                        self._kept(settled)
+                    self._kept(self._failed(unit, error, failure))
                 raise
             finally:
                 _current_unit.reset(token)
-            done = self._record(unit, "done", payload)
-            if not unit.batched:
-                self._kept(done)
+            if started is not None:
+                self._kept(started)
+            self._kept(self._record(unit, "done", payload))
             self.counts.live += 1
             failed = False
             return payload

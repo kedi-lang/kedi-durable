@@ -407,10 +407,13 @@ An example. The artifact is made at 10:00 and the power goes at 10:20.
   - What failed with an error is no such unit: it ended. The next start runs it again without a
     question, also under `"ask"`, and what it had done outside the program is done again.
 
-Records of Python and of shown values do not wait for the disk one by one: every earlier record is
-on disk before a model request is sent or a tool starts, and when the run ends. Python that
-finished after the last of those when the process died runs again, without a warning unless the
-policy is `ask` (then each Python start is on disk before it runs).
+Each step waits until its record is in the journal. So a step that ended does not run again,
+whenever the process dies. Records of Python and of shown values are handed to the operating system,
+which writes them to the disk in its own time; those of requests, tools and harness turns are on the
+disk itself, with every record before them. Only a power cut can take the lines since the last of
+those: they run again, without a warning unless the policy is `ask` (then the start of each line is
+on the disk before it runs). A small line costs about 0.4 ms this way, against some 10 ms with each
+record on the disk itself (an Apple M1).
 
 ## Not durable yet
 
