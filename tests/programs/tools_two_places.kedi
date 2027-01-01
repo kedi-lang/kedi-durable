@@ -1,0 +1,25 @@
+```
+import collections, time
+LOG = []
+BY = {}
+class User:
+    def __init__(self, name):
+        self.name, self.logins, self.tags = name, 0, []
+def wait(x):
+    time.sleep(0.12 * int(x))
+
+```
+@fetch(x: str) -> str:
+  > tool:
+      risk: read_only
+  `wait(x)`
+  [row: Any] = `{'x': x, 'tags': []}`
+  `LOG.append(row)`
+  `BY.update({x: row})`
+  `BY[x]['tags'].append(x)`
+  = done <x>
+> approval: allow
+> use: fetch
+[r] << Call fetch(2) fetch(3) fetch(1)
+[b] << Name a fruit for Oslo, after <r>
+= <`(b, sorted(LOG, key=str), sorted(BY), [BY[row['x']] is row for row in LOG])[1:]`> / <b>

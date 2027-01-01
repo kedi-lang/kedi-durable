@@ -1,0 +1,18 @@
+```
+LAST = {}
+ALL = []
+ROWS = [{"n": 0}, {"n": 0}, {"n": 0}]
+def put(key):
+    row = {"n": 0}
+    LAST[key] = row
+    ALL.append(row)
+```
+[first: Any] = `ROWS[0]`
+[last: Any] = `ROWS[2]`
+`put("a")`
+`put("a")`
+`ROWS.insert(0, ROWS.pop(1))`
+`ROWS.__setitem__(2, {"n": 0})`
+[b] << Name a fruit for Oslo
+`(b, LAST["a"].update(n=1), first.update(n=2), last.update(n=3))`
+= <`(ALL, ROWS, last)`> / <b>

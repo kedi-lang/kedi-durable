@@ -1,0 +1,25 @@
+```
+class Row:
+    def __init__(self, id):
+        self.id, self.hits = id, 0
+class Table:
+    def __init__(self, rows=()):
+        self.rows = rows if isinstance(rows, list) else list(rows)
+        self.by = {row.id: row for row in self.rows}
+    def add(self, id):
+        row = Row(id)
+        self.rows.append(row)
+        self.by[id] = row
+    def __reduce__(self):
+        return Table, (self.rows,)
+TABLE = Table()
+def hit(id):
+    TABLE.by[id].hits += 1
+```
+`TABLE.add('a')`
+[b] << Name a fruit for Oslo
+`TABLE.add('b')`
+`hit('a')`
+[c] << Name a fruit for Rome
+`hit('b')`
+= <`(b, c, [(row.id, row.hits, TABLE.by[row.id] is row) for row in TABLE.rows])[2]`>

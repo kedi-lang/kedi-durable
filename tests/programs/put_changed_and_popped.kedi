@@ -1,0 +1,16 @@
+```
+BOX = []
+def put(x):
+    BOX.append(x)
+def finish():
+    BOX[0]['rows'].append(len(BOX))
+    BOX[0]['done'] = True
+    BOX.pop()
+```
+[row: Any] = `{'rows': [0]}`
+[rows: Any] = `row['rows']`
+`put(row)`
+`finish()`
+[b] << Name a fruit for Oslo
+`(b, rows.append(9))`
+= <`row`> / <`rows`> / <`len(BOX)`> / <b>

@@ -1,0 +1,25 @@
+```
+class Stats:
+    """Only what leaves it out holds it."""
+    def __init__(self):
+        self.seen, self.total = [], 0
+    def add(self, n):
+        self.seen.append(n)
+        self.total += n
+    def __getstate__(self):
+        return {"seen": self.seen}
+class Store:
+    def __init__(self):
+        self.rows, self.stats = [], Stats()
+    def add(self, n):
+        self.rows.append(n)
+        self.stats.add(n)
+    def __getstate__(self):
+        return {"rows": self.rows}
+STORE = Store()
+```
+`STORE.add(3)`
+[b] << Name a fruit for Oslo
+`STORE.stats.add(4)`
+[c] << Name a fruit for Rome
+= <`(b, c, STORE.rows, STORE.stats.seen, STORE.stats.total)[2:]`>

@@ -1,0 +1,11 @@
+```
+STATE = {'default': [], 'current': []}
+def use_default():
+    STATE['current'] = STATE['default']
+def add(x):
+    STATE['current'].append(x)
+```
+`use_default()`
+[b] << Name a fruit for Oslo
+`(b, add('a'))`
+= <`STATE`> / <b>

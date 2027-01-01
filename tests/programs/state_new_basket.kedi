@@ -1,0 +1,21 @@
+```
+class Basket:
+    def __init__(self, items):
+        self.items, self.total = items, sum(items)
+    def __getstate__(self):
+        return (self.items, 'v1')
+    def __setstate__(self, state):
+        self.items, _ = state
+        self.total = sum(self.items)
+PRICES = []
+STATE = {}
+def fill(n):
+    PRICES.append(n)
+    STATE['basket'] = Basket(PRICES)
+```
+`fill(3)`
+[b] << Name a fruit for Oslo
+[x: Any] = `(b, STATE['basket'].total)[1]`
+`fill(x)`
+[c] << Name a fruit for Rome
+= <`(c, STATE['basket'].total, STATE['basket'].items is PRICES, x)[1:]`>

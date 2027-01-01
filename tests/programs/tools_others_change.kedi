@@ -1,0 +1,31 @@
+```
+import collections, time
+LOG = []
+BY = {}
+class User:
+    def __init__(self, name):
+        self.name, self.logins, self.tags = name, 0, []
+def wait(x):
+    """One call after the other, by their numbers, however slow the machine is."""
+    until = time.monotonic() + 5
+    while time.monotonic() < until:
+        time.sleep(0.01)
+        if x == '1' or LOG and str(int(x) - 1) in LOG[-1].get('seen', ()):
+            return
+def mark(x):
+    for row in LOG:
+        row.setdefault('seen', []).append(x)
+```
+@fetch(x: str) -> str:
+  > tool:
+      risk: read_only
+  `wait(x)`
+  [row: Any] = `{'x': x}`
+  `LOG.append(row)`
+  `mark(x)`
+  = done <x>
+> approval: allow
+> use: fetch
+[r] << Call fetch(2) fetch(3) fetch(1)
+[b] << Name a fruit for Oslo, after <r>
+= <`(b, LOG, BY)[1:]`> / <b>

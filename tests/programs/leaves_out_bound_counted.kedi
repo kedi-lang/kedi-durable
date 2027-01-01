@@ -1,0 +1,18 @@
+```
+class Cache:
+    """Counts how often it is asked, which is no part of its state."""
+    hits = 0
+    def __init__(self):
+        self.items = {}
+    def get(self, key):
+        self.hits += 1
+        return self.items.setdefault(key, len(self.items))
+    def __getstate__(self):
+        return {"items": self.items}
+```
+[cache: Any] = `Cache()`
+[a: int] = `cache.get("a")`
+[b] << Name a fruit for Oslo
+[d: int] = `cache.get("a")`
+[c] << Name a fruit for Rome
+= <`(b, c, a, d, cache.hits)[2:]`>

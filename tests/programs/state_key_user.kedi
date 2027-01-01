@@ -1,0 +1,24 @@
+```
+class User:
+    def __init__(self, id):
+        self.id, self.logins = id, 0
+    def __eq__(self, other):
+        return isinstance(other, User) and self.id == other.id
+    def __hash__(self):
+        return hash(self.id)
+BY = {}
+SEEN = set()
+def login(user):
+    user.logins += 1
+    BY[user] = user.logins
+    SEEN.add(user)
+```
+@enter(id: str) -> str:
+  [u: Any] = `User(id)`
+  `login(u)`
+  = entered
+[r] = `enter('ann')`
+[b] << Name a fruit for Oslo
+`login(next(iter(SEEN)))`
+[c] << Name a fruit for Rome
+= <`(b, c, BY.get(User('ann')), [(u.id, u.logins, u in SEEN) for u in BY])[2:]`>

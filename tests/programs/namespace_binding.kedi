@@ -1,0 +1,11 @@
+```
+from types import SimpleNamespace
+STATE = SimpleNamespace(n=0)
+def bump():
+    STATE.n += 1
+```
+[s: Any] = `STATE`
+`bump()`
+[b] << Name a fruit for Oslo
+`(b, bump())`
+= <`[STATE.n, s.n, s is STATE]`> / <b>

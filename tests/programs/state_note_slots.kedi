@@ -1,0 +1,17 @@
+```
+class Base:
+    __slots__ = ("text",)
+class Note(Base):
+    def __init__(self, text):
+        self.text, self.tags = text, []
+NOTES = []
+```
+@note(t: str) -> str:
+  [n: Any] = `Note(t)`
+  `NOTES.append(n)`
+  = noted
+[r] = `note('a')`
+[b] << Name a fruit for Oslo
+`NOTES[0].tags.append(b)`
+[c] << Name a fruit for Rome
+= <`(b, c, [n.text for n in NOTES], [n.tags for n in NOTES])[2:]`>

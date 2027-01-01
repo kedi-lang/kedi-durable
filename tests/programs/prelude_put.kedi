@@ -1,0 +1,10 @@
+```
+ROWS = []
+def keep(row):
+    ROWS.append(row)
+```
+[row: Any] = `{'n': 0}`
+`keep(row)`
+[b] << Name a fruit for Oslo
+`(b, row.update(n=1))`
+= <`ROWS`> / <b>

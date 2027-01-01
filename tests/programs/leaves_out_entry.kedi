@@ -1,0 +1,21 @@
+```
+class Store:
+    """Its entries are held by its index only, which is no part of its state."""
+    def __init__(self):
+        self.rows, self.by_name = [], {}
+    def add(self, name):
+        entry = {"name": name, "seen": 0}
+        self.by_name[name] = entry
+        return entry
+    def __getstate__(self):
+        return {"rows": self.rows}
+STORE = Store()
+```
+@inside(name: str) -> str:
+  [n: int] = `len(STORE.by_name)`
+  `STORE.by_name[name].update(at=n)`
+  [f] << Name a fruit for <name>
+  = <f>
+[x: str] = `(e := STORE.add("a"), str(inside("a")), e.update(seen=1))[1]`
+[b] << Name a fruit for Oslo
+= <`(b, x, STORE.by_name)[2:]`>

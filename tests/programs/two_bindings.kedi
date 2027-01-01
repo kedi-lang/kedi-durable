@@ -1,0 +1,5 @@
+[row: Any] = `{'n': 0}`
+[rows: Any] = `[row]`
+`row.update(n=1)`
+[b] << Name a fruit for Oslo
+= <`rows`> / <b>

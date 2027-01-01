@@ -1,0 +1,20 @@
+```
+class User:
+    def __init__(self, id):
+        self.id = id
+    def __eq__(self, other):
+        return isinstance(other, User) and self.id == other.id
+    def __hash__(self):
+        return hash(self.id)
+def name(users, by, *ids):
+    for user, id in zip(users, ids):
+        user.id = id
+        by[user] = id
+    return {user: 1 for user in users}
+```
+[users: Any] = `[User(None), User(None)]`
+[by: Any] = `{}`
+[ones: Any] = `name(users, by, 'ann', 'bob')`
+[b] << Name a fruit for Oslo
+[x: Any] = `(b, [u in by for u in users], by.get(User('ann')), len(by), [u in ones for u in users], len(ones))[1:]`
+= <`x`>

@@ -1,0 +1,17 @@
+```
+from collections import namedtuple
+Pair = namedtuple("Pair", "names rows")
+class Row(list):
+    __hash__ = object.__hash__
+```
+@adds() -> str:
+  `(held[1].append(1), pair.rows.append({"n": 1}), [row.append(1) for row in kept])`
+  [city] << Name a city
+  `(held[0].append(city), pair.rows[0].update(n=2), [row.append(2) for row in kept])`
+  = done
+[held: Any] = `([], [])`
+[pair: Any] = `Pair([], [])`
+[kept: Any] = `frozenset([Row()])`
+[a] = `adds()`
+[b] << Name a fruit
+= <b> <held> <`[*pair]`> <`[list(row) for row in kept]`>

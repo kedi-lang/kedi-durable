@@ -1,0 +1,10 @@
+```
+MISSING = object()
+FOUND = {}
+def find(name):
+    return FOUND.get(name, MISSING)
+```
+[x: Any] = `find('ann')`
+[row: Any] = `{'ann': MISSING, 'bob': 1}`
+[b] << Name a fruit for Oslo
+= <`(b, x is MISSING, [name for name in row if row[name] is MISSING])[1:]`> / <b>

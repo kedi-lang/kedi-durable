@@ -1,0 +1,17 @@
+```
+import threading
+class Client:
+    __slots__ = ('lock', 'sent')
+    def __init__(self):
+        self.lock, self.sent = threading.Lock(), 0
+    def __getstate__(self):
+        return None, {'sent': self.sent}
+    def send(self):
+        with self.lock:
+            self.sent += 1
+CLIENT = Client()
+```
+`CLIENT.send()`
+[b] << Name a fruit for Oslo
+`(b, CLIENT.send())`
+= <`CLIENT.sent`> / <b>

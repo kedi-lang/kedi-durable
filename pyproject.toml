@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kedi-durable"
-version = "0.0.1"
+dynamic = ["version"]
 description = "Durable execution for Kedi programs: a run that crashes resumes where it stopped"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -28,23 +28,33 @@ Issues = "https://github.com/kedi-lang/kedi-durable/issues"
 
 [project.optional-dependencies]
 test = [
-    "kedi[langchain]>=0.2.5,<0.3",
+    "kedi[a2a,langchain]>=0.2.5,<0.3",
+    "numpy>=2.4,<3",
+    "pydantic-ai-slim[mcp]",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
+    "pytest-xdist==3.8.0",
 ]
 
-[project.scripts]
-kedi-durable = "kedi_durable.cli:main"
+[tool.hatch.version]
+path = "src/kedi_durable/_version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/kedi_durable"]
 
+# Until Kedi's durable-execution branch is merged, its tests need the Kedi of that branch. Only the
+# test extra says so: Kedi installs this package from its repository too, and is itself the Kedi
+# it needs there.
 [tool.uv.sources]
-kedi = { path = "..", editable = true }
+kedi = { git = "https://github.com/kedi-lang/kedi", branch = "durable-execution", extra = "test" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["waits_in_vain: a unit goes on without one it waited for"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

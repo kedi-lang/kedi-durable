@@ -1,0 +1,16 @@
+```
+class Box:
+    """Writes a copy of its items."""
+    def __init__(self, items):
+        self.items = items
+    def __getstate__(self):
+        return {"items": list(self.items)}
+```
+[items: Any] = `[]`
+[box: Any] = `Box(items)`
+`items.append(1)`
+[b] << Name a fruit for Oslo
+`box.items.append(2)`
+[c] << Name a fruit for Rome
+`items.append(3)`
+= <`(b, c, items, box.items, items is box.items)[2:]`>

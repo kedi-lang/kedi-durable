@@ -1,0 +1,33 @@
+```
+import time
+LOG = []
+OUT = []
+def wait(x):
+    time.sleep(0.2 * int(x))
+def pop():
+    return LOG.pop(0) if LOG else {}
+```
+@put(x: str) -> str:
+  > tool:
+      risk: read_only
+  [row: Any] = `{'x': x}`
+  `LOG.append(row)`
+  `row.update(n=1)`
+  `wait(4)`
+  `row.update(m=len(row))`
+  = done <x>
+@take(x: str) -> str:
+  > tool:
+      risk: read_only
+  `wait(x)`
+  [got: Any] = `LOG[0] if LOG else {}`
+  `got.update(by=x)`
+  `wait(4)`
+  `got.update(late=len(got))`
+  = done <x>
+> approval: allow
+> use: put
+> use: take
+[r] << Call put(1) take(2)
+[b] << Name a fruit for Oslo, after <r>
+= <`(b, LOG, OUT)[1:]`> / <b>

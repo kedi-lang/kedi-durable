@@ -1,0 +1,22 @@
+```
+import threading
+class Store:
+    """As the message for a value with a lock tells to write it, with an index beside it."""
+    def __init__(self):
+        self.rows, self.by_name, self.lock = [], {}, threading.Lock()
+    def add(self, name):
+        with self.lock:
+            row = {"name": name, "n": len(self.rows)}
+            self.rows.append(row)
+            self.by_name[name] = row
+            return row["n"]
+    def __getstate__(self):
+        return {"rows": self.rows}
+STORE = Store()
+```
+[a: int] = `STORE.add("a")`
+[b] << Name a fruit for Oslo
+[d: int] = `STORE.add("b")`
+[c] << Name a fruit for Rome
+`STORE.by_name["a"].update(n=7)`
+= <`(b, c, a, d, STORE.rows, sorted(STORE.by_name), STORE.lock.locked())[2:]`>

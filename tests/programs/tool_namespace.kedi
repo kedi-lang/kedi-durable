@@ -1,0 +1,15 @@
+```
+from types import SimpleNamespace
+STATE = SimpleNamespace(calls=0)
+def lookup(city: str) -> str:
+    """Look up the weather."""
+    STATE.calls += 1
+    return city + ': sunny 21'
+```
+~Weather(summary: str, temp: int)
+> approval: allow
+> use: lookup
+[s: Any] = `STATE`
+[w: Weather] << Weather in Ankara?
+[b] << Name a fruit for Oslo, after <`w.temp`>
+= <`(b, STATE.calls, s.calls)[1:]`> / <b>

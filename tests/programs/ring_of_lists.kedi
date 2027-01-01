@@ -1,0 +1,17 @@
+```
+class Tag:
+    """Its class makes it, of what it is written as."""
+    def __init__(self, *held):
+        self.held = held
+    def __reduce__(self):
+        return Tag, self.held
+```
+[rows: Any] = `[]`
+`rows.append({"all": rows})`
+`rows.append({"tag": Tag(rows, rows[0]), "next": rows[0]["all"]})`
+[a] << Name a fruit
+`rows.append({"tag": Tag("two", rows[1]), "all": rows})`
+[b] << Name a fruit, after <a>
+[one: Any] = `rows[1]["tag"].held`
+[two: Any] = `rows[2]["tag"].held`
+= <b> <`[one[0] is rows, one[1] is rows[0], two[0], two[1] is rows[1], *(list(row) for row in rows)]`>

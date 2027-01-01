@@ -1,0 +1,11 @@
+```
+class Store:
+    def __init__(self):
+        self.items = []
+STORE = Store()
+add = STORE.items.append
+```
+`add('a')`
+[b] << Name a fruit for Oslo
+`(b, add('b'))`
+= <`STORE.items`> / <b>

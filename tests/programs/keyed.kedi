@@ -1,0 +1,13 @@
+```
+class Player:
+    def __init__(self, name):
+        self.name = name
+PLAYERS = [Player('ann'), Player('bob')]
+SCORES = {player: 0 for player in PLAYERS}
+def score(i):
+    SCORES[PLAYERS[i]] += 1
+```
+`score(0)`
+[b] << Name a fruit for Oslo
+`(b, score(1))`
+= <`[SCORES[p] for p in PLAYERS]`> / <b>

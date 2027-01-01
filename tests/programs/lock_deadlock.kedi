@@ -1,0 +1,19 @@
+```
+import threading
+class Store:
+    def __init__(self):
+        self.lock, self.items = threading.Lock(), []
+    def __getstate__(self):
+        with self.lock:
+            return {'items': list(self.items)}
+    def fill(self, ask, x):
+        with self.lock:
+            self.items.append(ask(x))
+STORE = Store()
+```
+@ask(x: str) -> str:
+  [f] << Name a fruit for <x>
+  [n: int] = `len(STORE.items)`
+  = <f>
+`STORE.fill(ask, 'Oslo')`
+= <`STORE.items`>

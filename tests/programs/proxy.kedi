@@ -1,0 +1,12 @@
+```
+from types import MappingProxyType
+CONFIG = {'n': 0}
+SETTINGS = MappingProxyType(CONFIG)
+def bump():
+    CONFIG['n'] += 1
+    return SETTINGS['n']
+```
+[p: int] = `bump()`
+[b] << Name a fruit for Oslo
+[q: int] = `(b, bump())[1]`
+= <`[p, q]`> / <b>

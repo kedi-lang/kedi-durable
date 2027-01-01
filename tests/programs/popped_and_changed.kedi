@@ -1,0 +1,14 @@
+```
+LOG = []
+def make(x):
+    row = {'x': x}
+    LOG.append(row)
+    return [row]
+def pop():
+    LOG.pop().update(z=1)
+```
+[rows: Any] = `make('a')`
+[a] << Name a fruit for 1
+`(a, pop())`
+[b] << Name a fruit for 2
+= <`(b, LOG, rows)[1:]`>

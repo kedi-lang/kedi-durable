@@ -1,0 +1,22 @@
+```
+class Client:
+    def __init__(self, name):
+        self.name, self.feed = name, (n for n in range(3))
+class Store:
+    """Its class makes its client again as it is loaded."""
+    def __init__(self, name):
+        self.name, self.client = name, Client(name)
+    def switch(self, name):
+        self.name, self.client = name, Client(name)
+    def __getstate__(self):
+        return {"name": self.name}
+    def __setstate__(self, state):
+        self.__init__(state["name"])
+STORE = Store("one")
+```
+[a: str] = `STORE.client.name`
+[b] << Name a fruit for Oslo
+`STORE.switch("two")`
+[c] << Name a fruit for Rome
+[d: str] = `STORE.client.name`
+= <`(b, c, a, d, STORE.name, STORE.client.name)[2:]`>

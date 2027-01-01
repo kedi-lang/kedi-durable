@@ -1,0 +1,16 @@
+```
+LOG = []
+def keep(r):
+    LOG.append(r)
+    r['seen'] = len(LOG)
+```
+@mark(r: Any) -> Any:
+  `keep(r)`
+  [f] << Name a fruit for <`r['a']`>
+  `(f, r.update(f=len(f)))`
+  = `r`
+[rows: Any] = `[{'a': 1}, {'a': 2}, {'a': 3}]`
+[done: Any] = `[mark(r) for r in rows]`
+[b] << Name a fruit
+`(b, done[1].update(z=2), rows[0].update(y=1))`
+= <`(b, LOG, rows, done)[1:]`>

@@ -1,0 +1,14 @@
+```
+class User:
+    def __init__(self, name):
+        self.name, self.logins = name, 0
+USERS = [User('ann'), User('bob')]
+BY_NAME = {user.name: user for user in USERS}
+def login(name):
+    BY_NAME[name].logins += 1
+def report():
+    return [user.logins for user in USERS]
+```
+`login('ann')`
+[b] << Name a fruit for Oslo
+= <`(b, report())[1]`> / <b>

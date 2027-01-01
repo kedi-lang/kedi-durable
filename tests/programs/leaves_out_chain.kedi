@@ -1,0 +1,25 @@
+```
+class Sum:
+    def __init__(self, items):
+        self.items = items
+        self.work()
+    def work(self):
+        self.total = sum(i.total if isinstance(i, Sum) else i for i in self.items)
+    def __getstate__(self):
+        return (self.items,)
+    def __setstate__(self, state):
+        self.items, = state
+        self.work()
+A = Sum([])
+B = Sum([A, 1])
+C = Sum([B, A])
+def add(n):
+    A.items.append(n)
+    for each in (A, B, C):
+        each.work()
+```
+`add(3)`
+[b] << Name a fruit for Oslo
+`add(4)`
+[c] << Name a fruit for Rome
+= <`(b, c, A.total, B.total, C.total)[2:]`>

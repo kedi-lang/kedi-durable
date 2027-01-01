@@ -1,0 +1,11 @@
+```
+class Config:
+    class Limits:
+        used = 0
+def use():
+    Config.Limits.used += 1
+```
+`use()`
+[b] << Name a fruit for Oslo
+`(b, use())`
+= <`Config.Limits.used`> / <b>

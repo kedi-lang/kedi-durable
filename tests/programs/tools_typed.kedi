@@ -1,0 +1,25 @@
+```
+import collections, time
+LOG = []
+BY = {}
+class User:
+    def __init__(self, name):
+        self.name, self.logins, self.tags = name, 0, []
+def wait(x):
+    time.sleep(0.12 * int(x))
+
+```
+@fetch(x: str) -> str:
+  > tool:
+      risk: read_only
+  `wait(x)`
+  [w: Weather] << Forecast for <x>
+  `LOG.append(w)`
+  `setattr(w, 'temp', w.temp + int(x))`
+  = done <x>
+~Weather(summary: str, temp: int)
+> approval: allow
+> use: fetch
+[r] << Call fetch(2) fetch(3) fetch(1)
+[b] << Name a fruit for Oslo, after <r>
+= <`(b, sorted(w.temp for w in LOG))[1]`> / <b>

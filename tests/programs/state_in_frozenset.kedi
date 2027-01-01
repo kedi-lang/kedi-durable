@@ -1,0 +1,20 @@
+```
+import pydantic
+class Tag(pydantic.BaseModel):
+    model_config = {'frozen': True}
+    text: str
+class Box:
+    tags = frozenset()
+BOX = Box()
+def add(tag):
+    BOX.tags = BOX.tags | {tag}
+```
+@tag(t: str) -> str:
+  [n: Any] = `Tag(text=t)`
+  `add(n)`
+  = tagged
+[r] = `tag('a')`
+[b] << Name a fruit for Oslo
+`add(Tag(text='b'))`
+[c] << Name a fruit for Rome
+= <`(b, c, Tag(text='a') in BOX.tags, sorted(t.text for t in BOX.tags))[2:]`>

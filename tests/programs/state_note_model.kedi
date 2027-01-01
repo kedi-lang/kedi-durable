@@ -1,0 +1,16 @@
+```
+import pydantic
+class Note(pydantic.BaseModel):
+    text: str
+    tags: list = []
+NOTES = []
+```
+@note(t: str) -> str:
+  [n: Any] = `Note(text=t)`
+  `NOTES.append(n)`
+  = noted
+[r] = `note('a')`
+[b] << Name a fruit for Oslo
+`NOTES[0].tags.append(b)`
+[c] << Name a fruit for Rome
+= <`(b, c, [n.text for n in NOTES], [n.tags for n in NOTES], sorted(NOTES[0].model_fields_set))[2:]`>

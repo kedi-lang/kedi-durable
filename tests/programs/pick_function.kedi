@@ -1,0 +1,14 @@
+```
+def fast(x):
+    return 'fast ' + x
+def slow(x):
+    return 'slow ' + x
+PICK = slow
+def choose():
+    global PICK
+    PICK = fast
+```
+`choose()`
+[b] << Name a fruit for Oslo
+[q: str] = `(b, PICK('1'))[1]`
+= <q> / <b>

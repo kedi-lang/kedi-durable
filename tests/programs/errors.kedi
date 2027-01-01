@@ -1,0 +1,16 @@
+```
+class Missing(Exception):
+    def __init__(self, name, code):
+        super().__init__(f'{name} is missing')
+        self.name, self.code = name, code
+FAILED = []
+def check(name):
+    try:
+        raise Missing(name, 404)
+    except Missing as error:
+        FAILED.append(error)
+```
+`check('a.txt')`
+[b] << Name a fruit for Oslo
+`(b, check('b.txt'))`
+= <`[e.name for e in FAILED]`> / <b>

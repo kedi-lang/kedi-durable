@@ -1,0 +1,27 @@
+```
+import threading
+class Store:
+    def __init__(self):
+        self.rows, self.hits, self.lock = [], 0, threading.Lock()
+    def add(self, name):
+        with self.lock:
+            self.hits += 1
+            self.rows.append(name)
+    def __getstate__(self):
+        return {"rows": self.rows, "hits": self.hits}
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.lock = threading.Lock()
+STORES = {}
+def store(name):
+    if name not in STORES:
+        STORES[name] = Store()
+    return STORES[name]
+```
+`store("x").add("a")`
+[b] << Name a fruit for Oslo
+[s: Any] = `store("x")`
+`store("x").add("b")`
+[c] << Name a fruit for Rome
+`s.add("c")`
+= <`(b, c, s.rows, s.hits, s is STORES["x"])[2:]`>

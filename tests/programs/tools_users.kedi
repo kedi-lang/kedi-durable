@@ -1,0 +1,27 @@
+```
+import collections, time
+LOG = []
+BY = {}
+class User:
+    def __init__(self, name):
+        self.name, self.logins, self.tags = name, 0, []
+def wait(x):
+    time.sleep(0.12 * int(x))
+def report():
+    return sorted((u.name, u.logins, u.tags) for u in LOG), sorted((u.name, n) for u, n in BY.items()), [u in BY for u in LOG]
+```
+@fetch(x: str) -> str:
+  > tool:
+      risk: read_only
+  `wait(x)`
+  [user: Any] = `User(x)`
+  `LOG.append(user)`
+  `BY.update({user: 1})`
+  `setattr(user, 'logins', 5)`
+  `user.tags.append(x)`
+  = done <x>
+> approval: allow
+> use: fetch
+[r] << Call fetch(2) fetch(3) fetch(1)
+[b] << Name a fruit for Oslo, after <r>
+= <`(b, report())[1]`> / <b>

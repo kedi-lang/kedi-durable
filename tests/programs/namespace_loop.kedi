@@ -1,0 +1,11 @@
+```
+from types import SimpleNamespace
+def bump(row):
+    row.n += 1
+```
+[rows: Any] = `[SimpleNamespace(n=0), SimpleNamespace(n=0)]`
+> loop [row]: `rows`:
+  `bump(row)`
+[b] << Name a fruit for Oslo
+`(b, bump(rows[0]))`
+= <`[r.n for r in rows]`> / <b>

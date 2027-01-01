@@ -1,0 +1,27 @@
+```
+class Client:
+    def __init__(self, name):
+        self.name, self.feed = name, (n for n in range(3))
+    def ask(self, q):
+        return f"{self.name}: {q}"
+class Store:
+    """Its client is made on its first use, and is no part of its state."""
+    def __init__(self):
+        self.rows, self.by_name, self.client, self.is_connected = [], {}, None, False
+    def ask(self, q):
+        if not self.is_connected:
+            self.client, self.is_connected = Client("db"), True
+        row = {"q": q, "a": self.client.ask(q)}
+        self.rows.append(row)
+        self.by_name[q] = row
+        return row["a"]
+    def __getstate__(self):
+        return {"rows": self.rows}
+STORE = Store()
+```
+[a: str] = `STORE.ask("a")`
+[b] << Name a fruit for Oslo
+[d: str] = `STORE.ask("b")`
+[c] << Name a fruit for Rome
+`STORE.by_name["a"].update(n=7)`
+= <`(b, c, a, d, STORE.rows, sorted(STORE.by_name))[2:]`>

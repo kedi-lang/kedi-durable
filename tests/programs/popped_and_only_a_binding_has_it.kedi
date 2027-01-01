@@ -1,0 +1,21 @@
+```
+QUEUE = [{'id': 1, 'tags': ['new']}]
+TAGS = {'last': QUEUE[0]['tags']}
+def take():
+    job = QUEUE.pop()
+    job['note'] = {'by': 'ann'}
+    return job, job['note']
+def tag(x):
+    TAGS['last'].append(x)
+def forget():
+    TAGS['last'].append('done')
+    TAGS['last'] = None
+```
+[got: Any] = `take()`
+[job: Any] = `got[0]`
+[note: Any] = `got[1]`
+`tag('taken')`
+`forget()`
+[b] << Name a fruit for Oslo
+`(b, note.update(at='noon'))`
+= <`job`> / <`TAGS`> / <b>

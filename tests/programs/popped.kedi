@@ -1,0 +1,14 @@
+```
+QUEUE = [{'id': 1, 'tags': []}, {'id': 2, 'tags': []}]
+ALL = list(QUEUE)
+def take():
+    job = QUEUE.pop(0)
+    job['taken'] = True
+    return job
+```
+[job: Any] = `take()`
+`job['tags'].append('first')`
+[b] << Name a fruit for Oslo
+`(b, job['tags'].append('second'))`
+[other: Any] = `take()`
+= <`ALL`> / <`[job is ALL[0], other is ALL[1]]`> / <b>

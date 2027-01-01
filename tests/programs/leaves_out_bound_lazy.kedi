@@ -1,0 +1,26 @@
+```
+class Index:
+    """Its index is made on its first use, and is no part of its state."""
+    _by_name = None
+    def __init__(self, docs):
+        self.docs = docs
+    def find(self, name):
+        if self._by_name is None:
+            self._by_name = {doc["name"]: doc for doc in self.docs}
+        return self._by_name.get(name)
+    def add(self, name):
+        self.docs.append({"name": name, "n": len(self.docs)})
+        self._by_name = None
+    def __getstate__(self):
+        return {"docs": self.docs}
+def seen(index):
+    return [index.find(name) is doc for doc in index.docs for name in [doc["name"]]]
+```
+[index: Any] = `Index([{"name": "first", "n": 0}])`
+[f: int] = `index.find("first")["n"]`
+[b] << Name a fruit for Oslo
+[n: int] = `(index.add("a"), index.find("a")["n"])[1]`
+[s: str] = `str(seen(index))`
+[c] << Name a fruit for Rome
+`index.find("a").update(n=7)`
+= <`(b, c, n, s, seen(index), index.docs[1])[2:]`>
