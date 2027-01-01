@@ -901,8 +901,8 @@ SOURCES["codex_seen"] = (
 SOURCES["codex_seen_procedure"] = (
     "```\nfrom harness_tools import counted, crash_at\nLOG = []\n"
     "def seen(event):\n    LOG.append(event.event.split('_')[0] + ' ' + event.arguments['x'])\n```\n"
-    "~Weather(summary: str, temp: int)\n@note(x: str) -> str:\n  > tool:\n      risk: read_only\n"
-    "  `LOG.append('in ' + counted(x))`\n  `crash_at('note_' + x)`\n  = noted\n"
+    "~Weather(summary: str, temp: int)\n@note(x: str) -> str:\n"
+    "  `LOG.append('in ' + counted(x))`\n  `crash_at('note_' + x)`\n  = noted\n> approval: allow\n"
     + SOURCES["codex_seen"][SOURCES["codex_seen"].index("> agent: codex") :]
 )
 SOURCES["codex_seen_procedure_first"] = SOURCES["codex_seen_procedure"].replace(
@@ -928,14 +928,14 @@ SOURCES["native_beside"] = (
 # hook (STOPS=pre or post), or in a procedure the call's procedure calls (``line``), whose error
 # the Python around it catches (``swallowed``) or raises as another one (``wrapped``).
 SOURCES["codex_stops"] = (
-    "```\nimport os, threading\nLOG = []\nSTOPS = os.environ.get('STOPS')\n"
+    "```\nimport os, threading\nLOG = []\ndef stops():\n    return os.environ.get('STOPS')\n"
     "def seen(event):\n    when, x = event.event.split('_')[0], event.arguments['x']\n"
-    "    LOG.append(threading.Lock() if x == 'b' and STOPS == when else f'{when} {x}')\n"
+    "    LOG.append(threading.Lock() if x == 'b' and stops() == when else f'{when} {x}')\n"
     "def value(x):\n"
-    "    return threading.Lock() if x == 'b' and STOPS in ('line', 'swallowed', 'wrapped') else x\n"
+    "    return threading.Lock() if x == 'b' and stops() in ('line', 'swallowed', 'wrapped') else x\n"
     "def around(ask, x):\n    try:\n        return ask(x)\n    except Exception as error:\n"
-    "        if STOPS == 'swallowed':\n            return 'unknown'\n"
-    "        raise (ValueError('no answer') if STOPS == 'wrapped' else error) from error\n```\n"
+    "        if stops() == 'swallowed':\n            return 'unknown'\n"
+    "        raise (ValueError('no answer') if stops() == 'wrapped' else error) from error\n```\n"
     "~Weather(summary: str, temp: int)\n@ask(x: str) -> str:\n  [y: Any] = `value(x)`\n  = <x>\n"
     "@note(x: str) -> str:\n  > tool:\n      risk: read_only\n  [z] = `around(ask, x)`\n"
     "  = noted <z>\n" + SOURCES["codex_seen"][SOURCES["codex_seen"].index("> agent: codex") :]

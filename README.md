@@ -183,9 +183,10 @@ refused. Finish your runs before you upgrade, and start with a new journal file 
     turn ends. A call Codex makes again with a cut call's tool and arguments is that call. One that
     matches only a finished call is ambiguous (its answer may never have reached Codex, or it
     is a new call of the same procedure): a strict run stops with `Divergence`, a lenient one
-    takes it as the finished call and warns. A call that was in flight at the kill, made again,
-    runs again under the interrupted-tool policy (a live check saw Codex make it again). A Codex
-    turn sent as written (a first turn on a new thread, or one that never reached its thread) is
+    takes it as the finished call and warns. A tool declared `read_only` simply runs again
+    (`job_status()` said `running` the first time). A call that was in flight at the kill, made
+    again, runs again under the interrupted-tool policy (a live check saw Codex make it again). A
+    Codex turn sent as written (a first turn on a new thread, or one that never reached its thread) is
     matched as a bridge's.
   - A stop raised inside a call (`UnknownOutcome` under `ask`, an artifact that cannot be kept)
     ends the turn there: the harness gets no answer to that call, and neither the call nor the

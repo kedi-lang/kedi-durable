@@ -309,6 +309,29 @@ def test_a_kept_turn_whose_harness_makes_a_finished_call_again_stops_a_strict_ru
     assert lenient.state == ["a", "b"]
 
 
+@pytest.mark.parametrize("procedure", [False, True], ids=["python", "procedure"])
+def test_a_tool_that_only_reads_runs_again_when_codex_asks_it_again(
+    journal: Journal, procedure: bool
+) -> None:
+    """``job_status()`` said that the job runs. The recorded answer would say so for ever."""
+    jobs = iter(["running", "running", "done"])
+    said: list[str] = []
+
+    def asks(*words: str) -> World:
+        world = World(journal)
+        world.risk, world.procedure = "read_only", procedure
+        world.fail_after = lambda x: said.append(next(jobs)) or said[-1]  # type: ignore[method-assign]
+        return world
+
+    for _ in range(2):
+        with pytest.raises(Killed):
+            asks().turn("status", "die", kept=bool(said))
+    asks().turn("status", kept=True)
+    assert said == ["running", "running", "done"]
+    assert asks().turn("no harness", kept=True).value == "answer", "the turn is over"
+    assert said[3:] == []
+
+
 def test_a_kept_turn_cut_after_a_call_stops_when_the_call_comes_again(journal: Journal) -> None:
     first = World(journal)
     with pytest.raises(Killed):

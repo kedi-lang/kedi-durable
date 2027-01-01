@@ -1148,15 +1148,17 @@ class DurableHook:
             ]
             started = [k for k, r in unreached if r.status == "started"]
             done = [k for k, r in unreached if r.status == "done"]
-            # After a call that failed, the harness that kept it makes a new one.
+            # After a call that failed, the harness that kept it makes a new one. So does one that
+            # asks a tool again that only reads: what that says can be something else by now.
+            over = ("failed", "done") if call.risk == "read_only" else ("failed",)
             taken = state.reached | (
-                {k for k, r in unreached if r.status == "failed"} if call.notes.kept else set()
+                {k for k, r in unreached if r.status in over} if call.notes.kept else set()
             )
             if call.notes.kept and started:
                 # Codex and Claude make the call they were cut in again (seen live): this is it.
                 key = started[0]
             else:
-                if call.notes.kept and done:
+                if call.notes.kept and {*done} - taken:
                     self._ambiguous(run, label)
                 n = 0
                 while f"{prefix}{n}" in taken:
@@ -1197,7 +1199,8 @@ class DurableHook:
         message = (
             f"the harness made {label} again in a turn it continued, after an earlier attempt "
             "finished the same call: it may repeat that call, or make a new one, and the run "
-            "cannot tell which"
+            "cannot tell which. (A tool that only reads simply runs again, if it is declared "
+            "`risk: read_only`)"
         )
         if run.divergence == "strict":
             raise run.stop(Divergence(message))

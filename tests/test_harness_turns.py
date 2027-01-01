@@ -346,11 +346,10 @@ def test_a_run_that_stops_inside_a_claude_turn_ends_the_turn_there(
 ) -> None:
     """Claude would read the error, go on with tools of its own, and answer without the call. The
     next start goes on from its last result, which would be one of those, and took such an answer
-    as the turn's. Now each start stops: at the hook, or (the call finished before its last hook
-    ran) because Claude makes a finished call again."""
-    changed = f"'LOG' changed while {event} hooks of the claude turn ran"
-    twice = "cannot tell which" if event == "post_tool_use" else changed
-    for phase, reason in (("run", changed), ("resume", twice), ("again", twice)):
+    as the turn's. Now each start stops at the hook. (If the call finished before that ran, Claude
+    makes it again, and it runs again: the tool only reads.)"""
+    reason = f"'LOG' changed while {event} hooks of the claude turn ran"
+    for phase in ("run", "resume", "again"):
         stopped = harness.run("claude", f"claude_{event}", PHASE=phase)
         assert reason in stopped.outcome.get("error", ""), stopped.outcome
         assert not [e for e in harness.events(phase, "request") if e["reply"] == "final"]
