@@ -17,11 +17,6 @@ from starts import DIED, SEND, Folder, goes_on
 pytestmark = pytest.mark.skipif("sys.platform == 'win32'", reason="a start is a fork")
 
 
-def item(number: int) -> pytest.MarkDecorator:
-    """A fault that is known, by its number in kedi-lang/kedi#496."""
-    return pytest.mark.xfail(strict=True, reason=f"kedi-lang/kedi#496, item {number}")
-
-
 def program(block: str, body: str) -> str:
     return f"```{SEND}{block.strip()}\n```\n{body.strip()}\n"
 

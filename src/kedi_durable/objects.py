@@ -10,6 +10,7 @@ assignment gets the items it had.
 
 from __future__ import annotations
 
+import ast
 import copyreg
 import dis
 import gc
@@ -26,7 +27,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import suppress
 from enum import Enum
 from functools import lru_cache
-from itertools import chain, compress
+from itertools import chain, compress, count
 from pathlib import Path
 from types import (
     BuiltinFunctionType,
@@ -118,8 +119,17 @@ def _goes_by_its_name(obj: Any) -> bool:
 
 def _reduce(obj: Any) -> Any:
     """What pickle asks an object for."""
-    reduce = copyreg.dispatch_table.get(type(obj))
+    reduce = copyreg.dispatch_table.get(type(obj), _counter if type(obj) is count else None)
     return reduce(obj) if reduce is not None else obj.__reduce_ex__(4)
+
+
+def _counter(counter: count[Any]) -> Any:
+    """An ``itertools.count``, which pickle cannot write from Python 3.14 on: the numbers that it
+    shows, its next one and its step."""
+    try:
+        return count, tuple(ast.literal_eval(f"[{repr(counter)[len('count(') : -1]}]"))
+    except (ValueError, SyntaxError):  # it counts in something else than numbers
+        return counter.__reduce_ex__(4)
 
 
 def _is_written_in_c(function: Any) -> bool:
@@ -227,10 +237,13 @@ def _plainly_reduced(kind: type) -> bool:
 @lru_cache(maxsize=2048)
 def _is_its_attributes(kind: type) -> bool:
     """Whether an object of the class is no more than its attributes. A named tuple with
-    attributes, a ``random.Random`` or a ``BytesIO`` is more."""
+    attributes, a ``random.Random`` or a ``BytesIO`` is more. So is one that a library written in C
+    keeps something else in (an open file): pickle refuses it for its size."""
     setstate = getattr(kind, "__setstate__", None)
+    pointers = bool(kind.__dictoffset__) + bool(kind.__weakrefoffset__) + len(_slots(kind))
     return (
         _plainly_reduced(kind)
+        and kind.__basicsize__ <= object.__basicsize__ + pointers * tuple.__itemsize__
         and kind not in copyreg.dispatch_table
         and not hasattr(kind, "__getnewargs__")
         and not hasattr(kind, "__getnewargs_ex__")
@@ -516,9 +529,12 @@ def _by_name(module: str, name: str) -> Any:
 
 def remade(obj: Any) -> Any:
     """What pickle writes for an object that its class would not make again from what pickle hands
-    it: an exception or a container whose class has an ``__init__`` or methods of its own.
+    it: an exception or a container whose class has an ``__init__`` or methods of its own. And what
+    it cannot write by itself: a counter.
     ``NotImplemented`` for others."""
     kind = type(obj)
+    if kind is count:
+        return _counter(obj)
     base = container(kind)
     if base in (None, frozenset) or kind in (base, defaultdict, Counter):
         return _made_error(obj) or NotImplemented

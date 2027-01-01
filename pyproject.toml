@@ -28,7 +28,9 @@ Issues = "https://github.com/kedi-lang/kedi-durable/issues"
 
 [project.optional-dependencies]
 test = [
-    "kedi[langchain]>=0.2.5,<0.3",
+    "kedi[a2a,langchain]>=0.2.5,<0.3",
+    "numpy>=2.4,<3",
+    "pydantic-ai-slim[mcp]",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
     "pytest-xdist==3.8.0",

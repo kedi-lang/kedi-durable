@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from starts import SEND, Folder, goes_on
+from test_lines_that_fail import AT_ONCE, FAILS, HALF_DONE, PROGRAM
 
 BODY = """
 `send(add("Ankara"))`
@@ -221,3 +223,18 @@ def test_an_edited_file_makes_new_what_it_changed(folder: Callable[..., Folder])
     again = made.start(divergence="lenient")
     assert again.result == "['ada', 'ben'] ['ada', 'ben']", again.error
     assert "config made another ROWS than at the first start" in again.stderr
+
+
+def test_a_run_goes_back_to_what_such_a_file_held(tmp_path: Path) -> None:
+    """Two tools are at work on a list of the file, and one fails. The next start stops, and goes
+    back to before both once it may."""
+    source = PROGRAM.replace("ONE", HALF_DONE).replace("TWO", FAILS).replace("ASKS", AT_ONCE)
+    _, store, body = source.split("```", 2)
+    made = Folder(tmp_path / "first", f"```\nfrom store import *\n```{body}", {"store.py": store})
+    options: dict[str, Any] = {"mode": "agent", "script": "programs"}
+    whole = made.copy("whole").start(**options)
+    assert whole.error is None, whole.error
+    assert "down" in (made.start(env={"DOWN": "1"}, **options).error or "")
+    assert "would have it twice" in (made.start(**options).error or "")
+    assert made.start(go_back=True, **options).result == whole.result
+    assert made.start(**options).result == whole.result

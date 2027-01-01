@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 
@@ -84,31 +85,57 @@ def test_one_thing_at_a_time(folder: Callable[..., Folder]) -> None:
     finishes(folder(PLAIN), ("mail 3",), env={"KEDI_PARALLEL": "0"})
 
 
-def test_a_tool_of_a_request_waits_for_the_bodies(folder: Callable[..., Folder]) -> None:
-    """The request of the loop failed. It calls a tool now that changes what the bodies did."""
-    body = """
+@pytest.mark.parametrize("gap", [1, 2, 4])
+@pytest.mark.parametrize(
+    "reads",
+    ["`(str(x), send(i), log.append(i))`", "[last] := <x>\n  `(send(i), log.append(i))`"],
+    ids=["in a line", "in no step"],
+)
+def test_a_tool_of_a_request_waits_for_the_bodies(
+    gap: int, reads: str, folder: Callable[..., Folder]
+) -> None:
+    """A request of the loop failed. It calls a tool now that changes what the bodies did, also the
+    one that this request is for: it did something before it came to the answer. (The bodies begin
+    once the other tools are done: no one can tell what a line that fails while they are at work on
+    the list did to it, and the run would stop.)"""
+    block = """
+import json, threading
+NOTED = threading.Semaphore(0)
+def begin(i):
+    for _ in range(3 if i == 1 else 0):
+        assert NOTED.acquire(timeout=20)
+"""
+    body = f"""
 [log: list[Any]] = `[]`
+[last: str] = none
 @note(n: int) -> str:
   > tool:
       risk: read_only
   `log.append(n)`
+  `NOTED.release()`
   = noted <n>
 > approval: allow
 > use: note
 > loop [i]: `[1, 2, 3, 4]`:
-  [x] << item <i> CALL note <`json.dumps({"n": i * 10})`>
+  [x] << item <i> CALL note <`json.dumps({{"n": i * 10}})`>
 > map:
-  `(str(x), send(i), log.append(i))`
-= `sorted(log)`
+  `begin(i)`
+  `log.append(-i)`
+  {reads}
+= `(last, log)[1]`
 """
-    made = folder(body, "import json")
-    first = made.start(fails=("item 2",), mode="agent")
+    made = folder(body, block)
+    first = made.start(fails=(f"item {gap}",), mode="agent")
     assert "ModelHTTPError" in (first.error or ""), first.error
     done = made.start(mode="agent")
-    assert done.result == "[1, 2, 3, 4, 10, 20, 30, 40]", done.error
     assert "going on without it" not in done.stderr
+    assert done.error is None, done.error
+    log = json.loads(done.result or "")
+    assert sorted(log) == [-4, -3, -2, -1, 1, 2, 3, 4, 10, 20, 30, 40]
+    assert log.index(gap * 10) > max(log.index(n) for n in range(-4, 5) if n not in (0, gap))
     assert sorted(done.sent) == ["1", "2", "3", "4"]
-    assert made.start(mode="agent").asked == []
+    again = made.start(mode="agent")
+    assert (again.result, again.asked, again.sent) == (done.result, [], done.sent)
 
 
 def test_only_one_body_goes_on(folder: Callable[..., Folder]) -> None:

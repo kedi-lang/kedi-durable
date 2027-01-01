@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from conftest import SRC
 
+PATHS = os.pathsep.join(filter(None, [str(SRC), os.environ.get("PYTHONPATH", "")]))
 STEPS = (
     "```\nimport os\nimport time\ndef cut(x):\n    if os.environ.get('CUT'):\n"
     "        time.sleep(0.3)  # the lines before are in the journal by then\n        os._exit(9)\n"
@@ -25,11 +26,10 @@ STEPS = (
 
 
 def kedi(folder: Path, *arguments: str, **env: str) -> subprocess.CompletedProcess[str]:
-    paths = [str(SRC), os.environ.get("PYTHONPATH", "")]
     return subprocess.run(
         [sys.executable, "-c", "from kedi.cli import main; main(prog_name='kedi')", *arguments],
         cwd=folder,
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, paths)), **env},
+        env={**os.environ, "PYTHONPATH": PATHS, **env},
         capture_output=True,
         text=True,
         timeout=60,
@@ -46,11 +46,10 @@ def told(folder: Path, before: str) -> str:
     """What `kedi steps.kedi --durable` says where that code ran first. Nothing ran, and nothing was
     written."""
     source = f"{before}\nfrom kedi.cli import main; main(prog_name='kedi')"
-    paths = [str(SRC), os.environ.get("PYTHONPATH", "")]
     refused = subprocess.run(
         [sys.executable, "-c", source, "steps.kedi", "--durable"],
         cwd=folder,
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, paths))},
+        env={**os.environ, "PYTHONPATH": PATHS},
         capture_output=True,
         text=True,
         timeout=60,
@@ -235,7 +234,7 @@ def test_a_run_that_goes_on_is_not_forgotten(folder: Path) -> None:
         [sys.executable, "-c", "from kedi.cli import main; main()", "steps.kedi", "--durable"]
         + ["--run-id", "r1"],
         cwd=folder,
-        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(SRC), os.environ["PYTHONPATH"]])},
+        env={**os.environ, "PYTHONPATH": PATHS},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     ) as running:

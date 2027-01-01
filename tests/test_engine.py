@@ -165,8 +165,9 @@ def test_a_tool_that_raises_forgets_its_start(journal: Journal) -> None:
     def fail() -> str:
         raise ValueError("bad input")
 
+    unit = run.name("tool", "d", "tool t()", call_id="c1")
     with pytest.raises(ValueError):
-        run.run(run.name("tool", "d", "tool t()", call_id="c1"), fail)
+        run.run(unit, lambda: run.whole(unit, fail))
     assert journal.units("r") == {}
 
 
@@ -181,8 +182,9 @@ def test_a_tool_that_raises_forgets_the_approval_it_ran_on(journal: Journal) -> 
     def fail() -> str:
         raise ValueError("bad input")
 
+    unit = run.name("tool", "d", "tool t()", call_id="c1")
     with pytest.raises(ValueError):
-        run.run(run.name("tool", "d", "tool t()", call_id="c1"), fail)
+        run.run(unit, lambda: run.whole(unit, fail))
     assert journal.units("r").keys() == {"approval:s:c10#0"}
 
 

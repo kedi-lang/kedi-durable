@@ -405,7 +405,10 @@ print(ran.result)
 """
 IN_TURN = """import os
 from pathlib import Path
-CUT, ENDED = os.environ.get("CUT"), Path(os.environ["ENDED"])
+ENDED = Path(os.environ["ENDED"])
+
+def cut():
+    return os.environ.get("CUT")
 
 def in_turn(x):
     \"\"\"The lines end one after another. The process dies in the third, once the records of the
@@ -413,7 +416,7 @@ def in_turn(x):
     turn = "1234"[:int(x) - 1]
     while ENDED.read_text() != turn:
         time.sleep(0.01)
-    if x == "3" and CUT:
+    if x == "3" and cut():
         time.sleep(0.3)
         os._exit(9)
     return x
@@ -449,7 +452,7 @@ def test_the_run_is_cut_in_a_line_beside_one_that_ended(
     text = SHARED.format(held="[]", line=line, after="a", told="held", asks=ASKS["the program"])
     for old, new in (
         ("import threading, time\n", f"import threading, time\n{IN_TURN}"),
-        ("Barrier(4,", "Barrier(4 if CUT else 2,"),
+        ("Barrier(4,", "Barrier(4 if cut() else 2,"),
     ):
         assert text.count(old) == 1
         text = text.replace(old, new)

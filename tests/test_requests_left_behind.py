@@ -142,8 +142,11 @@ def test_a_request_that_needs_the_answer_it_is_a_part_of_stops_the_run(
     a plain run the tool is over without it."""
     program = tmp_path / "circle.kedi"
     program.write_text(
-        "@note(x: str) -> str:\n  [f] << Name a fruit beside <late>\n  = noted <x>\n"
-        + CALLS.replace("[b] <<", "[late] <<").replace("<b>", "<late>")
+        "```\nimport threading\nASKED = threading.Event()\n```\n@note(x: str) -> str:\n"
+        "  `ASKED.wait(20)`\n  [f] << Name a fruit beside <late>\n  = noted <x>\n"
+        + CALLS.replace("[b] <<", "[late] <<").replace(
+            "= <r> / <b>", "`ASKED.set()`\n= <r> / <late>"
+        )
     )
     run = durable(program, tmp_path, model)
     assert run() == "fig / fig"

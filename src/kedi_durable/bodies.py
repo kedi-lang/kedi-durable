@@ -5,7 +5,8 @@ each one starts once the one before it has ended. A body can have a gap, though:
 and the bodies after it ran. What the gap needs runs on the next start, and has to find what those
 did. So a body that comes to such a step lets them go first, as far as they are recorded, and goes
 on after that. The requests of the loop itself are in the same place: a tool of one can wait for
-what the bodies did.
+what the bodies did. So a body that recorded something before it came to the answer that is missing
+does not wait for that to start, and lets others go first where it does.
 
 Still only one of them goes on at a time. What a body does that is no step of its own (``[last] :=
 <x>``) is so done in the same order on every start.
@@ -29,9 +30,10 @@ if TYPE_CHECKING:
 
 
 class Bodies:
-    """``path``: the call path of the map."""
+    """``path``: the call path of the map. ``unit``: the one that it runs in."""
 
-    def __init__(self, order: Order, path: str) -> None:
+    def __init__(self, order: Order, path: str, unit: object) -> None:
+        self.unit = unit
         self._order = order
         self._lines = order.lines_of(path)
         self._last = max(self._lines.values(), default=0)
@@ -45,6 +47,8 @@ class Bodies:
         """Start the body of that index, once what it ``needs`` has come. Returns when the next one
         may start."""
         job, number = partial(self._run, index, body), index + 1
+        if number in self._lines.values():
+            needs = ()
         if number >= self._last:
             future = engine.schedule(needs, job)
             with waiting(future):
@@ -94,6 +98,7 @@ class _Body:
 
     def __init__(self, bodies: Bodies, index: int) -> None:
         self.index = index
+        self.unit = bodies.unit
         self._bodies = bodies
         self._lock = threading.Lock()
         self._waits = 0
@@ -120,9 +125,18 @@ _bodies: ContextVar[tuple[_Body, ...]] = ContextVar("kedi_durable_bodies", defau
 """The bodies that the code runs in, the outermost first."""
 
 
-def leave() -> tuple[_Body, ...]:
+def leave() -> Sequence[_Body]:
     """The running code waits for what other steps do: its bodies let others go first."""
-    bodies = _bodies.get()
+    return _leave(_bodies.get())
+
+
+def leave_in(unit: object) -> Sequence[_Body]:
+    """The running code of ``unit`` waits. So do the bodies that run in it, but not those around a
+    line: it is at work."""
+    return _leave([body for body in _bodies.get() if body.unit is unit])
+
+
+def _leave(bodies: Sequence[_Body]) -> Sequence[_Body]:
     for body in reversed(bodies):
         body.waits()
     return bodies

@@ -6,7 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from starts import Folder, goes_on
+from starts import Folder, goes_on, in_its_order
 
 pytestmark = pytest.mark.skipif("sys.platform == 'win32'", reason="a start is a fork")
 
@@ -33,11 +33,14 @@ def test_a_program_goes_on_from_each_of_its_steps(path: Path, tmp_path: Path) ->
 
 @pytest.mark.parametrize("path", AT_ONCE, ids=lambda path: path.stem)
 def test_tools_that_run_at_once_come_to_an_end_or_stop_the_run(path: Path, tmp_path: Path) -> None:
-    made, mode = folder(path, tmp_path)
-    whole = made.copy("whole").start(mode=mode, script="programs")
-    for step in range(1, whole.records + 1):
-        cut = made.copy(f"cut-{step}")
-        assert cut.start(dies_at=step, mode=mode, script="programs").died
-        again = cut.start(seed=2, mode=mode, script="programs")
-        ended = again.result is not None and again.result.endswith((whole.result or "")[-5:])
-        assert ended or "Divergence" in (again.error or ""), again.error
+    def check(path: Path, tmp_path: Path) -> None:
+        made, mode = folder(path, tmp_path)
+        whole = made.copy("whole").start(mode=mode, script="programs")
+        for step in range(1, whole.records + 1):
+            cut = made.copy(f"cut-{step}")
+            assert cut.start(dies_at=step, mode=mode, script="programs").died
+            again = cut.start(seed=2, mode=mode, script="programs")
+            ended = again.result is not None and again.result.endswith((whole.result or "")[-5:])
+            assert ended or "Divergence" in (again.error or ""), again.error
+
+    in_its_order(check, path, tmp_path)

@@ -11,6 +11,7 @@ import re
 import sys
 import time
 from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from starts import in_its_order
 
 import kedi_durable
 from kedi_durable.store import Journal
@@ -146,7 +148,7 @@ def _not_finished(journal: Path, run_id: str) -> None:
                 store.release_run(run_id, status="running")
 
 
-def same_as_plain(program: Path, folder: Path, script: Script, *, last_only: bool = False) -> None:
+def same_as_plain(program: Path, folder: Path, *, script: Script, last_only: bool = False) -> None:
     run = durable(program, folder, script)
     expected = run()
     requests = script.asked
@@ -162,7 +164,7 @@ def test_a_program_gives_what_it_gives_in_plain_kedi(
 ) -> None:
     if "numpy" in program.read_text():
         pytest.importorskip("numpy")
-    same_as_plain(program, tmp_path, script)
+    in_its_order(partial(same_as_plain, script=script), program, tmp_path)
 
 
 @pytest.mark.parametrize("program", PARALLEL, ids=[path.stem for path in PARALLEL])
@@ -173,7 +175,7 @@ def test_tools_that_run_at_the_same_time_replay_through_langchain_too(
         pytest.skip("the script gives typed answers on Pydantic AI")
     script.cuts_with = ConnectionError  # LangChain takes a BaseException for an answer
     answers_with(monkeypatch, LangChainAdapter(LangChainScript(script=script)))
-    same_as_plain(program, tmp_path, script, last_only=True)
+    in_its_order(partial(same_as_plain, script=script, last_only=True), program, tmp_path)
 
 
 @pytest.mark.parametrize("program", PARALLEL, ids=[path.stem for path in PARALLEL])
@@ -186,13 +188,17 @@ def test_tools_of_a_harness_that_run_at_the_same_time_replay_right_or_not_at_all
         pytest.skip("the bridge gives no typed answers")
     bridge = [sys.executable, str(Path(__file__).with_name("native_bridge.py"))]
     answers_with(monkeypatch, JsonRpcAdapter([*bridge, str(tmp_path / "events.jsonl")]))
-    run = durable(program, tmp_path, script)
-    expected = run()
-    assert run("whole") == expected
-    try:
+
+    def check(program: Path, folder: Path) -> None:
+        run = durable(program, folder, script)
+        expected = run()
         assert run("whole") == expected
-    except KediExecutionError as error:
-        assert "Divergence" in str(error)
+        try:
+            assert run("whole") == expected
+        except KediExecutionError as error:
+            assert "Divergence" in str(error)
+
+    in_its_order(check, program, tmp_path)
 
 
 MANY = """```
@@ -236,7 +242,8 @@ def test_a_line_goes_on_once_the_value_of_the_one_before_it_is_in_its_binding(
         assign(*args)
 
     monkeypatch.setattr(StatementCompiler, "_assign_value", staticmethod(slowly))
-    same_as_plain(Path(__file__).parent / "programs" / f"{name}.kedi", tmp_path, script)
+    program = Path(__file__).parent / "programs" / f"{name}.kedi"
+    in_its_order(partial(same_as_plain, script=script), program, tmp_path)
 
 
 PICKS = """```

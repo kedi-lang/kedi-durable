@@ -33,8 +33,10 @@ from pydantic_ai.messages import ModelResponse
 from pydantic_core import to_jsonable_python
 
 from . import bindings, codec
+from .bodies import come_back, leave_in
 from .engine import DurableRun, ReplayedFailure, Unit, current_unit
 from .errors import Divergence, DurableError
+from .guards import Program, guarded, guarded_async
 from .known import Answer
 from .loops import items_of
 from .naming import (
@@ -100,16 +102,6 @@ def _restorable(run: DurableRun, unit: Any) -> Iterator[list[str]]:
                 "so the result stays in the conversation"
             )
         )
-
-
-@contextmanager
-def _stopping(run: DurableRun) -> Iterator[None]:
-    """A durable error inside a harness's call stops the run: the harness may hand the error to
-    its model as the tool's, and go on."""
-    try:
-        yield
-    except DurableError as error:
-        raise run.stop(error) from error.__cause__
 
 
 async def _until_stopped(run: DurableRun, notes: Any, turn: Awaitable[Any]) -> Any:
@@ -514,10 +506,8 @@ class DurableHook:
         )
         return unit, (encode, decode)
 
-    async def model_request(self, request: Any, send: Any) -> Any:
-        run = self._active()
-        if run is None:
-            return await send()
+    @guarded_async
+    async def model_request(self, run: DurableRun, request: Any, send: Any) -> Any:
         unit, (encode, decode) = self._model_unit(run, request)
 
         async def call() -> str:
@@ -526,10 +516,8 @@ class DurableHook:
 
         return decode(await run.arun(unit, call), request.payload)
 
-    def model_request_sync(self, request: Any, send: Any) -> Any:
-        run = self._active()
-        if run is None:
-            return send()
+    @guarded
+    def model_request_sync(self, run: DurableRun, request: Any, send: Any) -> Any:
         unit, (encode, decode) = self._model_unit(run, request)
 
         def call() -> str:
@@ -614,20 +602,25 @@ class DurableHook:
         if unit is not None:
             unit.requests.append(future)
 
-    def turn_step(self, step: Any, run_step: Any) -> Any:
+    @contextmanager
+    def waits(self) -> Iterator[None]:
+        """The program waits for an answer. The request can need what others did before."""
+        bodies = leave_in(current_unit())
+        try:
+            yield
+        finally:
+            come_back(bodies)
+
+    @guarded
+    def turn_step(self, run: DurableRun, step: Any, run_step: Any) -> Any:
         """What Kedi runs inside a harness turn for a tool of the harness's own: the program's
         hooks, or its approval handler. It is part of the turn, which replays whole."""
-        run = self._active()
-        if run is None:
-            return run_step()
         kept, unit = self._step(run, step), self._turns[id(step.notes)].unit
         with self._unrecorded(run, unit, step.label, kept=kept):
             return run_step()
 
-    async def turn_step_async(self, step: Any, run_step: Any) -> Any:
-        run = self._active()
-        if run is None:
-            return await run_step()
+    @guarded_async
+    async def turn_step_async(self, run: DurableRun, step: Any, run_step: Any) -> Any:
         kept, unit = self._step(run, step), self._turns[id(step.notes)].unit
         with self._unrecorded(run, unit, step.label, kept=kept):
             return await run_step()
@@ -684,10 +677,8 @@ class DurableHook:
             code=() if call.procedure else call.fn,
         )
 
-    async def tool_call(self, call: Any, send: Any) -> Any:
-        run = self._active()
-        if run is None:
-            return await send()
+    @guarded_async
+    async def tool_call(self, run: DurableRun, call: Any, send: Any) -> Any:
         unit = self._tool_unit(run, call)
         waits = () if call.settled else _WAITS
         live: list[_Outcome] = []
@@ -713,12 +704,10 @@ class DurableHook:
             return self._dumps(run, unit, _tool_record(outcome, attempts[0]))
 
         payload = await run.arun(unit, execute, waits=waits)
-        return self._tool_outcome(run, live, payload)
+        return self._tool_outcome(run, live, payload, send)
 
-    def tool_call_sync(self, call: Any, send: Any) -> Any:
-        run = self._active()
-        if run is None:
-            return send()
+    @guarded
+    def tool_call_sync(self, run: DurableRun, call: Any, send: Any) -> Any:
         unit = self._tool_unit(run, call)
         live: list[_Outcome] = []
 
@@ -741,7 +730,7 @@ class DurableHook:
             return self._dumps(run, unit, _tool_record(outcome, attempts[0]))
 
         payload = run.run(unit, execute)
-        return self._tool_outcome(run, live, payload)
+        return self._tool_outcome(run, live, payload, send)
 
     def _recorded_retry(self, run: DurableRun, unit: Any) -> _Outcome | None:
         """The error a finished call gave its model, when that call is replaying: its replay ends
@@ -752,7 +741,9 @@ class DurableHook:
         data = self._notes_of(run, record)
         return _Outcome(retry=ToolRetryError(data["retry"])) if "retry" in data else None
 
-    def _tool_outcome(self, run: DurableRun, live: list[_Outcome], payload: bytes) -> Any:
+    def _tool_outcome(
+        self, run: DurableRun, live: list[_Outcome], payload: bytes, tool: Program
+    ) -> Any:
         if live:
             outcome = live[0]
         else:
@@ -765,7 +756,8 @@ class DurableHook:
                 else _Outcome(value=record["value"])
             )
         if outcome.retry is not None:
-            raise outcome.retry
+            with tool.runs():
+                raise outcome.retry
         return outcome.value
 
     def _approval_unit(self, run: DurableRun, call: Any) -> Any:
@@ -805,12 +797,10 @@ class DurableHook:
                 run.another_call(unit)
         return self._dumps(run, unit, _decision_record(decision))
 
-    def approval(self, call: Any, decide: Any) -> Any:
+    @guarded
+    def approval(self, run: DurableRun, call: Any, decide: Any) -> Any:
         """A decision of a dynamic approval handler: asked once for each run of the call it is
         about, and replayed with a call that finished."""
-        run = self._active()
-        if run is None:
-            return decide()
         unit = self._approval_unit(run, call)
         live: list[Any] = []
 
@@ -822,10 +812,8 @@ class DurableHook:
         payload = run.run(unit, ask)
         return live[0] if live else _decision(self._loads(run, payload))
 
-    async def approval_async(self, call: Any, decide: Any) -> Any:
-        run = self._active()
-        if run is None:
-            return await decide()
+    @guarded_async
+    async def approval_async(self, run: DurableRun, call: Any, decide: Any) -> Any:
         unit = self._approval_unit(run, call)
         live: list[Any] = []
 
@@ -851,11 +839,9 @@ class DurableHook:
             code=event.handlers,
         )
 
-    def hook_event(self, event: Any, run_chain: Any) -> Any:
+    @guarded
+    def hook_event(self, run: DurableRun, event: Any, run_chain: Any) -> Any:
         """What a hook event's handlers decided: run once, replayed after."""
-        run = self._active()
-        if run is None:
-            return run_chain()
         unit = self._hook_unit(run, event)
         live: list[Any] = []
 
@@ -867,10 +853,8 @@ class DurableHook:
         payload = run.run(unit, execute)
         return live[0] if live else self._loads(run, payload)
 
-    async def hook_event_async(self, event: Any, run_chain: Any) -> Any:
-        run = self._active()
-        if run is None:
-            return await run_chain()
+    @guarded_async
+    async def hook_event_async(self, run: DurableRun, event: Any, run_chain: Any) -> Any:
         unit = self._hook_unit(run, event)
         live: list[Any] = []
 
@@ -904,12 +888,10 @@ class DurableHook:
             code=(),
         )
 
-    async def harness_turn(self, turn: Any, run_turn: Any) -> Any:
+    @guarded_async
+    async def harness_turn(self, run: DurableRun, turn: Any, run_turn: Any) -> Any:
         from kedi.agent_adapter.execution import run_in_worker
 
-        run = self._active()
-        if run is None:
-            return await run_turn()
         unit = self._turn_unit(run, turn)
         turn = replace(turn, call=_from_a_thread(turn.call))
         live: list[Any] = []
@@ -951,10 +933,8 @@ class DurableHook:
         if run is not None:
             await run.works(self._turns[id(notes)].unit, notes.work)
 
-    def harness_turn_sync(self, turn: Any, run_turn: Any) -> Any:
-        run = self._active()
-        if run is None:
-            return run_turn()
+    @guarded
+    def harness_turn_sync(self, run: DurableRun, turn: Any, run_turn: Any) -> Any:
         unit = self._turn_unit(run, turn)
         live: list[Any] = []
         interrupted = self._attempted(run, unit)
@@ -1206,96 +1186,86 @@ class DurableHook:
             raise run.stop(Divergence(message))
         print(f"kedi-durable: warning: {message}; taking it as the same call", file=sys.stderr)
 
-    async def harness_tool(self, call: Any, run_call: Any) -> Any:
+    @guarded_async
+    async def harness_tool(self, run: DurableRun, call: Any, run_call: Any) -> Any:
         """A Kedi tool a harness calls inside its turn: a unit inside the turn's. It is recorded
         when it ends, with its arguments, so the turn's replay can make its writes again: also
         when it fails, since the harness hands most errors to its model and goes on."""
         from kedi.agent_adapter.execution import run_in_worker
 
-        run = self._active()
-        if run is None:
-            return await run_call()
         live: list[Any] = []
         counted: list[Any] = []
-        with _stopping(run):
-            state, key, *said = self._turn_call(run, call)
-            if call.notes.kept:
-                await run_in_worker(_over, self._replay_kept(run, state, key))
-            if key in state.replays:  # a lenient run takes it as the same call
-                return state.replays[key].result()
-            unit, record = self._turn_call_unit(run, call, state, key, *said)
+        state, key, *said = self._turn_call(run, call)
+        if call.notes.kept:
+            await run_in_worker(_over, self._replay_kept(run, state, key))
+        if key in state.replays:  # a lenient run takes it as the same call
+            return state.replays[key].result()
+        unit, record = self._turn_call_unit(run, call, state, key, *said)
 
-            async def execute() -> Answer:
-                with (
-                    _stopping(run),
-                    _restorable(run, unit),
-                    self._unrecorded(run, unit, unit.label, records=call.procedure),
-                    _durability()._counting_tool_attempts() as attempts,
-                ):
-                    counted.append(attempts)
-                    live.append(await run.awhole(unit, run_call))
-                    data = {
-                        **record,
-                        "value": live[0],
-                        "said": _said_to_model(live[0]),
-                        "attempts": attempts[0],
-                    }
-                    return self._dumps(run, unit, data)
+        async def execute() -> Answer:
+            with (
+                _restorable(run, unit),
+                self._unrecorded(run, unit, unit.label, records=call.procedure),
+                _durability()._counting_tool_attempts() as attempts,
+            ):
+                counted.append(attempts)
+                live.append(await run.awhole(unit, run_call))
+                data = {
+                    **record,
+                    "value": live[0],
+                    "said": _said_to_model(live[0]),
+                    "attempts": attempts[0],
+                }
+                return self._dumps(run, unit, data)
 
-            def failure(error: Exception) -> Answer:
-                return self._dumps(run, unit, _failed_call(record, error, counted[0][0]))
+        def failure(error: Exception) -> Answer:
+            return self._dumps(run, unit, _failed_call(record, error, counted[0][0]))
 
-            payload = await run.arun(unit, execute, failure=failure)
-            return live[0] if live else self._replayed_call(run, payload)
+        payload = await run.arun(unit, execute, failure=failure)
+        return live[0] if live else self._replayed_call(run, payload)
 
-    def harness_tool_sync(self, call: Any, run_call: Any) -> Any:
-        run = self._active()
-        if run is None:
-            return run_call()
+    @guarded
+    def harness_tool_sync(self, run: DurableRun, call: Any, run_call: Any) -> Any:
         live: list[Any] = []
         counted: list[Any] = []
-        with _stopping(run):
-            state, key, *said = self._turn_call(run, call)
-            if call.notes.kept:
-                _over(self._replay_kept(run, state, key))
-            if key in state.replays:
-                return state.replays[key].result()
-            unit, record = self._turn_call_unit(run, call, state, key, *said)
+        state, key, *said = self._turn_call(run, call)
+        if call.notes.kept:
+            _over(self._replay_kept(run, state, key))
+        if key in state.replays:
+            return state.replays[key].result()
+        unit, record = self._turn_call_unit(run, call, state, key, *said)
 
-            def execute() -> Answer:
-                with (
-                    _stopping(run),
-                    _restorable(run, unit),
-                    self._unrecorded(run, unit, unit.label, records=call.procedure),
-                    _durability()._counting_tool_attempts() as attempts,
-                ):
-                    counted.append(attempts)
-                    live.append(run.whole(unit, run_call))
-                    data = {
-                        **record,
-                        "value": live[0],
-                        "said": _said_to_model(live[0]),
-                        "attempts": attempts[0],
-                    }
-                    return self._dumps(run, unit, data)
+        def execute() -> Answer:
+            with (
+                _restorable(run, unit),
+                self._unrecorded(run, unit, unit.label, records=call.procedure),
+                _durability()._counting_tool_attempts() as attempts,
+            ):
+                counted.append(attempts)
+                live.append(run.whole(unit, run_call))
+                data = {
+                    **record,
+                    "value": live[0],
+                    "said": _said_to_model(live[0]),
+                    "attempts": attempts[0],
+                }
+                return self._dumps(run, unit, data)
 
-            def failure(error: Exception) -> Answer:
-                return self._dumps(run, unit, _failed_call(record, error, counted[0][0]))
+        def failure(error: Exception) -> Answer:
+            return self._dumps(run, unit, _failed_call(record, error, counted[0][0]))
 
-            payload = run.run(unit, execute, failure=failure)
-            return live[0] if live else self._replayed_call(run, payload)
+        payload = run.run(unit, execute, failure=failure)
+        return live[0] if live else self._replayed_call(run, payload)
 
     def _replayed_call(self, run: DurableRun, payload: bytes) -> Any:
         data = self._loads(run, payload)
         _durability()._admit_tool_attempts(data["attempts"])
         return data["value"]
 
-    def python(self, python: Any, execute: Any) -> Any:
+    @guarded
+    def python(self, run: DurableRun, python: Any, execute: Any) -> Any:
         """One Python execution as a unit: run it and record what it returned and what it left in
         the program's bindings, or replay that record without running it."""
-        run = self._active()
-        if run is None:
-            return execute()
         unit = run.name(
             "python",
             digest_of({"kind": python.kind, "code": python.code}),
@@ -1355,6 +1325,10 @@ class DurableHook:
         live: list[Any] = []
         watched: list[bindings.Watch] = []
 
+        def items() -> Any:
+            with execute.runs():
+                return items_of(python.frames, execute())
+
         def call() -> Answer:
             watch = partial(bindings.Watch, python, atoms=atoms())
             program = run.preludes.watched(unit.key, watch)
@@ -1365,9 +1339,8 @@ class DurableHook:
                 _restorable(run, unit),
                 run.steps.code(unit.key),
             ):
-                live.append(items_of(python.frames, run.whole(unit, execute)))
-            with _stopping(run):
-                return watched[0].record(unit.label, live[0])
+                live.append(run.whole(unit, items))
+            return watched[0].record(unit.label, live[0])
 
         def failure(error: Exception) -> Answer:
             # What the code had changed by then, and the error itself, so a replay of the call
@@ -1378,8 +1351,7 @@ class DurableHook:
                 codec.loads(data, runtime, run.preludes.find)
             except Exception:  # noqa: BLE001 - an error class can take arguments it does not keep
                 said = None
-            with _stopping(run):
-                return watched[0].record(unit.label, None, error=said)
+            return watched[0].record(unit.label, None, error=said)
 
         failed: ReplayedFailure | None = None
         try:
@@ -1392,7 +1364,8 @@ class DurableHook:
         if live:
             return live[0]
         if failed is not None:
-            raise did[0]["error"] or failed from None
+            with execute.runs():
+                raise did[0]["error"] or failed from None
         return did[0]["result"]
 
     def bodies(self, frames: Any) -> Any:
@@ -1400,12 +1373,10 @@ class DurableHook:
         run = self._active()
         return None if run is None else run.bodies(_site(run, frames))
 
-    def text(self, text: Any, make: Any) -> Any:
+    @guarded
+    def text(self, run: DurableRun, text: Any, make: Any) -> Any:
         """What a prompt or an output shows of a list, a dict or a model. It is recorded: when a
         resume comes to it, the lines beside it can have done more to the value, or less."""
-        run = self._active()
-        if run is None:
-            return make()
         unit = run.name(
             "text",
             digest_of({"subject": text.subject}),
@@ -1418,7 +1389,7 @@ class DurableHook:
         live: list[Any] = []
 
         def execute() -> Answer:
-            live.append(make())
+            live.append(run.whole(unit, make))
             return self._dumps(run, unit, live[0])
 
         payload = run.run(unit, execute)

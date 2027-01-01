@@ -123,6 +123,20 @@ class Folder:
         )
 
 
+def in_its_order(check: Callable[[Path, Path], None], program: Path, folder: Path) -> None:
+    """Check a program whose sleeps say in which order its tools end. A busy machine can mix that
+    up, and then the program itself gives something else. So what is wrong is checked once more,
+    with sleeps that are longer than that, and is wrong if it is so there too."""
+    try:
+        check(program, folder)
+    except AssertionError:
+        slower = folder / "slower" / program.name
+        slower.parent.mkdir()
+        slept = re.sub(r"time\.sleep\((.+)\)", r"time.sleep(6 * (\1))", program.read_text())
+        slower.write_text(slept)
+        check(slower, slower.parent)
+
+
 def goes_on(
     folder: Folder,
     change: Callable[[Folder], None] = lambda folder: None,

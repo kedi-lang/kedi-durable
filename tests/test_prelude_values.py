@@ -262,11 +262,9 @@ def put(key):
     ),
     # A binding of a prelude value that nothing can change keeps the first attempt's.
     "id_of_the_run": (
-        "import os\nfrom uuid import NAMESPACE_DNS, uuid5\n"
-        "def made(phase):\n    return uuid5(NAMESPACE_DNS, phase)\n"
-        "RUN_ID = made(os.environ.get('PHASE', 'run'))",
+        "from uuid import uuid4\nRUN_ID = uuid4()",
         "[mine: Any] = `RUN_ID`\n[a] << Say hi",
-        "mine == made('run')",
+        "mine == RUN_ID",
         "true",
     ),
     # Values of the modules the program imports, changed by their functions.

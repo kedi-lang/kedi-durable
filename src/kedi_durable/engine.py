@@ -123,11 +123,8 @@ def _own_work(method: Callable[..., Any]) -> Callable[..., Any]:
             return method(self, unit, *args)
         except ReplayedFailure:
             raise
-        except DurableError as error:
-            raise self.stop(error) from error.__cause__
         except Exception as error:
-            message = f"{unit.label} cannot be recorded, or done again from its record: {error!r}"
-            raise self.stop(DurableError(message)) from error
+            self._stop_at(unit, error)
 
     return guarded
 
@@ -164,6 +161,7 @@ class Unit:
     windows: list[Any] = field(default_factory=list)  # over the bindings its record leaves out
     requests: list[Future[Any]] = field(default_factory=list)  # that its code made
     caught: Callable[[Exception], bool] = lambda error: False  # whether that dealt with its error
+    raised: Exception | None = None  # by its code: what else goes wrong with it stops the run
 
 
 @dataclass
@@ -364,7 +362,8 @@ class DurableRun:
     def bodies(self, site: str) -> Bodies:
         """What runs the bodies of the map there."""
         parent = _current_unit.get()
-        return Bodies(self.order, f"{parent.key}{INSIDE}{site}" if parent else site)
+        path = f"{parent.key}{INSIDE}{site}" if parent else site
+        return Bodies(self.order, path, parent)
 
     def unit_at(
         self,
@@ -1023,6 +1022,13 @@ class DurableRun:
             with self._lock:
                 self._turns.remove(end)
 
+    def _stop_at(self, unit: Unit, error: Exception) -> NoReturn:
+        """Something of the engine's own went wrong with the unit."""
+        if isinstance(error, DurableError):
+            raise self.stop(error) from error.__cause__
+        message = f"{unit.label} cannot be recorded, or done again from its record: {error!r}"
+        raise self.stop(DurableError(message)) from error
+
     def _raise_if_stopped(self) -> None:
         if self._stopped is not None:
             raise self.stop(self._stopped)
@@ -1056,6 +1062,7 @@ class DurableRun:
         try:
             value = code()
         except Exception as error:
+            unit.raised = error
             self.end_requests(unit, error)
             raise
         self.end_requests(unit)
@@ -1064,7 +1071,8 @@ class DurableRun:
     async def awhole(self, unit: Unit, code: Callable[[], Awaitable[Any]]) -> Any:
         try:
             value = await code()
-        except Exception:
+        except Exception as error:
+            unit.raised = error
             await self._aend_requests(unit)
             raise
         await self._aend_requests(unit)
@@ -1171,11 +1179,13 @@ class DurableRun:
                 # The unit failed and its failure reaches the program, so its outcome is known.
                 # Cancellation and Ctrl-C are not Exceptions: a unit stopped that way keeps its
                 # started marker, and a resume warns before running it again. So does a unit
-                # the run itself stopped in: it may have done its work first.
+                # the run itself stopped in, or failed at: it may have done its work first.
                 if goes_on():
                     self._left_open(unit)
                 elif unit.kind != "model" and error is not self._stopped:
                     self._raise_swallowed_stop(unit)
+                    if error is not unit.raised:
+                        self._stop_at(unit, error)
                     await self._akept(self._failed(unit, error, failure))
                 raise
             finally:
@@ -1234,6 +1244,8 @@ class DurableRun:
             except Exception as error:
                 if unit.kind != "model" and error is not self._stopped:
                     self._raise_swallowed_stop(unit)
+                    if error is not unit.raised:
+                        self._stop_at(unit, error)
                     self._kept(self._failed(unit, error, failure))
                 raise
             finally:

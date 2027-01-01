@@ -197,9 +197,10 @@ def _is_held(value: Any) -> bool:
 
 
 def cells(function: FunctionType) -> dict[str, CellType]:
-    """What the function closes over, by name."""
+    """What the function closes over, by name. (A class's own names, which Python hands to the
+    function that makes its annotations, are no value.)"""
     found = zip(function.__code__.co_freevars, function.__closure__ or ())
-    return {name: cell for name, cell in found if cell != _EMPTY}
+    return {name: cell for name, cell in found if cell != _EMPTY and name != "__classdict__"}
 
 
 def defaults(function: FunctionType) -> dict[str, Any]:

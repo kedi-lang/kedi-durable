@@ -13,6 +13,9 @@ import pytest
 
 from kedi_durable import order
 
+# A test edits a file within the second that it was made in. Python would take the old bytecode for it.
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
 HARNESS = Path(__file__).with_name("harness_program.py")
 SRC = Path(__file__).resolve().parents[1] / "src"
 

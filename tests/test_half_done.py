@@ -17,10 +17,10 @@ __all__ = ["script"]
 PROGRAM = """```
 import os, threading, time
 AT_WORK, OVER = threading.Event(), threading.Event()
-CUT, ENDED = os.environ.get("CUT"), os.environ.get("ENDED")
+ENDED = os.environ.get("ENDED")
 
 def dies(who):
-    if CUT == who:
+    if os.environ.get("CUT") == who:
         time.sleep(0.3)  # the records of what ended are on the disk
         os._exit(9)
 

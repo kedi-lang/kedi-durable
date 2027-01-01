@@ -5,9 +5,13 @@ each model request, tool call and Python execution as it finishes. If the proces
 the same run ID again resumes it: what finished is replayed from the record and does not run
 again, and the program continues live from where it stopped.
 
-**Status: in development, not ready to use.** An ordinary program that is resumed can still end
-with a wrong result without a word. The known cases, and what is still to be decided, are in
-[kedi-lang/kedi#119](https://github.com/kedi-lang/kedi/issues/119).
+**Status: beta, and not released yet.** A run that was cut ends as it would have, or it stops and
+says what it cannot go on with. What it does not cover is refused by name
+([Not durable yet](#not-durable-yet)). The tests cut their programs at each record and start them
+again, with what a program reads changed in between, on Linux and macOS with Python 3.11 to 3.14.
+Scripted models and agents stand for the real ones there. Tried live as well, with the power cut
+inside a turn: an ACP agent, an A2A agent and a JSON-RPC bridge, on a local model. Codex and Claude
+were last tried live on an earlier state of this code.
 
 ## Install
 
@@ -106,7 +110,8 @@ refused. Finish your runs before you upgrade, and start with a new journal file 
   that reads `<note>`). A plain run waits for such requests when the program ends. In a durable
   run the tool, the handler or the line ends after them, so its record stands for all it did, and
   a model reads such a tool's result that much later. If one of them fails, the run ends there
-  with the error a plain run ends with, and the next start makes the request again.
+  with the error a plain run ends with, and the next start makes the request again. An error that
+  the program's Python caught does not end the run, as in a plain one.
 - **Hook events** whose chain has handlers (`> hooks:`, handlers registered from Python, and
   `> guards:` judges) are units: a resume replays what they decided (a denial, an edited prompt
   or arguments) without running them again. A chain the run died in runs again on resume,
@@ -379,7 +384,8 @@ refused. Finish your runs before you upgrade, and start with a new journal file 
   after all that is recorded, so a list that the bodies share can have another order than in a run
   that was not cut. Before a write replays (a change in place, or an assignment), the value must
   be in the state the write found it in; otherwise the run stops with `Divergence` instead of
-  losing a write.
+  losing a write. So it does where a line failed while a tool beside it was at work on the same
+  value: no one can tell then which of the two changed it, and `--go-back` does both again.
 - **Direct and agent mode** are both covered, on the Pydantic AI and LangChain adapters. Codex and
   Claude can be the whole run's agent (`--agent codex`, or from Python `adapter="codex",
   mode="agent"`); they, an ACP or A2A agent and a JSON-RPC bridge can be selected in the program
@@ -478,7 +484,8 @@ An example. The artifact is made at 10:00 and the power goes at 10:20.
 - **The program catches the error of a stop** (a `try` around a call of a Kedi procedure): the run
   stops all the same. No unit starts or replays after it, the units the error went through are not
   recorded, and the run does not end as finished. A journal that cannot be written (a full disk)
-  stops the run in the same way.
+  stops the run in the same way, and so does an error of this package itself: no model reads it as
+  its tool's.
 - **A tool or Python started and never finished:** its outcome is unknown.
   - `interrupted_tools="rerun"` (the default) runs it again with a warning. A tool that needs an
     approval is asked about again (see Approvals above).

@@ -59,18 +59,22 @@ class Flow:
         self._thread.start()
 
     def came(self) -> bool:
-        self._thread.join(0.05)
+        self._thread.join(20)
         return not self._thread.is_alive()
+
+    def waits(self) -> bool:
+        self._thread.join(0.05)
+        return self._thread.is_alive()
 
 
 def test_a_unit_that_ended_waits_for_the_lines_that_ended_before_it() -> None:
     order = order_of(recorded("python:a", "python:b", "tool:c"))
     third, second = Flow(order, "tool:c"), Flow(order, "python:b")
-    assert not third.came() and not second.came()
+    assert third.waits() and second.waits()
     assert not order.comes(unit("python:a"))  # it had not to wait
-    assert not second.came()
+    assert second.waits()
     order.ended("python:a")
-    assert second.came() and not third.came()
+    assert second.came() and third.waits()
     order.ended("python:b")
     assert third.came()
 
@@ -79,7 +83,7 @@ def test_one_that_never_ended_waits_for_all_lines_that_did() -> None:
     order = order_of(recorded("python:a", "python:x", "python:b", x="started"))
     cut, new = Flow(order, "python:x"), Flow(order, "python:new")
     order.ended("python:a")
-    assert not cut.came() and not new.came()
+    assert cut.waits() and new.waits()
     order.ended("python:b")
     assert cut.came() and new.came()
 
@@ -89,7 +93,7 @@ def test_one_that_failed_has_its_old_place() -> None:
     order.ended("python:a")
     assert not order.comes(unit("python:f"))
     later = Flow(order, "python:b")
-    assert not later.came()  # its record holds what the one that failed did
+    assert later.waits()  # its record holds what the one that failed did
     order.ended("python:f")
     assert later.came()
 
@@ -97,13 +101,13 @@ def test_one_that_failed_has_its_old_place() -> None:
 def test_a_line_that_others_ended_beside_comes_to_its_start_first() -> None:
     order = order_of(journal("python:z", "+python:a", "+tool:b", "tool:b", "python:c", "python:a"))
     start, beside = Flow(order, "python:a", starts=True), Flow(order, "tool:b")
-    assert not start.came() and not beside.came()
+    assert start.waits() and beside.waits()
     order.ended("python:z")
-    assert start.came() and not beside.came()  # its record can hold what the line was given
+    assert start.came() and beside.waits()  # its record can hold what the line was given
     order.has_begun("python:a")
     assert beside.came()
     end = Flow(order, "python:a")
-    assert not end.came()
+    assert end.waits()
     order.ended("python:c")
     assert end.came()
 
@@ -134,11 +138,11 @@ def test_a_line_with_an_old_place_has_no_start_there() -> None:
 def test_two_lines_that_overlap_come_to_their_starts_in_turn() -> None:
     order = order_of(journal("+python:a", "+python:b", "tool:c", "python:a", "python:b"))
     second = Flow(order, "python:b", starts=True)
-    assert not second.came() and order.begins(unit("python:a"))
+    assert second.waits() and order.begins(unit("python:a"))
     order.has_begun("python:a")
     assert second.came()
     first = Flow(order, "python:a")
-    assert not first.came()  # the other one had begun by then
+    assert first.waits()  # the other one had begun by then
     order.has_begun("python:b")
     assert first.came()
 
@@ -150,7 +154,7 @@ def test_the_calls_of_a_turn_that_was_cut_wait_for_starts_beside_them() -> None:
     order = order_of(journal(*records))
     assert not order.comes(unit(c))
     beside = Flow(order, b)
-    assert not beside.came()
+    assert beside.waits()
     order.begins(unit(a))
     order.has_begun(a)
     assert beside.came()
@@ -183,10 +187,10 @@ def test_the_lines_of_a_turns_calls_take_turns() -> None:
     order = order_of(recorded(f"python:{x}>>a", f"python:{y}>>b", f"python:{x}>>c", y, x, "turn:t"))
     assert order.began(x) == order.began("turn:t") == 1 and order.began(y) == 2
     third, second = Flow(order, f"python:{x}>>c"), Flow(order, f"python:{y}>>b")
-    assert not third.came() and not second.came()
+    assert third.waits() and second.waits()
     assert not order.comes(unit(f"python:{x}>>a"))
     order.ended(f"python:{x}>>a")
-    assert second.came() and not third.came()
+    assert second.came() and third.waits()
     order.ended(f"python:{y}>>b")
     assert third.came()
 
@@ -200,11 +204,11 @@ def test_a_turn_that_was_cut_makes_its_calls_in_an_order_of_its_own() -> None:
     order = order_of(units)
     assert not order.comes(unit(f"python:{y}>>b"))  # and not for the first call's
     beside = Flow(order, f"python:{z}>>c")
-    assert not beside.came()
+    assert beside.waits()
     order.ended(f"python:{y}>>b")
     assert beside.came()
     after = Flow(order, "python:last")
-    assert not after.came()
+    assert after.waits()
     order.ended(f"python:{z}>>c")
     order.ended(f"python:{x}>>a")
     assert after.came()
@@ -227,7 +231,7 @@ def test_nothing_waits_for_a_line_that_replays_with_another_unit() -> None:
     order = order_of(units)
     last = Flow(order, "python:last")
     for key in ("python:line", "python:tool:call>>d"):
-        assert not last.came()
+        assert last.waits()
         assert not order.comes(unit(key))
         order.ended(key)
     assert last.came()
@@ -244,11 +248,11 @@ def test_what_ran_inside_a_line_that_runs_again_comes_with_it(status: str) -> No
     order = order_of(units)
     line = Flow(order, "python:line")
     if status == "no record":
-        assert not line.came() and not order.comes(unit("python:other"))
+        assert line.waits() and not order.comes(unit("python:other"))
         order.ended("python:other")
     assert line.came()
     second = Flow(order, "python:python:line>>b")
-    assert not second.came()
+    assert second.waits()
     order.ended("python:python:line>>a")
     assert second.came()
 
@@ -259,7 +263,7 @@ def test_a_call_does_not_wait_for_what_its_own_hook_did() -> None:
     units = recorded("tool:call", "python:hook:tool:call>>before>>a", "python:b", l="started")
     order = order_of(units)
     call = Flow(order, "tool:call")
-    assert not call.came() and not order.comes(unit("python:b"))
+    assert call.waits() and not order.comes(unit("python:b"))
     order.ended("python:b")
     assert call.came()
     assert not order.comes(unit("hook:tool:call>>before"))
@@ -275,7 +279,7 @@ def test_an_approval_that_was_asked_again_comes_before_its_call() -> None:
     order.ended("approval:call#0")
     other = Flow(order, "python:b")
     assert not order.comes(unit("tool:call", procedure=True))
-    assert not other.came() and not order.comes(unit("python:tool:call>>a"))
+    assert other.waits() and not order.comes(unit("python:tool:call>>a"))
     order.ended("python:tool:call>>a")
     assert other.came()
 
@@ -290,7 +294,7 @@ def test_a_unit_that_ends_takes_what_it_did_not_come_to_with_it() -> None:
     order = order_of(recorded("python:tool:f>>a", "tool:f", "python:b"))
     assert not order.comes(unit("tool:f", procedure=True))
     later = Flow(order, "python:b")
-    assert not later.came()
+    assert later.waits()
     order.ended("tool:f")
     assert later.came()
 
@@ -299,7 +303,7 @@ def test_a_unit_that_ends_takes_what_it_did_not_come_to_with_it() -> None:
 def test_units_that_are_no_part_of_the_run_any_more_hold_nothing_up(leave: Any) -> None:
     order = order_of(recorded("python:a", "python:b"))
     later = Flow(order, "python:b")
-    assert not later.came()
+    assert later.waits()
     leave(order)
     assert later.came()
 
@@ -307,7 +311,7 @@ def test_units_that_are_no_part_of_the_run_any_more_hold_nothing_up(leave: Any) 
 def test_a_line_that_the_program_has_no_more_is_not_waited_for() -> None:
     order = order_of(recorded("python:a", "python:gone", "python:b"), gone=("python:gone",))
     last = Flow(order, "python:b")
-    assert not last.came()
+    assert last.waits()
     order.ended("python:a")
     assert last.came()
 
@@ -319,11 +323,11 @@ def test_a_unit_goes_on_without_a_line_that_stays_away(
     monkeypatch.setattr(module, "LIMIT", 0.02)
     order = order_of(recorded("python:a", "python:b", "python:c", "python:d"))
     last, third, second = (Flow(order, f"python:{key}") for key in "dcb")
-    assert second.came() and not third.came() and not last.came()  # one after the other still
+    assert second.came() and third.waits() and last.waits()  # one after the other still
     said = capsys.readouterr().err
     assert said.count("waited for python:a, which came before it") == 1, said
     order.ended("python:b")
-    assert third.came() and not last.came()
+    assert third.came() and last.waits()
     order.ended("python:c")
     assert last.came()
     assert capsys.readouterr().err == ""
@@ -338,10 +342,10 @@ def test_a_unit_waits_as_long_as_there_is_work(monkeypatch: pytest.MonkeyPatch) 
     order = order_of(recorded("approval:call#0", "python:tool:call>>a", "python:b"))
     assert not order.comes(unit("approval:call#0", about="tool:call"))
     other = Flow(order, "python:b")
-    assert not other.came() and not other.came()
+    assert other.waits() and other.waits()
     assert not order.comes(unit("tool:call", procedure=True))
     order.ended("approval:call#0")
-    assert not other.came()
+    assert other.waits()
     assert not order.comes(unit("python:tool:call>>a"))
     order.ended("python:tool:call>>a")
     assert other.came()
@@ -349,13 +353,15 @@ def test_a_unit_waits_as_long_as_there_is_work(monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.mark.waits_in_vain
 def test_units_around_one_that_waits_are_no_work(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(module, "LIMIT", 0.02)
     order = order_of(recorded("python:a", "python:b"))
     assert not order.comes(unit("turn:t")) and not order.comes(
         unit("tool:turn:t>>x", procedure=True)
     )
-    inside, beside = Flow(order, "python:tool:turn:t>>x>>new"), Flow(order, "python:b")
-    assert beside.came() and not inside.came()
+    inside = Flow(order, "python:tool:turn:t>>x>>new")
+    assert inside.waits()
+    monkeypatch.setattr(module, "LIMIT", 0.02)
+    beside = Flow(order, "python:b")
+    assert beside.came() and inside.waits()
     order.ended("python:b")
     assert inside.came()
 
