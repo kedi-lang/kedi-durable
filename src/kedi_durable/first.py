@@ -15,6 +15,10 @@ of both as the first start made them, and a later one gives them back, in the ob
   something that it reads was put back.
 - **Values of more than** :data:`LARGE` bytes. The journal knows them by their fingerprints, and a
   run stops if it does not get the same again.
+
+So a value can be another one than it was when a step ran that reads it. The journal knows which
+ones: it keeps the fingerprints of all, but for secrets, and with which ones each record was made
+(:meth:`First.others_at`).
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ import re
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass
+from functools import cached_property
 from itertools import groupby
 from operator import attrgetter
 from pathlib import Path
@@ -62,13 +67,23 @@ def is_secret(variable: str) -> bool:
 class Made:
     """What the prelude of a module made, in that version of the program. ``marks``: what tells each
     value from another one; ``tables``: those that can be made from it again; ``variables``: what
-    the environment said, as a digest, without the secrets in it."""
+    the environment said, as a digest, and ``given``: the marks of the values that come from there,
+    both without the secrets. ``since``: the first record that was made with these values, and
+    ``before``: the marks of those that the earlier ones were made with, each time with the first
+    record that was not."""
 
     version: int
     late: bool  # a line of the program imported it
     marks: dict[Name, bytes]
     tables: dict[Name, Table]
     variables: dict[str, str]
+    given: dict[Name, bytes]
+    since: int
+    before: tuple[tuple[int, dict[Name, bytes]], ...]
+
+    @property
+    def all_marks(self) -> dict[Name, bytes]:
+        return self.marks | self.given
 
 
 @dataclass(frozen=True)
@@ -180,8 +195,8 @@ class First:
 
     # What the journal gets ------------------------------------------------------------------------
 
-    def record(self, values: Start) -> dict[str, bytes]:
-        """What the preludes made that the journal does not have."""
+    def record(self, values: Start, since: int) -> dict[str, bytes]:
+        """What the preludes made that the journal does not have. ``since``: the next record."""
         modules = {
             module
             for module in self._starting
@@ -192,13 +207,24 @@ class First:
         if not modules:
             return {}
         variables = self._variables()
-        made = {module: Made(self._now, self._late, {}, {}, variables) for module in modules}
-        kept_out = {*self._from_environment(values)}
+        made = {}
+        for module in modules:
+            was, before = self._made.get(module), ()
+            if was is not None:
+                before = was.before
+                if was.since < since:
+                    before = (*before, (since, was.all_marks))
+            made[module] = Made(self._now, self._late, {}, {}, variables, {}, since, before)
+        kept_out = dict(self._from_environment(values))
         for name, found in values.looks.items():
             mark = lasting(found.mark)
-            if name[0] not in modules or mark is None or name in kept_out:
+            if name[0] not in modules or mark is None:
                 continue
             owner, of = values.owner(name[0]), made[name[0]]
+            if name in kept_out:
+                if not kept_out[name]:
+                    of.given[name] = mark
+                continue
             try:
                 if found.written is None:
                     found = taken_apart(values.now[name], owner, Own(defined=values.own.defined))
@@ -209,6 +235,15 @@ class First:
             of.marks[name] = mark
         self._made |= made
         return {module: pickle.dumps(each) for module, each in made.items()}
+
+    def others_at(self, record: int) -> set[Name]:
+        """The values that were something else when that record was made."""
+        found = set()
+        for made in self._made.values():
+            was = next((marks for until, marks in made.before if record < until), {})
+            now = made.all_marks if was else {}
+            found |= {name for name, mark in was.items() if now.get(name, mark) != mark}
+        return found
 
     # What a later start puts back -----------------------------------------------------------------
 
@@ -266,18 +301,24 @@ class First:
 
     # The environment ------------------------------------------------------------------------------
 
-    def _from_environment(self, values: Start) -> Iterator[Name]:
-        secrets: set[str] = set()
-        for name, text in os.environ.items():
-            if is_secret(name):
-                secrets.add(text)
-        rest = []
+    @cached_property
+    def _secrets(self) -> set[str]:
+        return {text for name, text in os.environ.items() if is_secret(name)}
+
+    def is_secret(self, value: Any) -> bool:
+        """Whether a value that the program has is a text with a secret of the environment in it."""
+        texts = (text for text in self._secrets if len(text) >= _SHORTEST)
+        return isinstance(value, str) and any(text in value for text in texts)
+
+    def _from_environment(self, values: Start) -> Iterator[tuple[Name, bool]]:
+        """The values that no record keeps, each with whether it can hold a secret."""
+        secrets, rest = {*self._secrets}, []
         for name, value in values.now.items():
             variables = self._origins.variables(_owner(name))
             hidden = any(map(is_secret, variables)) and _SECRET.search(name[1]) is not None
             if variables and (hidden or self._origins.is_plain(_owner(name))):
                 secrets |= {*_secrets_in(value, hidden)}
-                yield name
+                yield name, any(map(is_secret, variables))
             else:
                 rest.append((name, value))
         texts = [text.encode() for text in secrets if len(text) >= _SHORTEST]
@@ -285,7 +326,7 @@ class First:
             written = values.looks[name].written if name in values.looks else None
             said = (repr(value).encode(),) if written is None else written
             if any(text in part for text in texts for part in said):
-                yield name
+                yield name, True
 
 
 def _run(owner: Any, lines: list[Line]) -> None:

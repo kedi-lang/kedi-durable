@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import re
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Iterator
@@ -32,7 +33,7 @@ from pydantic_ai.messages import ModelResponse
 from pydantic_core import to_jsonable_python
 
 from . import bindings, codec
-from .engine import DurableRun, ReplayedFailure, current_unit
+from .engine import DurableRun, ReplayedFailure, Unit, current_unit
 from .errors import Divergence, DurableError
 from .known import Answer
 from .loops import items_of
@@ -43,6 +44,7 @@ from .naming import (
     canonical_langchain_messages,
     canonical_pydantic_messages,
     digest_of,
+    within,
 )
 from .reach import GONE, Line
 from .window import Window, open_windows
@@ -1312,6 +1314,9 @@ class DurableHook:
             own, there, cut = run.preludes.own(), run.preludes.there, run.preludes.cut
             return bindings.Replay(python, record, own, *began, late=late, find=there, cut=cut)
 
+        def atoms() -> dict[str, str]:
+            return bindings.read_by(python, run.first.is_secret if run.first else lambda _: False)
+
         def begins() -> None:
             """The units that ended beside it know what it put into the preludes' values by the names
             that its record has for that."""
@@ -1338,6 +1343,7 @@ class DurableHook:
 
                 unit.given, unit.again = replay.given, again
                 unit.astray = replay.astray(run, unit.label)
+                unit.other = _reads_otherwise(run, unit, record, replay.atoms, atoms())
 
         def runs() -> None:
             unit.code = Line(runtime, python.names(), python.bindings(), python.code)
@@ -1347,7 +1353,8 @@ class DurableHook:
         watched: list[bindings.Watch] = []
 
         def call() -> Answer:
-            program = run.preludes.watched(unit.key, partial(bindings.Watch, python))
+            watch = partial(bindings.Watch, python, atoms=atoms())
+            program = run.preludes.watched(unit.key, watch)
             watched.append(program)
             with (
                 run.writes.line(open_windows(), program),
@@ -1385,6 +1392,11 @@ class DurableHook:
             raise did[0]["error"] or failed from None
         return did[0]["result"]
 
+    def bodies(self, frames: Any) -> Any:
+        """What runs the bodies of a ``> map:``, in the order that a resume needs."""
+        run = self._active()
+        return None if run is None else run.bodies(_site(run, frames))
+
     def text(self, text: Any, make: Any) -> Any:
         """What a prompt or an output shows of a list, a dict or a model. It is recorded: when a
         resume comes to it, the lines beside it can have done more to the value, or less."""
@@ -1399,6 +1411,7 @@ class DurableHook:
             light=True,
             code=(),
         )
+        unit.reads = _shows(text.subject)
         live: list[Any] = []
 
         def execute() -> Answer:
@@ -1407,6 +1420,35 @@ class DurableHook:
 
         payload = run.run(unit, execute)
         return live[0] if live else self._loads(run, payload)
+
+
+def _shows(subject: str) -> Line | None:
+    """What a template reads that shows this, like the code of a line."""
+    scopes = _durability()._scopes()
+    names = frozenset(re.findall(r"\w+", subject))
+    held = {n: scope[n] for _, scope in reversed(scopes) for n in names & scope.keys()}
+    return Line(scopes[0][0], names, held) if scopes else None
+
+
+def _reads_otherwise(
+    run: DurableRun, unit: Unit, record: Any, was: dict[str, str], now: dict[str, str]
+) -> str | None:
+    """A text or a number that a line reads by a binding, and that was another one when it ran. (Not
+    where something beside the line can have assigned it: that can come before the line or after.)"""
+    others = [name for name in was if now.get(name) != was[name]]
+    for key, beside in list(run.recorded.items()) if others else ():
+        if (
+            beside.kind in ("model", "text", "wait")
+            or beside.seq < record.began
+            or (beside.began or beside.seq) > record.seq
+            or within(key, unit.key)
+            or within(unit.key, key)
+        ):
+            continue
+        if beside.kind != "python" or beside.status != "done":
+            return None
+        others = [name for name in others if name not in bindings.assigns(beside)]
+    return repr(others[0]) if others else None
 
 
 def _tool_record(outcome: _Outcome, attempts: int) -> dict[str, Any]:

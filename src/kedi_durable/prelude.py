@@ -188,14 +188,14 @@ class Preludes:
         self._changed_before: dict[str, dict[Name, bytes | None]] = {}
         self._load(asked_again, gone)
 
-    def started(self, runtime: Any, *, nested: bool = False) -> dict[str, bytes]:
+    def started(self, runtime: Any, *, nested: bool = False, since: int = 1) -> dict[str, bytes]:
         """A program starts: its prelude has run, and those of its modules (a module's own code
         runs when it is imported, before the program does). Or a Python file of the program has run
         (an :class:`~kedi_durable.own_files.OwnModule`). ``nested``: a unit of the run runs it,
         and no record holds what it does to its own preludes, so a change of that stops the run.
 
         What they made is put back as the first start made it. Returns that for the journal, by
-        module, where it does not have it yet."""
+        module, where it does not have it yet. ``since``: the next record."""
         with self.lock:
             modules = {runtime.module_name: runtime, **runtime._module_runtimes}
             if nested:
@@ -216,7 +216,7 @@ class Preludes:
             known = {n: owner for n, owner in self._now.modules.items() if n not in self._nested}
             self._first.starts(known, starting, self._sharing, late=bool(self._running))
             looks = self._as_first_made(self._first, before, modules, looks)
-            made = self._first.record(self._start(looks))
+            made = self._first.record(self._start(looks), since)
             for name in looks:
                 self._held[name].pinned = self._held[name].pinned or name[0] in starting
             return made
@@ -238,6 +238,15 @@ class Preludes:
                     "came with it, so a run that goes on would start it from the beginning. Keep "
                     "the data itself (a list, a file), or make it in the line that uses it up"
                 )
+
+    def read_otherwise(self, record: int, code: Any) -> str | None:
+        """A value that the code reaches, and that was another one when that record was made."""
+        others = self._first.others_at(record) if self._first is not None else None
+        if not others or code is None or code == ():
+            return None
+        with self.lock:
+            self._look()
+            return min((self._said(name) for name in others & self._now.reach(code)), default=None)
 
     def _as_first_made(
         self,

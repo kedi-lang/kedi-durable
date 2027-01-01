@@ -289,9 +289,9 @@ TWO_STEPS = """
 @pytest.mark.parametrize(
     "body",
     [
-        pytest.param(MAILS, id="a_shared_list", marks=item(4)),
+        pytest.param(MAILS, id="a_shared_list"),
         pytest.param(ALONE, id="nothing_shared"),
-        pytest.param(TWO_STEPS, id="a_step_before_the_request", marks=item(4)),
+        pytest.param(TWO_STEPS, id="a_step_before_the_request"),
     ],
 )
 def test_a_failed_request_of_a_map_is_all_that_is_left_to_do(
@@ -377,7 +377,7 @@ def test_a_mended_program_does_not_do_again_what_it_did(
 
 
 def test_a_line_of_the_block_that_was_changed_counts(folder: Callable[..., Folder]) -> None:
-    files = {"rows.csv": "ada\nben\ncem\ndan\n"}
+    """The loop ended for two rows, and it reads another limit now: the run asks."""
     source = program(
         'ROWS = open("rows.csv").read().split()\nLIMIT = 2\nFIRST = ROWS[:LIMIT]',
         """
@@ -387,13 +387,18 @@ def test_a_line_of_the_block_that_was_changed_counts(folder: Callable[..., Folde
 = `jsn.dumps(len(FIRST))`
 """,
     )
-    made = folder(source, files=files)
-    assert made.start().sent == ["ok: hello ada", "ok: hello ben"]
+    made = folder(source, files={"rows.csv": "ada\nben\ncem\ndan\n"})
+    sent = ["ok: hello ada", "ok: hello ben"]
+    assert made.start().sent == sent
     arrives(made)  # the rows of the first start hold; the new limit does too
     made.program = source.replace("LIMIT = 2", "LIMIT = 4").replace("jsn.dumps", "str")
-    again = made.start(divergence="lenient")
-    sent = [f"ok: hello {name}" for name in ("ada", "ben", "cem", "dan")]
-    assert (again.result, again.sent) == ("4", sent), again.stderr
+    for _ in range(2):
+        again = made.start(divergence="lenient")
+        assert "reads the prelude's 'FIRST'" in (again.error or ""), again.error
+        assert again.sent == sent
+    again = made.start(divergence="lenient", go_back=True)
+    assert again.result == "4", again.error
+    assert again.sent == sent + [*sent, "ok: hello cem", "ok: hello dan"]
 
 
 def test_nothing_finished_runs_again_before_somebody_says_so(
@@ -408,7 +413,6 @@ def test_nothing_finished_runs_again_before_somebody_says_so(
     assert "send(x)" in (again.error or "")
 
 
-@item(29)
 def test_a_line_that_reads_another_value_stops_the_run(folder: Callable[..., Folder]) -> None:
     source = program(
         'import os\nCITY = os.environ["CITY"]', "`send(CITY)`\n[x] << hello\n`send(x)`\n= <x>"

@@ -145,6 +145,23 @@ def _is_given(reference: Reference, record: int) -> bool:
     return reference[0] == record and isinstance(reference[1], tuple) and reference[1][-1] is None
 
 
+def read_by(python: Any, is_secret: Callable[[Any], bool]) -> dict[str, str]:
+    """The texts and numbers that the line reads, each by its fingerprint. (What can change, a line
+    was given by a unit, whose record has it, or by a prelude.)"""
+    held = ((n, codec.settled(v)) for n, v in python.bindings().items() if n in python.names())
+    return {
+        name: cast("str", contents.state(value, python.runtime))
+        for name, value in held
+        if type(value) in ATOMS and not is_secret(value)
+    }
+
+
+def assigns(record: RecordedUnit) -> Set[str]:
+    """The bindings that a line gave another value, as far as its record tells."""
+    found = pickle.loads(cast("bytes", record.payload))[0] if record.payload else {}
+    return {name for name, (_, did, *_) in found.items() if did == "assigned"}
+
+
 @dataclass(frozen=True)
 class _LineAnswer(Answer):
     """What a line did. ``looks``: what the bindings it was given held, by their names, and
@@ -154,7 +171,7 @@ class _LineAnswer(Answer):
     ``moved``: the bindings that something beside the line gave another value while it ran.
     ``called``: the names that units beside the line gave to what it was given, by their ids.
     ``adopted``: see :meth:`adopts`. ``stops``: see :meth:`stops_at`, which looks at what was
-    ``held`` again."""
+    ``held`` again. ``atoms``: see :func:`read_by`."""
 
     looks: dict[str, Look] = field(default_factory=dict)
     others: Mapping[int, str] = field(default_factory=dict)
@@ -166,6 +183,7 @@ class _LineAnswer(Answer):
     own: codec.Own = codec.NOTHING
     adopted: Set[int] = frozenset()
     stops: Named = field(default_factory=dict)
+    atoms: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def changes(self) -> bool:
@@ -248,7 +266,7 @@ class _LineAnswer(Answer):
         used |= {place for _, place, _ in kept}
         called = codec.in_runs(each[0] for each in kept)
         where = codec.in_runs((0, place, number) for _, place, number in kept)
-        return pickle.dumps((self._expected(used), (called, where), done))
+        return pickle.dumps((self._expected(used), (called, where), done, self.atoms))
 
     def _expected(self, used: Set[Any]) -> _Expected:
         """What the bindings must hold when this is done again, whose objects are named by these
@@ -334,8 +352,11 @@ class Watch:
     object of a prelude's value, or hold one (``own``): what becomes of that is no change of the
     binding (see :mod:`kedi_durable.prelude`)."""
 
-    def __init__(self, python: Any, own: codec.Own = codec.NOTHING) -> None:
+    def __init__(
+        self, python: Any, own: codec.Own = codec.NOTHING, *, atoms: Mapping[str, str] = {}
+    ) -> None:
         self._python = python
+        self._atoms = atoms
         self.runtime = self._runtime = python.runtime
         self._own = own
         self._before: dict[str, Any] = python.bindings()
@@ -506,6 +527,7 @@ class Watch:
             tuple(self._called),
             self._held,
             self._own,
+            atoms=self._atoms,
         )
 
     def _assigned(self, names: Iterable[str]) -> dict[str, str]:
@@ -577,6 +599,7 @@ class Replay:
     same, where the line began, if other units ended before it did. What it was given is told
     there, and here only that nobody but the preludes' values changed that. A binding that held
     something else by the end of the line in the first attempt too counts as what it was there.
+    ``atoms``: see :func:`read_by`.
     ``late``: units that come after the line went on without it, and what they did to the bindings
     is there now. ``find`` gives the object of a name, or GONE, and ``cut`` tells of a unit that
     started with a record and never ended."""
@@ -599,7 +622,7 @@ class Replay:
         # (The line can have found a part there of what one beside it did, which has ended here.)
         self._began = began if began is not None and began._strayed is None else None
         self._found: _Expected
-        self._found, kept, self._done = pickle.loads(record.payload)  # type: ignore[arg-type]
+        self._found, kept, self._done, self.atoms = pickle.loads(record.payload)  # type: ignore[arg-type]
         raw = python.bindings()
         _wait(raw[name] for name in self._found.keys() & raw.keys())  # that had come by then
         self._now = {name: codec.settled(value) for name, value in raw.items()}

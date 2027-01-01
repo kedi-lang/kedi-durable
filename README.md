@@ -277,6 +277,12 @@ refused. Finish your runs before you upgrade, and start with a new journal file 
     of the first start.
   - Of a value of more than 16 MiB the run records a fingerprint. If a resume makes another one it
     stops and names it; `--lenient` goes on with the new one.
+- **A finished step reads what it read:** if it now reads another value of the prelude than when it
+  ran, or its binding holds another text or number, the run stops and names that. This happens when a
+  variable of the environment changed (`CITY` was Paris and is Rome), or when a line of the prelude
+  was edited. `--lenient` runs the step again, with all that comes after it, once it was asked (see
+  *Divergence*). Secrets are left out, so a new `API_KEY` stops nothing. So is what lines that run at
+  the same time assign. Not seen: a file, a database or a service that says something else now.
 - **The prelude writes no file:** it runs on every attempt, so a line of it that opens a file for
   writing would empty what the run put there. The run stops before that happens, and names the line:
   move it to a line of the program, which runs once. The same goes for removing or renaming a file,
@@ -363,9 +369,12 @@ refused. Finish your runs before you upgrade, and start with a new journal file 
     replaying it would run its own code again.
 - **Order:** map continuations run one after another in source order in a durable run, so
   what they write to shared values is written, and replayed, in one order. A request inside a
-  map body therefore runs one at a time; requests in the loop body stay parallel. Before a write
-  replays (a change in place, or an assignment), the value must be in the state the write found
-  it in; otherwise the run stops with `Divergence` instead of losing a write.
+  map body therefore runs one at a time; requests in the loop body stay parallel. If the
+  request of one body failed, the others still run, and the next start does only what is missing:
+  after all that is recorded, so a list that the bodies share can have another order than in a run
+  that was not cut. Before a write replays (a change in place, or an assignment), the value must
+  be in the state the write found it in; otherwise the run stops with `Divergence` instead of
+  losing a write.
 - **Direct and agent mode** are both covered, on the Pydantic AI and LangChain adapters. Codex and
   Claude can be the whole run's agent (`--agent codex`, or from Python `adapter="codex",
   mode="agent"`); they, an ACP or A2A agent and a JSON-RPC bridge can be selected in the program

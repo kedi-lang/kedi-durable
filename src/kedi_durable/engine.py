@@ -67,6 +67,7 @@ from typing import Any, Literal, NoReturn, cast
 from kedi.caught_errors import causes
 from kedi.engine import EndlessWaitError, waiting
 
+from .bodies import Bodies
 from .chance import Chance
 from .errors import (
     ConcurrentRepeat,
@@ -149,6 +150,8 @@ class Unit:
     code: Any = None  # the program's code that runs, if known (reach.Values.reach); () for none
     given: tuple[Any, ...] = ()  # what a line that replays put into the preludes (bindings.Replay)
     astray: str | None = None  # why a line's record does not fit what the bindings hold now
+    reads: Any = None  # what it reads, if it has no code that does (like `code`)
+    other: str | None = None  # a binding that a line reads, and that held something else
     # A line's: it is where it began, before a unit that ended beside it; its turn has come (it had
     # to wait for that); it runs now, after it waited for lines beside it; what a replay does to the
     # bindings.
@@ -248,7 +251,7 @@ class DurableRun:
     def _has_run(self, runtime: Any, *, nested: bool) -> None:
         self._raise_if_stopped()
         try:
-            made = self.preludes.started(runtime, nested=nested)
+            made = self.preludes.started(runtime, nested=nested, since=self._seq)
         except DurableError as error:
             raise self.stop(error) from error.__cause__
         if made:  # before anything that is built on it
@@ -358,6 +361,11 @@ class DurableRun:
             code=code,
         )
 
+    def bodies(self, site: str) -> Bodies:
+        """What runs the bodies of the map there."""
+        parent = _current_unit.get()
+        return Bodies(self.order, f"{parent.key}{INSIDE}{site}" if parent else site)
+
     def unit_at(
         self,
         key: str,
@@ -452,6 +460,13 @@ class DurableRun:
                 f"{unit.label} is not what it was",
             )
             return None
+        if record.status != "started" and (read := self._reads_otherwise(unit, record)):
+            self._run_again(
+                unit,
+                {unit.key: record, **self._after(unit, lambda after: after.seq > record.seq)},
+                f"{unit.label} reads {read}, which was something else when this ran",
+            )
+            return None
         if record.status == "failed" and unit.failed:
             return _REENTER if unit.reentrant and unit.key in self._parents else record
         if record.status == "started":
@@ -483,6 +498,10 @@ class DurableRun:
         if unit.astray is not None:
             self._conflict(unit.astray, record.seq)
         return record
+
+    def _reads_otherwise(self, unit: Unit, record: RecordedUnit) -> str | None:
+        code = unit.code if unit.reads is None else unit.reads
+        return self.preludes.read_otherwise(record.seq, code) or unit.other
 
     def _is_gone(self, key: str, record: RecordedUnit) -> bool:
         return self.versions.is_gone(key, record.version)

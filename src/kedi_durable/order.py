@@ -31,11 +31,13 @@ unit finds is checked in any case.
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 import threading
 from bisect import bisect_left
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from concurrent.futures import Future, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from math import inf
 from typing import Any
@@ -43,11 +45,21 @@ from typing import Any
 from kedi.engine import waiting
 from kedi.promise import DependentFuture
 
+from .bodies import acome_back, come_back, leave
 from .naming import around, within
 from .store import RecordedUnit
 
 LIMIT = 5.0
 """How many seconds a unit waits while all that goes on in the program is waits."""
+
+
+@dataclass(eq=False)
+class _Map:
+    """A map that waits for its body of that number. ``lines``: see :meth:`Order.lines_of`."""
+
+    lines: Mapping[str, int]
+    number: int
+    wanted: Future[None] = field(default_factory=Future)
 
 
 @dataclass(eq=False)
@@ -83,6 +95,7 @@ class Order:
         self._waiting: list[_Waiter] = []
         self._late: set[str] = set()  # the lines that others went on without
         self._began: dict[str, float] = {}
+        self._maps: list[_Map] = []
         for key, unit in recorded.items():
             at, scope = place(key), self._comes_with(key)
             for outer in (key, *around(key)):
@@ -155,6 +168,34 @@ class Order:
         """Whether units that come after the line went on without it."""
         return line in self._late
 
+    def lines_of(self, path: str) -> dict[str, int]:
+        """The lines that are to come in the bodies of the map at ``path``, each with the number of
+        its body."""
+        body = re.compile(re.escape(path) + r">iteration:[^:]*:iteration (\d+)@").search
+        with self._lock:
+            return {key: int(at[1]) for key in self._due if (at := body(key))}
+
+    @contextmanager
+    def opens(self, lines: Mapping[str, int], number: int) -> Iterator[Future[None]]:
+        """A map waits for its body of that number. Gives a future that is done once a unit waits
+        for one of the ``lines`` in a later body."""
+        opened = _Map(lines, number)
+        with self._lock:
+            self._maps.append(opened)
+            self._tell(opened, self._waiting)
+        try:
+            yield opened.wanted
+        finally:
+            with self._lock:
+                self._maps.remove(opened)
+
+    def _tell(self, opened: _Map, waiting: Iterable[_Waiter]) -> None:
+        lines, number = opened.lines, opened.number
+        if not opened.wanted.done() and any(
+            lines.get(key, 0) > number for waiter in waiting for key in self._before(waiter)
+        ):
+            opened.wanted.set_result(None)
+
     # A unit's turn ------------------------------------------------------------------------------
 
     def begins(self, line: Any) -> bool:
@@ -178,6 +219,7 @@ class Order:
     def _comes(self, waiter: _Waiter | None) -> bool:
         if waiter is None:
             return False
+        bodies = leave()
         try:
             # On an event loop it cannot: what comes before the unit may need the loop to go on.
             with waiting(waiter.come):
@@ -185,6 +227,7 @@ class Order:
                     self._goes_without(waiter)
         finally:
             self._goes_on(waiter)
+            come_back(bodies)
         return True
 
     async def acomes(self, unit: Any, *, live: bool = True) -> None:
@@ -192,12 +235,14 @@ class Order:
         if waiter is None:
             return
         come = asyncio.wrap_future(waiter.come)
+        bodies = leave()
         try:
             with waiting(waiter.come):
                 while not (await asyncio.wait([come], timeout=LIMIT))[0]:
                     self._goes_without(waiter)
         finally:
             self._goes_on(waiter)
+            await acome_back(bodies)
 
     def leaves(self, key: str) -> None:
         """Nothing goes on in the unit any more. (Those after it can still have to wait: see
@@ -247,6 +292,8 @@ class Order:
                 waiter = _Waiter(unit.key, unit.label, min(places), scopes, mine)
                 if not self._is_next(waiter):
                     self._waiting.append(waiter)
+                    for opened in self._maps:
+                        self._tell(opened, [waiter])
                     return waiter
             self._here.add(unit.key)
             return None
