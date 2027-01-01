@@ -5,8 +5,8 @@ each model request, tool call and Python execution as it finishes. If the proces
 the same run ID again resumes it: what finished is replayed from the record and does not run
 again, and the program continues live from where it stopped.
 
-**Status: beta, and not released yet.** A run that was cut ends as it would have, or it stops and
-says what it cannot go on with. What it does not cover is refused by name
+**Status: beta.** A run that was cut ends as it would have, or it stops and says what it cannot go on
+with. What it does not cover is refused by name
 ([Not durable yet](#not-durable-yet)). The tests cut their programs at each record and start them
 again, with what a program reads changed in between, on Linux and macOS with Python 3.11 to 3.14.
 Scripted models and agents stand for the real ones there. Codex's own App Server, an ACP agent, an
@@ -20,16 +20,14 @@ It runs on Linux and macOS, with Python 3.11 to 3.14. Windows is refused: it has
 system takes back when a process dies, so nothing would keep two processes from going on with one
 run.
 
-The package is not on PyPI. It needs the Kedi of the `durable-execution` branch, which has a
-private durability hook (see [How it connects to Kedi](#how-it-connects-to-kedi)), and that
-branch installs this package from GitHub:
-
 ```sh
-git clone --recurse-submodules --branch durable-execution https://github.com/kedi-lang/kedi
-cd kedi
-uv sync --extra durable
-uv run kedi durable --help
+pip install "kedi[durable]"
+kedi durable --help
 ```
+
+Each release of this package needs one exact Kedi version, the one it was tested with: it is built
+on a private hook of Kedi (see [How it connects to Kedi](#how-it-connects-to-kedi)). `kedi[durable]`
+takes the two that go together.
 
 ## Use
 
@@ -620,8 +618,8 @@ Known gaps:
 
 ## How it connects to Kedi
 
-Kedi's `durable-execution` branch has a private hook, `kedi._durability`. It hands this package
-the following, with the trace frames of the Kedi statement that made each one:
+Kedi has a private hook, `kedi._durability`. It hands this package the following, with
+the trace frames of the Kedi statement that made each one:
 - every model request (direct and agent mode, Pydantic AI and LangChain, decision models), with
   the model the program wrote it for and, on LangChain, the settings Kedi gives that model;
 - every turn of a harness (a JSON-RPC bridge, Codex, Claude, an ACP or A2A agent), the Kedi tools
@@ -641,7 +639,7 @@ still reaches into: `kedi.app.run_program_cli`, and the package adapter it refus
 ## Development
 
 ```sh
-uv sync --extra test  # with the Kedi of its durable-execution branch
+uv sync --extra test  # with the Kedi of its stable branch
 uv run pytest
 ```
 
