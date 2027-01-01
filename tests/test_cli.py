@@ -42,6 +42,25 @@ def folder(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def told(folder: Path, before: str) -> str:
+    """What `kedi steps.kedi --durable` says where that code ran first. Nothing ran, and nothing was
+    written."""
+    source = f"{before}\nfrom kedi.cli import main; main(prog_name='kedi')"
+    paths = [str(SRC), os.environ.get("PYTHONPATH", "")]
+    refused = subprocess.run(
+        [sys.executable, "-c", source, "steps.kedi", "--durable"],
+        cwd=folder,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, paths))},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (refused.returncode, refused.stdout) == (1, ""), refused.stderr
+    assert "Traceback" not in refused.stderr
+    assert not (folder / ".kedi").exists()
+    return " ".join(refused.stderr.split())
+
+
 def typed_again(stderr: str) -> list[str]:
     """The command Kedi said continues the run, without ``kedi``."""
     [line] = {line.strip() for line in stderr.splitlines() if line.startswith("  kedi ")}
@@ -147,6 +166,30 @@ def test_finished_steps_run_again_once_the_command_says_so(folder: Path) -> None
     assert agreed.returncode == 1 and "no network" in agreed.stderr
     assert typed_again(agreed.stderr) == run  # it was said of that start
     assert kedi(folder, *run).stdout == "x\n"
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "from kedi import _durability; _durability.INTERFACE += 1",
+        "from kedi import _durability; del _durability.INTERFACE",
+        "import sys; sys.modules['kedi._durability'] = None",
+    ],
+    ids=["newer", "older", "no-hook"],
+)
+def test_a_kedi_it_was_not_written_for_is_refused(folder: Path, other: str) -> None:
+    """Each release of Kedi names the kedi-durable it goes with; two that were installed one by one
+    can differ."""
+    other = f"import kedi.cli, kedi_durable.cli; {other}"
+    said = told(folder, other)
+    assert "do not belong together" in said
+    assert "pip install --upgrade 'kedi[durable]'" in said
+
+
+def test_windows_is_refused(folder: Path) -> None:
+    """Only there is no ``fcntl``. (CI runs the same on a Windows machine.)"""
+    said = told(folder, "import sys; sys.modules['fcntl'] = None")
+    assert "durable runs need Linux or macOS" in said
 
 
 def test_kedi_durable_says_what_it_cannot_show(folder: Path) -> None:

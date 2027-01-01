@@ -27,6 +27,9 @@ from .errors import DurableError
 
 _lock = threading.Lock()
 _installed = False
+
+INTERFACE = 1
+"""The version of Kedi's hook that this package was written for (``kedi._durability.INTERFACE``)."""
 _active: DurableRun | None = None
 
 
@@ -53,20 +56,30 @@ def deactivate(run: DurableRun) -> None:
 
 
 def install() -> None:
-    """Check that Kedi has the durability seam, and install the adapter refusals. Idempotent."""
+    """Check that this Kedi is the one this package was written for, and install the adapter
+    refusals. Idempotent."""
     global _installed
     with _lock:
         if _installed:
             return
-        try:
-            from kedi import _durability  # noqa: F401
-        except ImportError as error:
-            raise DurableError(
-                "this kedi has no durability seam (kedi._durability); install the kedi build "
-                "from the durable-execution branch"
-            ) from error
+        _check_kedi()
         _install_refusals()
         _installed = True
+
+
+def _check_kedi() -> None:
+    """Another release of Kedi can hand the hook other things, or have none."""
+    from kedi import __version__
+
+    try:
+        from kedi._durability import INTERFACE as handed
+    except ImportError:
+        handed = None
+    if handed != INTERFACE:
+        raise DurableError(
+            f"kedi {__version__} and this kedi-durable do not belong together: install them in one "
+            "go, with `pip install --upgrade 'kedi[durable]'`"
+        )
 
 
 def attach() -> None:

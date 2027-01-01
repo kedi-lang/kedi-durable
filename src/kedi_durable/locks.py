@@ -1,7 +1,7 @@
 """Who goes on with a run: the process that holds a lock on the run's file. The system takes the
 lock back when that process ends, in whatever way. (Its number can be another one's by then, and a
 machine can have another name: a container that was made again, a laptop on another network.)
-Windows has no such lock here: nothing keeps two processes from one run there."""
+Windows has no such lock, so it has no journal (:class:`~kedi_durable.store.Journal`)."""
 
 from __future__ import annotations
 
@@ -18,8 +18,6 @@ _held: set[int] = set()
 
 def take(path: Path) -> int | None:
     """Lock the file, for as long as this process lives. None: it is locked already."""
-    if fcntl is None:
-        return os.open(os.devnull, os.O_RDONLY)
     while True:
         lock = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
         try:

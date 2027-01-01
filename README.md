@@ -11,6 +11,10 @@ with a wrong result without a word. The known cases, and what is still to be dec
 
 ## Install
 
+It runs on Linux and macOS, with Python 3.11 to 3.14. Windows is refused: it has no lock that the
+system takes back when a process dies, so nothing would keep two processes from going on with one
+run.
+
 The package is not on PyPI. It needs the Kedi of the `durable-execution` branch, which has a
 private durability hook (see [How it connects to Kedi](#how-it-connects-to-kedi)), and that
 branch installs this package from GitHub:

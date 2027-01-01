@@ -196,6 +196,11 @@ class Journal:
     """
 
     def __init__(self, path: str | os.PathLike[str], *, fullfsync: bool = True) -> None:
+        if locks.fcntl is None:
+            raise JournalError(
+                "durable runs need Linux or macOS: on Windows, nothing would keep two processes "
+                "from going on with the same run"
+            )
         self.path = Path(path).absolute()  # the program may change directory
         self.path.parent.mkdir(parents=True, exist_ok=True)
         _keep_out_of_git(self.path)
