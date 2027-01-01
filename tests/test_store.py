@@ -245,32 +245,24 @@ def test_a_journal_is_not_usable_after_a_fork(tmp_path: Path) -> None:
 
 
 def test_awaiting_commits_does_not_block_the_event_loop(tmp_path: Path) -> None:
-    """Many concurrent commits awaited on one loop: a ticker on the same loop keeps running."""
+    """The loop goes on while many commits wait for the writer, which waits for the loop here."""
 
-    async def scenario(journal: Journal) -> float:
-        worst = 0.0
-        done = False
-
-        async def ticker() -> None:
-            nonlocal worst
-            while not done:
-                start = time.perf_counter()
-                await asyncio.sleep(0.001)
-                worst = max(worst, time.perf_counter() - start - 0.001)
-
-        tick = asyncio.create_task(ticker())
-        await asyncio.gather(
+    async def scenario(journal: Journal) -> tuple[bool, bool]:
+        gate = threading.Event()
+        opened_by_the_loop = asyncio.wrap_future(journal.submit(lambda db: gate.wait(20)))
+        commits = asyncio.gather(
             *(asyncio.wrap_future(journal.put_unit("r", f"k{i}", unit())) for i in range(200))
         )
-        done = True
-        await tick
-        return worst
+        await asyncio.sleep(0.01)
+        waiting = not commits.done()
+        gate.set()
+        await commits
+        return waiting, await opened_by_the_loop
 
     with Journal(tmp_path / "j.sqlite", fullfsync=True) as journal:
         journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
-        worst = asyncio.run(scenario(journal))
+        assert asyncio.run(scenario(journal)) == (True, True)
         assert len(journal.units("r")) == 200
-    assert worst < 0.1, f"the loop stalled for {worst * 1000:.0f} ms"
 
 
 def test_a_failing_operation_fails_only_its_own_caller(tmp_path: Path) -> None:

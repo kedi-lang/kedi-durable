@@ -17,8 +17,9 @@ authors = [
     {email = "mert@kedi-lang.org"},
     {email = "yigit@neurograph.net"},
 ]
+# The hook this package is built on is private, so each release names the Kedi it was tested with.
 dependencies = [
-    "kedi>=0.2.5,<0.3",
+    "kedi==0.2.9",
 ]
 
 [project.urls]
@@ -28,7 +29,7 @@ Issues = "https://github.com/kedi-lang/kedi-durable/issues"
 
 [project.optional-dependencies]
 test = [
-    "kedi[a2a,langchain]>=0.2.5,<0.3",
+    "kedi[a2a,langchain]==0.2.9",
     "numpy>=2.4,<3",
     "pydantic-ai-slim[mcp]",
     "pytest==9.2.0",
@@ -42,11 +43,10 @@ path = "src/kedi_durable/_version.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/kedi_durable"]
 
-# Until Kedi's durable-execution branch is merged, its tests need the Kedi of that branch. Only the
-# test extra says so: Kedi installs this package from its repository too, and is itself the Kedi
-# it needs there.
+# The tests run with the Kedi of its stable branch, which may be ahead of PyPI. Only the test extra
+# says so: Kedi installs this package from its repository too, and is itself the Kedi it needs there.
 [tool.uv.sources]
-kedi = { git = "https://github.com/kedi-lang/kedi", branch = "durable-execution", extra = "test" }
+kedi = { git = "https://github.com/kedi-lang/kedi", branch = "stable", extra = "test" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
