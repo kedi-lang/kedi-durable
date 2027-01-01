@@ -322,7 +322,6 @@ def test_a_request_that_always_fails_does_not_hold_back_the_others(
     assert sorted(made.start(fails=("mail 3",)).sent) == ["1", "2", "4", "5"]
 
 
-@item(22)
 def test_a_run_that_caught_the_error_of_a_request_ends(folder: Callable[..., Folder]) -> None:
     body = """
 [x] << hello
@@ -364,12 +363,10 @@ TYPO = program(
         pytest.param(
             lambda text: "# mended\n\n" + text.replace("jsn.dumps(n)", "str(n)"),
             id="below_a_comment",
-            marks=item(5),
         ),
         pytest.param(
             lambda text: text.replace("LIMIT", "import json as jsn\nLIMIT", 1),
             id="in_the_block",
-            marks=item(5),
         ),
     ],
 )
@@ -406,7 +403,6 @@ def test_a_line_of_the_block_that_was_changed_counts(folder: Callable[..., Folde
     assert (again.result, again.sent) == ("4", sent), again.stderr
 
 
-@item(5)
 def test_nothing_finished_runs_again_before_somebody_says_so(
     folder: Callable[..., Folder],
 ) -> None:

@@ -329,6 +329,9 @@ class FakePython:
         self.frames = (KediTraceFrame(kind="python_side_effects", label="python statement"),)
         self._bindings, self._run = bindings, run
 
+    def caught(self, error: BaseException) -> bool:
+        return False
+
     def names(self) -> frozenset[str]:
         return frozenset({"out"})
 

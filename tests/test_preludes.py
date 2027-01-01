@@ -267,6 +267,6 @@ def test_a_lenient_run_goes_on_from_the_units_before_the_one_that_differs(
         first.runs(key, "add", key)
     again = Attempt(journal)
     again.replays("a")
-    again.preludes.void_from(journal["b"].seq)
+    again.preludes.forget(["b", "c"])
     again.runs("b", "add", "B")
     assert again.log == ["a", "B"]

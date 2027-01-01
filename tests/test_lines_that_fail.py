@@ -88,7 +88,7 @@ def starts(folder: Path, script: Script, one: str, two: str, asks: str) -> Any:
     text = PROGRAM.replace("ONE", one).replace("TWO", two).replace("ASKS", asks)
     program.write_text(text)
 
-    def start(run_id: str | None = None, divergence: Any = "strict") -> str:
+    def start(run_id: str | None = None, *, go_back: bool = False) -> str:
         script.asked = 0
         if run_id is None:
             return app.run_program_cli(str(program), adapter="pydantic", model=None, mode="agent")[
@@ -96,7 +96,7 @@ def starts(folder: Path, script: Script, one: str, two: str, asks: str) -> Any:
             ]
         journal = folder / "journal.sqlite"
         ran = kedi_durable.run(
-            program, run_id=run_id, journal=journal, mode="agent", divergence=divergence
+            program, run_id=run_id, journal=journal, mode="agent", go_back=go_back
         )
         return str(ran.result)
 
@@ -119,7 +119,7 @@ def test_a_line_fails_beside_one_that(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The failed line runs again, and its record does not stand: what the other line had done by
-    then is not lost with it. The run stops, or a lenient one goes back and is right."""
+    then is not lost with it. The run stops, or goes back once it may, and is right."""
     start = starts(tmp_path, script, one, two, asks)
     whole = start()
     monkeypatch.setenv("DOWN", "1")
@@ -129,7 +129,7 @@ def test_a_line_fails_beside_one_that(
     for _ in range(2):
         with pytest.raises(KediExecutionError, match=says):
             start("r")
-    assert start("r", "lenient") == whole
+    assert start("r", go_back=True) == whole
     assert start("r") == whole
 
 
@@ -148,7 +148,7 @@ def test_a_tool_that_failed_has_not_come_to_the_value_again_as_a_later_state_is_
     monkeypatch.delenv("DOWN")
     with pytest.raises(KediExecutionError, match="Divergence"):
         start("r")
-    assert [start("r", "lenient"), start("r")] == [whole] * 2
+    assert [start("r", go_back=True), start("r")] == [whole] * 2
 
 
 def test_a_row_that_two_values_hold_is_half_done_as_another_line_ends(
@@ -160,7 +160,7 @@ def test_a_row_that_two_values_hold_is_half_done_as_another_line_ends(
     two = f"[held: Any] = `row(x)`\n  {ends}"
     start = starts(tmp_path, script, one, two, AT_ONCE)
     whole = start()
-    assert [start("r"), start("r"), start("r", "lenient")] == [whole] * 3
+    assert [start("r"), start("r"), start("r", go_back=True)] == [whole] * 3
 
 
 def test_a_line_failed_in_a_call_that_finished(
@@ -172,4 +172,4 @@ def test_a_line_failed_in_a_call_that_finished(
     monkeypatch.setenv("DOWN", "read")
     ended = start("r")
     monkeypatch.delenv("DOWN")
-    assert [start("r"), start("r", "lenient"), start("r")] == [ended] * 3
+    assert [start("r"), start("r", go_back=True), start("r")] == [ended] * 3

@@ -51,7 +51,8 @@ folder.
 | `--run-id ID` | the run's name (default: a new one) |
 | `--journal PATH` | the journal file (default: `.kedi/durable.sqlite` in the working directory) |
 | `--interrupted-tools rerun\|ask` | a tool, or Python, the last attempt was cut in: run it again (the default), or ask first |
-| `--lenient` | go on where the run would stop: run live what changed since it started, and go back where the records do not fit a call that was cut (*Python at the same time*, below) |
+| `--lenient` | go on with a program that was edited, or with other package versions ([below](#when-a-resume-finds-something-different)), and ask on the terminal before a finished step runs again |
+| `--go-back` | for this start: finished steps may run again, where the run needs that to go on. It says which |
 | `--keep-artifacts`, `--artifact-expiry 24h` | see [Artifact lifetime](#artifact-lifetime) |
 
 The run records `--interrupted-tools` and the artifact setting, so a resume needs them only to
@@ -86,7 +87,7 @@ outcome = kedi_durable.run("report.kedi", run_id="report-2026-12-20", args={"cit
 print(outcome.result)
 ```
 
-The journal is one SQLite file. Its schema is version 20: a journal an older kedi-durable wrote is
+The journal is one SQLite file. Its schema is version 21: a journal an older kedi-durable wrote is
 refused. Finish your runs before you upgrade, and start with a new journal file then.
 
 ## What is recorded
@@ -278,8 +279,8 @@ refused. Finish your runs before you upgrade, and start with a new journal file 
     module imported on first use) stands for that one after a resume. A function the program
     makes while it runs (a lambda) has no name to be found by, and stops the run.
   - **Tools at the same time:** a recorded state holds the work of every tool that had touched the
-    value by then. If one of those was cut, it runs again and would do its part twice: a strict
-    run stops with `Divergence` (what `--lenient` does then: *Python at the same time*, below).
+    value by then. If one of those was cut, it runs again and would do its part twice: the run
+    stops with `Divergence`, or goes back (*Python at the same time*, below).
     Two approvals asked at the same time whose handler logs to one list are the same case, when
     one call finished and the other was cut. A tool whose code cannot reach the value does not
     count. The same goes for a list in a binding that Python lines change at the same time.
@@ -302,9 +303,11 @@ refused. Finish your runs before you upgrade, and start with a new journal file 
   - A program that runs inside another (one the prelude compiled and a line runs) and changes a
     value of its own prelude stops the run, in the first attempt too. So does one in which calls
     made at the same time change what one of its bindings holds.
-- **How units are named:** by the Kedi statement that made them (its call path in the source,
-  through imported modules too), and by the loop iteration they ran in, so two statements that
-  send the same request keep their own answers, and iterations in flight at once keep theirs.
+- **How units are named:** by the Kedi statement that made them, and by the loop iteration they ran
+  in, so two statements that send the same request keep their own answers, and iterations in
+  flight at once keep theirs. A statement is named by its text, by the statements around it (a
+  loop with its header, a procedure) and by its file, not by its line: an edit above it, or a
+  comment, leaves its records as they are. An edited statement is another one.
   Tool calls from one model response are named by their call ids. A unit inside another (Python
   in a tool that is a Kedi procedure) is named under it.
 - **Units inside units:**
@@ -385,17 +388,33 @@ An example. The artifact is made at 10:00 and the power goes at 10:20.
   `langchain-core`, as installed) or kedi-durable: the records hold objects those versions wrote,
   which may not load, or may load with another meaning. The strict run stops with `RunChanged`; a lenient
   one warns and reads them.
-- **The program changed** since the run started: the run stops with `ProgramChanged`, which names
-  the files. With `divergence="lenient"` (`--lenient`) it continues, and every unit that changed
-  runs live. The program is its file, its `.val.kedi` and optimized prompts, the `.kedi` modules it
+- **The program changed** since its last step: the run stops with `ProgramChanged`, which names
+  the files. With `--lenient` (`divergence="lenient"`) it goes on with the edited program. The
+  program is its file, its `.val.kedi` and optimized prompts, the `.kedi` modules it
   imports, the `.cache.kedi` of each (where `> auto:` procedures live), and the Python modules all
-  of these import, unless they are installed packages.
-  Units below an inserted or deleted line count as changed, because their source position moved.
-  Lenient mode after an edit is best effort; strict mode is the one that never mixes old and new.
+  of these import, unless they are installed packages. The journal keeps their text, as it was
+  when a step was recorded.
+  - What had finished stays done, and is not run again, up to the first step that is not in the
+    program that the run recorded: a statement that was changed or added. What had finished after
+    that step knows nothing of it, so it runs again.
+  - Before that, the run says what it would do again, and asks:
+
+    ```
+    Python at line 8 (send('hello')) was changed or added since the steps after it ran. These had
+    finished, and run again then: Python at line 10 (send(x)) (2 times); 2 model requests.
+    ```
+
+    Without a terminal to ask on (or `confirm=`), and without `--go-back` (`go_back=True`), it
+    stops there. It does not ask when nothing would be done twice: about model requests, a shown
+    value, an approval, or a tool declared `read_only`. Python always counts.
+  - A statement that was taken out is not run, and its record goes unused.
+  - A line of Python that had finished replays whole, also if a function or a procedure it calls
+    was edited. A tool that is a Kedi procedure runs again with its units replaying, so a step that
+    changed in it is found.
 - **A unit differs from the recorded one** at the same point, for example a request whose output
   class the prelude changed: the strict run stops with `Divergence`, and no other unit runs or
-  replays after it. When lenient, the unit runs live, and so does every unit recorded after it,
-  since it may have been built from it. Their records are deleted.
+  replays after it. With `--lenient` the unit runs live, and what had finished after it runs again,
+  as after an edit.
   - A request is the same request only when it is written for the same model with the same
     settings: an answer one model gave is not replayed for a request another model would get.
   - A request a `> fallback:` model served is recorded as written for the first model, and
@@ -480,12 +499,12 @@ Known gaps:
     the first one then went on to change. The other one's record has the object as it took it. A
     resume stops when a later request or a recorded value shows the difference. *Not found:* one
     that only the program's result shows.
-  - `--lenient` goes back: it drops the record that does not fit and all after it, and starts the
+  - The run can go back: it drops the record that does not fit and all after it, and starts the
     program over from the ones before. So the value is right, and what had finished since runs
-    again: Python lines, requests, and calls, which count as cut ones then (`--interrupted-tools ask`
-    asks before the run goes back past a call). The stop's message names them. All of
-    more than 800 such stops of generated programs came out as an uncut run does.
-    - It is a setting for the whole resume: it also accepts a request that has changed.
+    again. It does so by itself when nothing would be done twice (model requests, tools declared
+    `read_only`). Otherwise the stop's message names what would, and the run goes back with
+    `--go-back`, or once you say yes with `--lenient` on a terminal. All of more than 800 such
+    stops of generated programs came out as an uncut run does.
     - The program starts over in the same process, so an imported Python module keeps what the lines
       before the stop did to it.
     - A run does not go back past a harness turn (Codex, Claude, ACP, A2A), or past a call that ran in

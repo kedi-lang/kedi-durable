@@ -8,16 +8,13 @@ class DurableError(RuntimeError):
 
 
 class Divergence(DurableError):
-    """The program asked for a different unit than the one recorded at this point."""
+    """The program asked for a different unit than the one recorded at this point. ``misfit``: the
+    first record that does not fit what ran again, and why. The run can drop that one and all after
+    it, and start over, if what they told may happen twice."""
 
-
-class GoesBack(Divergence):
-    """The records from ``record`` on do not fit a line that runs again: a lenient run drops them
-    and starts over, so that what they told runs again too."""
-
-    def __init__(self, message: str, record: int) -> None:
+    def __init__(self, message: str, misfit: tuple[int, str] | None = None) -> None:
         super().__init__(message)
-        self.record = record
+        self.misfit = misfit
 
 
 class UnknownOutcome(DurableError):

@@ -27,6 +27,7 @@ from .errors import DurableError, RequestFailed
 from .inventories import Inventories, run_directory
 from .naming import digest_of
 from .program import program_files
+from .sites import Versions, kedi_files
 from .seam import activate, attach, deactivate, detach, install
 from .store import Journal, RunInfo
 
@@ -111,11 +112,15 @@ def _identity(
 
 
 def _check_resume(
-    before: RunInfo, files: dict[str, str], identity: dict[str, Any], divergence: DivergenceMode
+    before: RunInfo,
+    ran: dict[str, str],
+    files: dict[str, str],
+    identity: dict[str, Any],
+    divergence: DivergenceMode,
 ) -> None:
     """A run's records answer the run it started as. A lenient resume reads them with other
-    package versions, and runs what changed in the program live. The result of a run that has
-    finished is read by any version."""
+    package versions, and goes on with a program that was edited (``ran``: its files as they were).
+    The result of a run that has finished is read by any version."""
     wrote = json.loads(before.identity)
     changed = [
         f"other {name}"
@@ -135,7 +140,7 @@ def _check_resume(
         for name, now in identity["versions"].items()
         if wrote_with.get(name) != now
     )
-    if _has_finished(before, files):
+    if before.status == "finished" and ran == files:
         return
     if moved and divergence == "strict":
         raise RunChanged(
@@ -150,18 +155,14 @@ def _check_resume(
             file=sys.stderr,
             flush=True,
         )
-    ran = json.loads(before.files)
     edited = sorted(name for name in ran.keys() | files.keys() if ran.get(name) != files.get(name))
     if edited and divergence == "strict":
         raise ProgramChanged(
-            f"{', '.join(edited)} changed since run {before.run_id!r} started. Resume it with the "
-            "program it started with, or pass --lenient (divergence='lenient') to run changed "
-            "parts live."
+            f"{', '.join(edited)} changed since run {before.run_id!r} last ran. Resume it with "
+            "the program as it was, or pass --lenient (divergence='lenient') to go on with this "
+            "one: what comes before the first statement that changed stays done, and Kedi asks "
+            "before it runs a finished step again."
         )
-
-
-def _has_finished(before: RunInfo, files: dict[str, str]) -> bool:
-    return before.status == "finished" and json.loads(before.files) == files
 
 
 def _open(
@@ -172,36 +173,43 @@ def _open(
     identity: dict[str, Any],
     interrupted_tools: InterruptedTools | None,
     divergence: DivergenceMode,
+    go_back: bool,
     lifetime: str | None,
     confirm: Callable[[str], bool] | None,
 ) -> tuple[DurableRun | None, RunInfo | None]:
     """Claim the run in the journal, with what it recorded (None: it has finished); and the run as
     it was before. A start that does not run the program changes nothing there."""
-    policy, edited = interrupted_tools or "rerun", 0
+    policy = interrupted_tools or "rerun"
     before = store.take(run_id)
+    programs, finished = {1: files}, False
     if before is not None:
         try:
-            _check_resume(before, files, identity, divergence)
+            programs = {n: json.loads(text) for n, text in store.programs(run_id).items()}
+            finished = before.status == "finished"
+            last = before.version if finished else store.last_version(run_id)
+            ran = files if last is None else programs[last]
+            _check_resume(before, ran, files, identity, divergence)
+            finished = finished and ran == files
         except DurableError:
             store.leave(run_id)
             raise
-        if _has_finished(before, files):
+        if finished:
             store.leave(run_id)
             return None, before
+    now = json.dumps(files, ensure_ascii=False)
     _, recorded = store.claim_run(
         run_id,
         program=str(path),
-        files=json.dumps(files, sort_keys=True),
+        files=now,
         identity=json.dumps(identity, sort_keys=True),
         policy=policy,
         artifact_lifetime=lifetime,
     )
+    version = next((n for n, was in programs.items() if was == files), max(programs) + 1)
+    if version not in programs:
+        store.add_program(run_id, version, now).result()
+    programs[version] = files
     if before is not None:
-        edited = before.edited
-        if json.loads(before.files) != files:
-            edited = max((unit.seq for unit in recorded.values()), default=0)
-            now = json.dumps(files, sort_keys=True)
-            store.update_files(run_id, files=now, edited=edited).result()
         if interrupted_tools is None:
             policy = cast(InterruptedTools, before.policy)
         elif policy != before.policy:
@@ -215,9 +223,12 @@ def _open(
         run_id,
         recorded,
         lambda: "",  # sites come from the trace frames Kedi hands the hook
-        edited=edited,
+        versions=Versions(
+            path.parent, {n: kedi_files(was) for n, was in programs.items()}, version
+        ),
         interrupted_tools=policy,
         divergence=divergence,
+        go_back=go_back,
         confirm=confirm,
         artifacts=Inventories(
             run_directory(store.path, run_id),
@@ -254,7 +265,13 @@ def _recorded(store: Journal, durable: DurableRun, program: Callable[[], str]) -
         detach()
         deactivate(durable)
         if status != "running":
-            store.release_run(durable.run_id, status=status, result=result, error=error)
+            store.release_run(
+                durable.run_id,
+                status=status,
+                result=result,
+                error=error,
+                version=durable.versions.now,
+            )
 
 
 def _begun(store: Journal, durable: DurableRun | None, before: RunInfo | None) -> Begun:
@@ -271,6 +288,7 @@ def run(
     journal: Journal | str | os.PathLike[str] | None = None,
     interrupted_tools: InterruptedTools | None = None,
     divergence: DivergenceMode = "strict",
+    go_back: bool = False,
     adapter: str = "pydantic",
     model: str | None = None,
     mode: str = "direct",
@@ -292,6 +310,10 @@ def run(
     run; ``artifact_expiry`` (``"24h"``, or seconds) ends each that long after it was made,
     whatever the program set. Like ``interrupted_tools``, the run records the setting, and one
     passed on a resume replaces it.
+
+    ``divergence="lenient"`` goes on with a program that was edited, and with other versions of the
+    packages. Finished steps that come after a change run again, once ``confirm`` (or whoever sits at
+    the terminal) says yes to the question that names them. ``go_back`` says so beforehand.
 
     ``forms`` are the forms the program's groups run in (``kedi --forms``). ``started`` is called
     once, before the program runs, with what the journal has of the run.
@@ -331,6 +353,7 @@ def run(
                 identity,
                 interrupted_tools,
                 divergence,
+                go_back,
                 lifetime,
                 confirm,
             )

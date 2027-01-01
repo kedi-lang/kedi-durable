@@ -81,7 +81,7 @@ def test_an_imported_module_is_checked_and_is_part_of_the_program(tmp_path: Path
     first = run(program, run_id="r", journal=tmp_path / "j.sqlite")
     assert first.result == "done"
     (tmp_path / "inner.kedi").write_text("@ask(x: str) -> str:\n  = <x>!\n> export:\n  ask\n")
-    with pytest.raises(ProgramChanged, match="^inner.kedi changed since run 'r' started"):
+    with pytest.raises(ProgramChanged, match="^inner.kedi changed since run 'r' last ran"):
         run(program, run_id="r", journal=tmp_path / "j.sqlite")
     (tmp_path / "inner.kedi").write_text(
         "@ask(x: str) -> str:\n  [s: Stream[str]] << Tell <x>\n  = <s>\n> export:\n  ask\n"
@@ -124,7 +124,7 @@ def test_a_python_module_that_is_not_installed_is_part_of_the_program(
     assert run(program, run_id="r", journal=tmp_path / "j.sqlite").result == "ab"
     (tmp_path / "lib/pack/names.py").write_text("NAME = 'c'\n")
     (tmp_path / "lib/unused.py").write_text("X = 1\n")
-    with pytest.raises(ProgramChanged, match="^lib/pack/names.py changed since run 'r' started"):
+    with pytest.raises(ProgramChanged, match="^lib/pack/names.py changed since run 'r' last ran"):
         run(program, run_id="r", journal=tmp_path / "j.sqlite")
 
 

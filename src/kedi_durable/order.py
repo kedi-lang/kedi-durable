@@ -34,7 +34,7 @@ import asyncio
 import sys
 import threading
 from bisect import bisect_left
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field
 from math import inf
@@ -61,15 +61,11 @@ class _Waiter:
 
 
 class Order:
-    """``place``: where a unit ended in the order (None: it did not). ``edited``: the last record
-    of the program as it was before an edit. What was recorded until then can have no place in the
-    program now, so nothing waits for it."""
+    """``place``: where a unit ended in the order. None: it did not, or the program has its statement
+    no more, so nothing waits for it."""
 
     def __init__(
-        self,
-        recorded: Mapping[str, RecordedUnit],
-        place: Callable[[str], int | None],
-        edited: int = 0,
+        self, recorded: Mapping[str, RecordedUnit], place: Callable[[str], int | None]
     ) -> None:
         self._recorded = recorded
         self._lock = threading.Lock()
@@ -94,8 +90,8 @@ class Order:
                 self._began[outer] = min(first, self._began.get(outer, first))
             if at is None:
                 continue
-            self._places[key] = at if unit.seq > edited else 0
-            if unit.kind != "python" or unit.seq <= edited or scope is None:
+            self._places[key] = at
+            if unit.kind != "python" or scope is None:
                 continue
             self._due.add(key)
             self._scopes.setdefault(scope, []).append(key)
@@ -148,9 +144,10 @@ class Order:
         turn = self._recorded.get(outer)
         if not outer.startswith("turn:") or (turn is not None and turn.status == "done"):
             return False
-        return self._over(one) <= self.began(two) or self._over(two) <= self.began(one)
+        return self.over(one) <= self.began(two) or self.over(two) <= self.began(one)
 
-    def _over(self, key: str) -> float:
+    def over(self, key: str) -> float:
+        """Where the unit ended. One that did not ends after all others."""
         record = self._recorded.get(key)
         return inf if record is None or record.status == "started" else record.seq
 
@@ -215,10 +212,14 @@ class Order:
                 self._here.discard(key)
                 self._drop([key, *self._inside.pop(key, ())])
 
-    def drop(self, keys: Iterable[str]) -> None:
-        """These units are no part of the run any more."""
+    def drop(self, keys: Collection[str]) -> None:
+        """The records of these units are no part of the run any more: one that waits for its turn
+        goes on where all the others left the program."""
         if self._due:
             with self._lock:
+                for waiter in self._waiting:
+                    if waiter.key in keys:
+                        waiter.until = inf
                 self._drop(keys)
 
     def stop(self) -> None:

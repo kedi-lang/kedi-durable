@@ -26,6 +26,7 @@ import socket
 import sqlite3
 import threading
 import time
+import zlib
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from contextlib import closing, suppress
@@ -35,13 +36,13 @@ from typing import Any
 
 from . import locks
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 _SCHEMA = """
 CREATE TABLE runs (
     run_id TEXT PRIMARY KEY,
     program TEXT NOT NULL,
-    files TEXT NOT NULL,
+    version INTEGER NOT NULL,
     identity TEXT NOT NULL,
     policy TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -51,8 +52,13 @@ CREATE TABLE runs (
     owner_host TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
-    artifact_lifetime TEXT,
-    edited INTEGER NOT NULL DEFAULT 0
+    artifact_lifetime TEXT
+);
+CREATE TABLE programs (
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    version INTEGER NOT NULL,
+    files BLOB NOT NULL,
+    PRIMARY KEY (run_id, version)
 );
 CREATE TABLE units (
     run_id TEXT NOT NULL REFERENCES runs(run_id),
@@ -66,6 +72,9 @@ CREATE TABLE units (
     updated_at REAL NOT NULL,
     prelude BLOB,
     began INTEGER,
+    version INTEGER NOT NULL,
+    risk TEXT,
+    reads BLOB,
     PRIMARY KEY (run_id, key)
 );
 CREATE TABLE inventories (
@@ -76,7 +85,10 @@ CREATE TABLE inventories (
     PRIMARY KEY (run_id, seq, session)
 );
 """
-"""``inventories`` holds what an artifact inventory became by a finished unit, written with that
+"""``programs`` holds the program as it was when a step was recorded: its files with their text. A
+program that is edited while a run is open has another version after that.
+
+``inventories`` holds what an artifact inventory became by a finished unit, written with that
 unit's record (its ``seq``): its records, and the history events since its previous row."""
 
 
@@ -104,13 +116,16 @@ class RecordedUnit:
     seq: int = 0  # the order of the records of a run: a unit is recorded after its inputs
     prelude: bytes | None = None  # what it did to the preludes' values (prelude.Preludes)
     began: int | None = None  # the ``seq`` of the record of its start, if it had one
+    version: int = 1  # of the program that made it
+    risk: str | None = None  # a tool's declared risk, when Kedi passes it
+    reads: bytes | None = None  # what the values that it names held (reads.Reads)
 
 
 @dataclass(frozen=True)
 class RunInfo:
     run_id: str
     program: str
-    files: str  # JSON: the files the program is made of, each with its digest
+    version: int  # of the program that it finished with, or started as
     identity: str  # JSON: the adapter, model, mode, arguments and package versions it started with
     policy: str
     status: str  # "running", "finished", "failed" or "interrupted"
@@ -121,7 +136,6 @@ class RunInfo:
     created_at: float
     updated_at: float
     artifact_lifetime: str | None = None  # "keep", seconds, or None: the durable default
-    edited: int = 0  # the last record of the program as it was before its files changed
 
 
 def owner_only(path: Path, mode: int) -> None:
@@ -345,7 +359,8 @@ class Journal:
         policy: str,
         artifact_lifetime: str | None = None,
     ) -> tuple[RunInfo | None, dict[str, RecordedUnit]]:
-        """Note that ``run_id`` runs in this process, and load what it recorded.
+        """Note that ``run_id`` runs in this process, and load what it recorded. ``files``: those
+        of the program that a new run starts as, each with its text (JSON).
 
         Returns the run as it was before this call (None for a new run) and its recorded units.
         Raises :class:`RunInUse` when the run goes on somewhere else.
@@ -358,21 +373,10 @@ class Journal:
             before = RunInfo(*row) if row else None
             if before is None:
                 db.execute(
-                    "INSERT INTO runs VALUES "
-                    "(?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?, ?, 0)",
-                    (
-                        run_id,
-                        program,
-                        files,
-                        identity,
-                        policy,
-                        pid,
-                        host,
-                        now,
-                        now,
-                        artifact_lifetime,
-                    ),
+                    "INSERT INTO runs VALUES (?, ?, 1, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?, ?)",
+                    (run_id, program, identity, policy, pid, host, now, now, artifact_lifetime),
                 )
+                _add_program(db, run_id, 1, files)
             else:
                 db.execute(
                     "UPDATE runs SET status = 'running', owner_pid = ?, owner_host = ?, "
@@ -406,9 +410,15 @@ class Journal:
         return "stopped"
 
     def release_run(
-        self, run_id: str, *, status: str, result: str | None = None, error: str | None = None
+        self,
+        run_id: str,
+        *,
+        status: str,
+        result: str | None = None,
+        error: str | None = None,
+        version: int = 1,
     ) -> None:
-        """Record how the run ended and give up ownership."""
+        """Record how the run ended and give up ownership. ``version``: of the program."""
         now = time.time()
 
         def op(db: sqlite3.Connection) -> None:
@@ -417,6 +427,8 @@ class Journal:
                 "owner_host = NULL, updated_at = ? WHERE run_id = ?",
                 (status, result, error, now, run_id),
             )
+            if status == "finished":
+                db.execute("UPDATE runs SET version = ? WHERE run_id = ?", (version, run_id))
 
         self.submit(op).result()
         if run_id in self._held:
@@ -430,6 +442,7 @@ class Journal:
         def op(db: sqlite3.Connection) -> int:
             steps = db.execute("DELETE FROM units WHERE run_id = ?", (run_id,)).rowcount
             db.execute("DELETE FROM inventories WHERE run_id = ?", (run_id,))
+            db.execute("DELETE FROM programs WHERE run_id = ?", (run_id,))
             db.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
             return steps
 
@@ -441,12 +454,34 @@ class Journal:
             db.execute("VACUUM")
         return steps
 
-    def update_files(self, run_id: str, *, files: str, edited: int) -> Future[None]:
+    def programs(self, run_id: str) -> dict[int, str]:
+        """The versions of the run's program: the files of each, with their text (JSON)."""
+
+        def op(db: sqlite3.Connection) -> dict[int, str]:
+            rows = db.execute(
+                "SELECT version, files FROM programs WHERE run_id = ? ORDER BY version", (run_id,)
+            )
+            return {version: zlib.decompress(files).decode() for version, files in rows}
+
+        return self.submit(op).result()
+
+    def last_version(self, run_id: str) -> int | None:
+        """Which version of the program made the run's last record (None: it has none)."""
+        last = "SELECT version FROM units WHERE run_id = ? ORDER BY seq DESC LIMIT 1"
+        row = self.submit(lambda db: db.execute(last, (run_id,)).fetchone()).result()
+        return None if row is None else row[0]
+
+    def add_program(self, run_id: str, version: int, files: str) -> Future[None]:
+        """The run goes on with another version of its program. Those that made none of its records
+        are of no use any more."""
+
         def op(db: sqlite3.Connection) -> None:
             db.execute(
-                "UPDATE runs SET files = ?, edited = ?, updated_at = ? WHERE run_id = ?",
-                (files, edited, time.time(), run_id),
+                "DELETE FROM programs WHERE run_id = ? AND version NOT IN "
+                "(SELECT version FROM units WHERE run_id = ?)",
+                (run_id, run_id),
             )
+            _add_program(db, run_id, version, files)
 
         return self.submit(op)
 
@@ -498,7 +533,7 @@ class Journal:
         def op(db: sqlite3.Connection) -> None:
             _delete(db, run_id, forget)
             db.execute(
-                "INSERT OR REPLACE INTO units VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                f"INSERT OR REPLACE INTO units VALUES ({', '.join('?' * 14)})",
                 (
                     run_id,
                     key,
@@ -511,6 +546,9 @@ class Journal:
                     now,
                     unit.prelude,
                     unit.began,
+                    unit.version,
+                    unit.risk,
+                    unit.reads,
                 ),
             )
             db.executemany(
@@ -533,27 +571,26 @@ class Journal:
 
         return self.submit(op).result()
 
-    def go_back(self, run_id: str, record: int) -> Future[None]:
-        """Drop the run's records from ``record`` on. A tool call among them started, and has no
-        outcome any more: the policy for such calls and its approval decide about it."""
+    def go_back(self, run_id: str, record: int, also: Sequence[str] = ()) -> Future[None]:
+        """Drop what the run finished from ``record`` on, and the units ``also``. What was cut stays:
+        nobody knows what it did, and the policy for such units decides about it."""
 
         def op(db: sqlite3.Connection) -> None:
             since = "WHERE run_id = ? AND seq >= ?"
-            db.execute(
-                "UPDATE units SET status = 'started', payload = NULL, prelude = NULL, seq = began "
-                f"{since} AND kind = 'tool' AND status != 'started'",
-                (run_id, record),
-            )
             db.execute(f"DELETE FROM units {since} AND status != 'started'", (run_id, record))
             db.execute(f"DELETE FROM inventories {since}", (run_id, record))
-            db.execute(
-                "UPDATE runs SET edited = min(edited, ?) WHERE run_id = ?", (record - 1, run_id)
-            )
+            _delete(db, run_id, also)
 
         return self.submit(op)
 
     def delete_units(self, run_id: str, keys: Sequence[str]) -> Future[None]:
         return self.submit(lambda db: _delete(db, run_id, keys))
+
+
+def _add_program(db: sqlite3.Connection, run_id: str, version: int, files: str) -> None:
+    db.execute(
+        "INSERT INTO programs VALUES (?, ?, ?)", (run_id, version, zlib.compress(files.encode()))
+    )
 
 
 def _delete(db: sqlite3.Connection, run_id: str, keys: Sequence[str]) -> None:
@@ -566,8 +603,8 @@ def _units(db: sqlite3.Connection, run_id: str) -> dict[str, RecordedUnit]:
     return {
         key: RecordedUnit(*unit)
         for key, *unit in db.execute(
-            "SELECT key, kind, status, digest, payload, label, seq, prelude, began FROM units "
-            "WHERE run_id = ? ORDER BY seq",
+            "SELECT key, kind, status, digest, payload, label, seq, prelude, began, version, risk, "
+            "reads FROM units WHERE run_id = ? ORDER BY seq",
             (run_id,),
         )
     }

@@ -35,7 +35,7 @@ def run_cli(
     """Run or continue ``source``; its result. ``typed`` is what follows ``kedi`` in the command,
     ``options`` are :func:`kedi_durable.run`'s."""
     name = run_id or _new_run_id(source)
-    again = shlex.join(["kedi", *(typed if run_id else _with_run_id(typed, name))])
+    again = shlex.join(["kedi", *_to_continue(typed, None if run_id else name)])
     running = finished = False
 
     def started(begun: Begun) -> None:
@@ -90,11 +90,16 @@ def _new_run_id(source: str) -> str:
     return f"{Path(source).stem}-{now:%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
 
 
-def _with_run_id(typed: Sequence[str], run_id: str) -> list[str]:
-    """The command as typed, with the run's id where Kedi reads its options: what follows a ``--``
-    is the program's."""
-    at = list(typed).index("--durable") + 1
-    return [*typed[:at], "--run-id", run_id, *typed[at:]]
+def _to_continue(typed: Sequence[str], run_id: str | None) -> list[str]:
+    """The command as typed, for the next start: with the run's id, if none was typed, where Kedi
+    reads its options (what follows a ``--`` is the program's), and without ``--go-back``, which was
+    said of this start."""
+    ends = typed.index("--") if "--" in typed else len(typed)
+    options = [each for each in typed[:ends] if each != "--go-back"]
+    if run_id is not None:
+        at = options.index("--durable") + 1
+        options[at:at] = ["--run-id", run_id]
+    return [*options, *typed[ends:]]
 
 
 @click.command("kedi durable")

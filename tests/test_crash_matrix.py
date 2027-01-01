@@ -102,7 +102,7 @@ def test_a_lenient_resume_runs_only_the_changed_requests_live(
     harness: Harness, adapter: str
 ) -> None:
     harness.run(adapter, "base")
-    edited = harness.run(adapter, "edit", PHASE="edited", DIVERGENCE="lenient")
+    edited = harness.run(adapter, "edit", PHASE="edited", DIVERGENCE="lenient", GO_BACK="1")
     assert edited.outcome.get("result") == RESULT, edited.outcome
     # "Say hi" is unchanged and replays; the Izmir question and what follows it run live.
     assert harness.requests("edited") == ["tool_call", "final"]
@@ -110,15 +110,31 @@ def test_a_lenient_resume_runs_only_the_changed_requests_live(
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
-def test_a_line_inserted_above_shifts_every_later_unit(harness: Harness, adapter: str) -> None:
-    """Units are keyed by source offsets. Strict mode stops at the changed program; lenient mode
-    runs every unit below the insertion live (documented)."""
+def test_a_comment_above_the_finished_steps_leaves_them_as_they_are(
+    harness: Harness, adapter: str
+) -> None:
+    """A step is named by the text of its statement, not by its place in the file."""
     harness.run(adapter, "base")
     strict = harness.run(adapter, "shifted", PHASE="strict")
     assert "ProgramChanged" in strict.outcome.get("error", "")
     lenient = harness.run(adapter, "shifted", PHASE="lenient", DIVERGENCE="lenient")
-    assert lenient.outcome.get("result") == RESULT
-    assert harness.requests("lenient") == ["hi", "tool_call", "final"]
+    assert lenient.outcome.get("result") == RESULT, lenient.outcome
+    assert harness.requests("lenient") == [] and len(harness.effects()) == 1
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_a_step_above_the_finished_ones_runs_them_again_once_somebody_says_so(
+    harness: Harness, adapter: str
+) -> None:
+    """They know nothing of what it did."""
+    harness.run(adapter, "base")
+    asked = harness.run(adapter, "inserted", PHASE="asked", DIVERGENCE="lenient")
+    assert "--go-back" in asked.outcome.get("error", ""), asked.outcome
+    assert harness.requests("asked") == [] and len(harness.effects()) == 1
+    agreed = harness.run(adapter, "inserted", PHASE="agreed", DIVERGENCE="lenient", GO_BACK="1")
+    assert agreed.outcome.get("result") == RESULT, agreed.outcome
+    assert harness.requests("agreed") == ["hi", "tool_call", "final"]
+    assert len(harness.effects()) == 2
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)

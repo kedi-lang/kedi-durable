@@ -183,7 +183,7 @@ def starts(program: Path, journal: Path, **more: str) -> subprocess.CompletedPro
 @pytest.mark.parametrize("line", LINES)
 def test_the_run_is_cut_in_one_of_them(line: str, who: str, tmp_path: Path) -> None:
     """It goes on as the run would have, or stops: what the lines did is nowhere twice, and never
-    lost. A lenient run goes back to before the records that do not fit, and is right then."""
+    lost. One that may goes back to before the records that do not fit, and is right then."""
     program, journal = write(tmp_path, line, "the program"), tmp_path / "journal.sqlite"
     whole = starts(program, tmp_path / "whole.sqlite").stdout
     assert whole.startswith("fig / ")
@@ -191,7 +191,7 @@ def test_the_run_is_cut_in_one_of_them(line: str, who: str, tmp_path: Path) -> N
     again, third = starts(program, journal), starts(program, journal)
     if again.returncode:
         assert "Divergence" in again.stderr and third.returncode, again.stderr[-2000:]
-        back = starts(program, journal, DIVERGENCE="lenient")
+        back = starts(program, journal, GO_BACK="1")
         assert "Going back to before that" in back.stderr, back.stderr[-2000:]
         assert [back.stdout, starts(program, journal).stdout] == [whole, whole]
     else:

@@ -422,7 +422,7 @@ def _request_digest(request: Any) -> str:
 
 
 def _site(run: DurableRun, frames: Any) -> str:
-    site = call_path(frames)
+    site = call_path(frames, run.versions.name)
     if not site:
         raise run.stop(
             DurableError(
@@ -1298,6 +1298,7 @@ class DurableHook:
             effectful=True,
             light=True,
         )
+        unit.caught = python.caught
         statement = bindings.statement_of(python)
         if statement is not None:
             unit.ended = statement.ended

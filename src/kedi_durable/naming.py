@@ -1,8 +1,9 @@
 """How a durable run names its units, and the canonical form its digests are taken over.
 
 A unit's key comes from Kedi's call path: the trace frames of the Kedi statement that made the
-request, with their source offsets. Two sites that send byte-identical requests still get
-different keys, and a resumed run finds each recorded unit however the units are ordered.
+request, with the names of the statements (:mod:`kedi_durable.sites`). Two sites that send
+byte-identical requests still get different keys, and a resumed run finds each recorded unit however
+the units are ordered.
 
 The digest of a unit is a hash of its request in canonical form. A resumed unit whose digest
 differs from the recorded one is a different request, and in strict mode that stops the run.
@@ -15,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 # Pydantic AI 2.81 message schema: fields that change between two sends of the same request.
@@ -64,14 +65,14 @@ def canonical_langchain_messages(messages: Iterable[dict[str, Any]]) -> list[dic
     return out
 
 
-def call_path(frames: Iterable[Any]) -> str:
-    """Kedi's call path from its trace frames: kind, procedure, label and source offset."""
+def call_path(frames: Iterable[Any], name: Callable[[Any], str]) -> str:
+    """Kedi's call path from its trace frames: kind, procedure, label, and what ``name`` calls the
+    place of the statement (its span, or None)."""
     parts = []
     for frame in frames:
-        span = getattr(frame, "span", None)
-        offset = span.start_byte if span is not None else ""
         procedure = getattr(frame, "procedure_name", None) or ""
-        parts.append(f"{frame.kind}:{procedure}:{frame.label}@{offset}")
+        place = name(getattr(frame, "span", None))
+        parts.append(f"{frame.kind}:{procedure}:{frame.label}@{place}")
     return ">".join(parts)
 
 

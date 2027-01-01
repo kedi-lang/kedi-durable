@@ -135,6 +135,20 @@ def test_a_run_is_continued_as_it_was_started(folder: Path) -> None:
     assert kedi(folder, *run, "--lenient").returncode == 0
 
 
+def test_finished_steps_run_again_once_the_command_says_so(folder: Path) -> None:
+    run = ["steps.kedi", "--durable", "--run-id", "r1", "--lenient"]
+    assert kedi(folder, *run, BROKEN="1").returncode == 1
+    program = folder / "steps.kedi"
+    program.write_text(STEPS.replace("[str(args.city)]", "['x']"))
+    asked = kedi(folder, *run)
+    assert asked.returncode == 1 and "add --go-back" in asked.stderr, asked.stderr
+    assert "Python at line 15 (seen.append(str(os.getpid())))" in asked.stderr
+    agreed = kedi(folder, *run, "--go-back", BROKEN="1")
+    assert agreed.returncode == 1 and "no network" in agreed.stderr
+    assert typed_again(agreed.stderr) == run  # it was said of that start
+    assert kedi(folder, *run).stdout == "x\n"
+
+
 def test_kedi_durable_says_what_it_cannot_show(folder: Path) -> None:
     missing = kedi(folder, "durable", "--list")
     assert missing.returncode == 1 and "There is no journal at" in missing.stderr

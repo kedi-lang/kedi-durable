@@ -6,7 +6,7 @@ Environment:
 - PHASE: a label written into every event.
 - CRASH: none | tool_before_effect | tool_after_effect | after_tool_checkpoint | between_calls |
   parallel_same_y | loop_second | second_tool | python_block | after_a.
-- POLICY: rerun | ask. DIVERGENCE: strict | lenient.
+- POLICY: rerun | ask. DIVERGENCE: strict | lenient. GO_BACK: finished steps may run again.
 - AT: which of the hook events the crash ``after_hook`` comes after (the first).
 - FAIL_PRIMARY: a reply kind (``hi``) the scripted model always fails with a 503.
 - PROGRAM: the program's text, for a variant that names none of SOURCES, and MODULES: the
@@ -346,6 +346,11 @@ SOURCES = {
         "[a] << Say hi\n[w: Weather] << Weather in Izmir?\n= <a> / <`w.summary`> / <`w.temp`>\n"
     ),
     "shifted": (
+        TOOLS + "~Weather(summary: str, temp: int)\n# The weather, and a greeting.\n\n"
+        "> history: enabled\n> use: lookup\n"
+        "[a] << Say hi\n[w: Weather] << Weather in Ankara?\n= <a> / <`w.summary`> / <`w.temp`>\n"
+    ),
+    "inserted": (
         TOOLS + "~Weather(summary: str, temp: int)\n> history: enabled\n> use: lookup\n"
         "[z] = `'unused'`\n"
         "[a] << Say hi\n[w: Weather] << Weather in Ankara?\n= <a> / <`w.summary`> / <`w.temp`>\n"
@@ -1539,6 +1544,7 @@ def main() -> None:
             journal=STATE / "journal.sqlite",
             interrupted_tools=os.environ.get("POLICY") or None,  # type: ignore[arg-type]
             divergence=os.environ.get("DIVERGENCE", "strict"),  # type: ignore[arg-type]
+            go_back=bool(os.environ.get("GO_BACK")),
             # A harness is selected in the program, unless DEFAULT makes it the run's own.
             adapter=os.environ.get("DEFAULT")
             or (ADAPTER if ADAPTER == "langchain" else "pydantic"),
@@ -1557,7 +1563,7 @@ def main() -> None:
             rerun_interrupted=result.counts.rerun_interrupted,
         )
     except BaseException as error:  # noqa: BLE001 - reported to the test
-        outcome["error"] = f"{type(error).__name__}: {' '.join(str(error).split())[-300:]}"
+        outcome["error"] = f"{type(error).__name__}: {' '.join(str(error).split())[-700:]}"
         if os.environ.get("TRACE"):
             traceback.print_exc()
     print("OUTCOME " + json.dumps(outcome), flush=True)

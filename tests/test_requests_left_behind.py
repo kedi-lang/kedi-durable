@@ -95,27 +95,44 @@ def test_a_run_that_ends_for_one_shows_the_error_a_plain_run_does(
     assert (info.status, info.error) == ("failed", f"KediExecutionError: {plain.value}")
 
 
-HANDLED = {
-    "line": "@ask(x: str) -> str:\n  [f] << Name a fruit for <x>\n  = <f>\n[r: str] = ```\ntry:\n"
-    "    return ask('1')\nexcept Exception as error:\n    return 'unknown'\n```\n"
-    "[b] << Name a fruit for Oslo\n= <r> / <b>\n",
-    "tool": "@note(x: str) -> str:\n  [f] << Name a fruit for <x>\n  = <f>\n" + CALLS,
-}
-
-
-@pytest.mark.parametrize("shape", HANDLED)
-def test_a_failure_the_program_handles_ends_the_run_too(
-    shape: str, tmp_path: Path, model: Script
+def test_a_failure_that_the_tool_of_a_call_left_behind_ends_the_run_too(
+    tmp_path: Path, model: Script
 ) -> None:
     """A plain run goes on, to fail for it at its end. This one ends where the next start can make
-    the request again: a record of the line, or the tool, would keep the failure for good."""
-    program = tmp_path / f"{shape}.kedi"
-    program.write_text(HANDLED[shape])
+    the request again: a record of the tool would keep the failure for good."""
+    program = tmp_path / "tool.kedi"
+    program.write_text("@note(x: str) -> str:\n  [f] << Name a fruit for <x>\n  = <f>\n" + CALLS)
     run = durable(program, tmp_path, model)
     with pytest.raises(KediExecutionError, match="in raw invoke f\n"):
         run(None, "Name a fruit for 1")
     assert run("handled", "Name a fruit for 1") == "cut"
     assert run("handled") == "fig / fig"
+
+
+CATCHES = """\
+@ask(x: str) -> str:
+  [f] << Name a fruit for <x>
+  = <f>
+[r: str] = ```
+try:
+    return ask('1')
+except Exception as error:
+    return 'unknown'
+```
+[b] << Name a fruit for Oslo
+= <r> / <b>
+"""
+
+
+def test_a_failure_that_the_program_catches_is_none_of_the_run(
+    tmp_path: Path, model: Script
+) -> None:
+    program = tmp_path / "line.kedi"
+    program.write_text(CATCHES)
+    run = durable(program, tmp_path, model)
+    for name in (None, "caught"):
+        assert run(name, "Name a fruit for 1") == "unknown / fig"
+    assert run("caught") == "unknown / fig" and model.asked == 0  # what the line made of it stays
 
 
 def test_a_request_that_needs_the_answer_it_is_a_part_of_stops_the_run(

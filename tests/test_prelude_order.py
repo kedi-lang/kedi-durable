@@ -94,7 +94,7 @@ def test_a_change_that_would_be_made_twice_stops_the_run(harness: Harness, adapt
         stopped = harness.run(adapter, "tools", PROGRAM=source, PHASE="resume")
         error = stopped.outcome.get("error", "")
         assert "Divergence" in error and "'LOG'" in error and "twice" in error, stopped.outcome
-    goes_on = harness.run(adapter, "tools", PROGRAM=source, PHASE="resume", DIVERGENCE="lenient")
+    goes_on = harness.run(adapter, "tools", PROGRAM=source, PHASE="resume", GO_BACK="1")
     assert "Going back" in goes_on.stderr and "'LOG'" in goes_on.stderr
     assert shown(goes_on, "resume") == ["b", "a"]
 
@@ -209,7 +209,7 @@ def test_an_answer_given_again_takes_back_what_another_call_recorded(
     stopped = harness.run(adapter, "tools", PROGRAM=source, PHASE="resume")
     error = stopped.outcome.get("error", "")
     assert "Divergence" in error and "no part of the run any more" in error, stopped.outcome
-    goes_on = harness.run(adapter, "tools", PROGRAM=source, PHASE="resume", DIVERGENCE="lenient")
+    goes_on = harness.run(adapter, "tools", PROGRAM=source, PHASE="resume", GO_BACK="1")
     assert "no part of the run any more" in goes_on.stderr
     assert sorted(shown(goes_on, "resume")) == ["a", "resume a", "resume b"]  # type: ignore[call-overload]
 

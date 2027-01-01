@@ -102,9 +102,10 @@ class Frame:
     procedure_name: str | None = None
 
 
-def test_call_path_names_kind_procedure_label_and_offset() -> None:
+def test_call_path_names_kind_procedure_label_and_statement() -> None:
     frames = [Frame("procedure", "main", None), Frame("invoke", "raw invoke x", Span(42), "main")]
-    assert call_path(frames) == "procedure::main@>invoke:main:raw invoke x@42"
+    path = call_path(frames, lambda span: f"at-{span.start_byte}" if span else "")
+    assert path == "procedure::main@>invoke:main:raw invoke x@at-42"
 
 
 def test_a_unit_is_found_inside_every_unit_around_it() -> None:

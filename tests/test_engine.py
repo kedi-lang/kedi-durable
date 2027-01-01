@@ -343,65 +343,76 @@ def does_not_fit(run: DurableRun, key: str) -> None:
         run._conflict("a value would have it twice", run.recorded[key].seq)
 
 
-def test_a_lenient_run_goes_back_to_before_what_does_not_fit(
-    journal: Journal, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("says", [{"go_back": True}, {"confirm": lambda question: True}])
+def test_a_run_goes_back_to_before_what_does_not_fit(
+    journal: Journal, capsys: pytest.CaptureFixture[str], says: dict[str, Any]
 ) -> None:
     three_steps(journal)
-    units_before = journal.units("r")
-    run = make_run(journal, divergence="lenient")
+    run = make_run(journal, divergence="lenient", **says)
     does_not_fit(run, "tool:s:pay")
-    journal.update_files("r", files="{}", edited=4)
     assert run.goes_back()
-    # What is recorded from now on is not from before the program's files changed.
-    before, _ = journal.claim_run("r", program="p", files="{}", identity="{}", policy="rerun")
-    assert before is not None and before.edited == units_before["tool:s:pay"].seq - 1
     said = capsys.readouterr().err
-    assert "Going back to before that: 2 finished steps run again (tool pay() among them)" in said
-    units = journal.units("r")
-    # The call that had ended is one that started, and the policy for those decides about it.
-    assert {key: unit.status for key, unit in units.items()} == {
+    assert "before that does again: tool pay(); 1 model request" in said, said
+    # A call that was cut stays: nobody knows what it did.
+    assert {key: unit.status for key, unit in journal.units("r").items()} == {
         "model:a#0": "done",
         "tool:s:cut": "started",
-        "tool:s:pay": "started",
     }
-    assert (
-        units["tool:s:pay"].seq == units["tool:s:pay"].began and units["tool:s:pay"].payload is None
-    )
 
 
-@pytest.mark.parametrize("agrees", [True, False])
-def test_a_run_that_asks_about_cut_calls_asks_before_it_goes_back(
-    journal: Journal, agrees: bool
+@pytest.mark.parametrize("divergence", ["strict", "lenient"])
+@pytest.mark.parametrize("says", [{}, {"confirm": lambda question: False}])
+def test_a_run_that_nobody_lets_repeat_a_call_stops(
+    journal: Journal, says: dict[str, Any], divergence: Any
 ) -> None:
     three_steps(journal)
-    asked: list[str] = []
-    run = make_run(
-        journal,
-        divergence="lenient",
-        interrupted_tools="ask",
-        confirm=lambda question: asked.append(question) or agrees,
-    )
+    run = make_run(journal, divergence=divergence, **says)
     does_not_fit(run, "tool:s:pay")
-    assert run.goes_back() is agrees
-    assert len(asked) == 1 and asked[0].endswith("(tool pay() among them); go back?")
-    assert len(journal.units("r")) == (3 if agrees else 4)
+    assert not run.goes_back()
+    assert "had finished since: tool pay(); 1 model request. Look at" in str(run.stopped)
+    assert "--go-back" in str(run.stopped)
+    assert len(journal.units("r")) == 4
+
+
+def test_what_does_no_harm_runs_again_without_a_question(journal: Journal) -> None:
+    run = make_run(journal)
+    run.run(run.name("model", "d1", "a request", site="a"), lambda: "one")
+    reads = run.name("tool", "d2", "tool look()", call_id="look", risk="read_only")
+    run.run(reads, lambda: b"seen")
+    run.ended()
+    resumed = make_run(journal, confirm=lambda question: pytest.fail(question))
+    does_not_fit(resumed, "model:a#0")
+    assert resumed.goes_back()
+    assert journal.units("r") == {}
+
+
+def test_a_call_that_runs_again_is_approved_again(journal: Journal) -> None:
+    """Its approval came before what does not fit."""
+    run = make_run(journal)
+    call = run.name("tool", "d1", "tool pay()", call_id="pay")
+    asked = run.name("approval", "d1", "approval of tool pay()", site="s:pay", about=call.key)
+    run.run(asked, lambda: b"yes")
+    run.run(run.name("python", "d2", "a line", site="b"), lambda: b"")
+    run.run(call, lambda: b"paid")
+    assert list(journal.units("r")) == ["approval:s:pay#0", "python:b#0", "tool:s:pay"]
+    resumed = make_run(journal, go_back=True)
+    does_not_fit(resumed, "python:b#0")
+    assert resumed.goes_back()
+    assert journal.units("r") == {}
 
 
 def test_a_run_does_not_go_back_where_that_would_not_help(
     journal: Journal, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     three_steps(journal)
-    strict = make_run(journal)
-    does_not_fit(strict, "tool:s:pay")
-    assert "With --lenient the run goes back" in str(strict.stopped) and not strict.goes_back()
     # A line that never ends would do its work beside its next run.
     monkeypatch.setattr(engine, "LAST_LINES", 0.01)
-    run = make_run(journal, divergence="lenient")
+    run = make_run(journal, go_back=True)
     run._starts(run.name("tool", "d2", "tool cut()", call_id="cut"))
     does_not_fit(run, "tool:s:pay")
     assert not run.goes_back()
     # What this attempt recorded is in nothing's way.
-    run = make_run(journal, divergence="lenient")
+    run = make_run(journal, go_back=True)
     run.run(run.name("model", "d9", "a request", site="z"), lambda: "new")
     does_not_fit(run, "model:z#0")
     assert not run.goes_back()

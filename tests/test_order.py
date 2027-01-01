@@ -36,9 +36,11 @@ def journal(*records: str) -> dict[str, RecordedUnit]:
     return units
 
 
-def order_of(units: dict[str, RecordedUnit], edited: int = 0) -> Order:
-    ended = {key: unit.seq for key, unit in units.items() if unit.status != "started"}
-    return Order(units, ended.get, edited)
+def order_of(units: dict[str, RecordedUnit], gone: tuple[str, ...] = ()) -> Order:
+    ended = {
+        key: unit.seq for key, unit in units.items() if unit.status != "started" and key not in gone
+    }
+    return Order(units, ended.get)
 
 
 def unit(key: str, *, procedure: bool = False, about: str | None = None) -> Any:
@@ -302,13 +304,11 @@ def test_units_that_are_no_part_of_the_run_any_more_hold_nothing_up(leave: Any) 
     assert later.came()
 
 
-def test_what_ended_before_an_edit_of_the_program_is_not_waited_for() -> None:
-    order = order_of(recorded("python:a", "python:b", "python:c", "python:d"), edited=2)
-    assert not order.comes(unit("python:b"))  # it may have its old place in the program, or none
-    assert not order.comes(unit("python:c"))
-    last = Flow(order, "python:d")
+def test_a_line_that_the_program_has_no_more_is_not_waited_for() -> None:
+    order = order_of(recorded("python:a", "python:gone", "python:b"), gone=("python:gone",))
+    last = Flow(order, "python:b")
     assert not last.came()
-    order.ended("python:c")
+    order.ended("python:a")
     assert last.came()
 
 

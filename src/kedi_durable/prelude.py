@@ -141,7 +141,8 @@ class Preludes:
     binding holds, when that is no value here any more. ``asked_again``: whether a
     finished approval is asked again when the run comes to it. ``conflict`` is told of a value
     that the records and this attempt cannot both be right about: it raises to stop the run, or
-    returns for a run that goes on with the value as it is.
+    returns for a run that goes on with the value as it is. ``gone``: the units whose statements the
+    program has no more: no value gets the state that one of them left it in.
 
     The engine takes a unit's place in the order of the records while it holds :attr:`lock`.
     """
@@ -153,6 +154,7 @@ class Preludes:
         *,
         asked_again: Callable[[str], bool],
         conflict: Callable[[str, int | None], NoReturn],
+        gone: Set[str] = frozenset(),
     ) -> None:
         self.lock = threading.RLock()
         self._recorded = recorded
@@ -179,7 +181,7 @@ class Preludes:
         # (the mark it left each value with).
         self._ended: dict[str, int] = {}
         self._changed_before: dict[str, dict[Name, bytes | None]] = {}
-        self._load(asked_again)
+        self._load(asked_again, gone)
 
     def started(self, runtime: Any, *, nested: bool = False) -> None:
         """A program starts: its prelude has run, and those of its modules (a module's own code
@@ -1061,7 +1063,7 @@ class Preludes:
 
     # What earlier attempts recorded -------------------------------------------------------------
 
-    def _load(self, asked_again: Callable[[str], bool]) -> None:
+    def _load(self, asked_again: Callable[[str], bool], gone: Set[str]) -> None:
         for key, unit in self._recorded.items():
             left = pickle.loads(unit.prelude) if unit.prelude else (None, {}, {}, {})
             place, said, _, self._found[key] = left
@@ -1070,7 +1072,7 @@ class Preludes:
                 self._ended[key] = unit.seq if place is None else place
             if not said:
                 continue
-            stands = unit.status != "started" and self._stands(key, asked_again)
+            stands = unit.status != "started" and key not in gone and self._stands(key, asked_again)
             for name, (how, beside, inside, mark, lost, aside) in said.items():
                 state = _State(
                     key, self._ended[key], how, beside, inside, mark, lost, aside, stands
@@ -1123,10 +1125,10 @@ class Preludes:
                         self._first_of([key]),
                     )
 
-    def void_from(self, seq: int) -> None:
-        """A lenient run does again what was recorded from ``seq`` on."""
+    def forget(self, keys: Iterable[str]) -> None:
+        """A lenient run does these units again."""
         with self.lock:
-            for key in [k for k, unit in list(self._recorded.items()) if unit.seq >= seq]:
+            for key in keys:
                 self._undo(key)
                 self._ended.pop(key, None)
                 self._changed_before.pop(key, None)

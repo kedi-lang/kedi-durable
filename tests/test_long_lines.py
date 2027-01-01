@@ -399,8 +399,8 @@ from test_programs import Script
 import kedi_durable
 adapter = PydanticAdapter(FunctionModel(Script()), name="scripted")
 app._build_runtime_adapter = lambda *_, **__: adapter
-how = os.environ.get("DIVERGENCE", "strict")
-ran = kedi_durable.run(sys.argv[1], run_id="r", journal=sys.argv[2], mode="agent", divergence=how)
+back = bool(os.environ.get("GO_BACK"))
+ran = kedi_durable.run(sys.argv[1], run_id="r", journal=sys.argv[2], mode="agent", go_back=back)
 print(ran.result)
 """
 IN_TURN = """import os

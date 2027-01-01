@@ -6,8 +6,12 @@ unit runs, the run looks it up by its key:
 - **Recorded and finished, same digest:** the recorded payload is returned and the unit does not
   run: nothing is sent, no tool runs, no Python runs.
 - **Recorded with another digest:** the program asked for a different unit here. Strict mode
-  raises :class:`Divergence`. Lenient mode runs the unit live, and every unit recorded after it
-  runs live too, because it may have been built from the old one.
+  raises :class:`Divergence`. Lenient mode runs the unit live, and every unit that comes after it
+  runs again too, because it may have been built from the old one.
+- **A statement that was not in the program** when a later one ran (the program was edited) is such a
+  difference too.
+- **Finished units run again** without a question only if that does no harm: model requests, and
+  tools whose risk is ``read_only``. Of the others somebody has to say that they may.
 - **Started and never finished:** its outcome is unknown. ``interrupted_tools`` decides: ``rerun``
   runs it again with a warning; ``ask`` asks on a terminal and otherwise stops with
   :class:`UnknownOutcome`. A read-only tool runs again without asking.
@@ -22,7 +26,8 @@ unit runs, the run looks it up by its key:
 - **A unit that failed inside another** may leave a record of the failure (``failed``). It is
   replayed only when the unit around it is, and otherwise runs live.
 - **The requests made in a unit** end before it does, also those whose answers its code never
-  reads. The run stops for one that failed (:class:`~kedi_durable.errors.RequestFailed`).
+  reads. The run stops for one that failed (:class:`~kedi_durable.errors.RequestFailed`), unless
+  the program's Python caught the error.
 - **What a unit did to the values of the preludes** is part of its record, and done again when it
   replays (:class:`~kedi_durable.prelude.Preludes`).
 - **The units replay in the order they ended in,** also those of flows that ran at the same time,
@@ -46,14 +51,17 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from concurrent.futures import CancelledError, Future
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial, wraps
+from pathlib import Path
 from typing import Any, Literal, NoReturn, cast
 
+from kedi.caught_errors import causes
 from kedi.engine import EndlessWaitError, waiting
 
 from .errors import (
@@ -61,7 +69,6 @@ from .errors import (
     Divergence,
     DuplicateUnit,
     DurableError,
-    GoesBack,
     RequestFailed,
     UnknownOutcome,
 )
@@ -69,6 +76,7 @@ from .known import Answer
 from .naming import INSIDE, around, within
 from .order import Order
 from .prelude import Preludes
+from .sites import Versions
 from .steps import Steps
 from .store import Journal, RecordedUnit
 from .writes import Writes
@@ -146,6 +154,7 @@ class Unit:
     ended: Callable[[Callable[[], None]], None] = lambda tell: tell()
     windows: list[Any] = field(default_factory=list)  # over the bindings its record leaves out
     requests: list[Future[Any]] = field(default_factory=list)  # that its code made
+    caught: Callable[[Exception], bool] = lambda error: False  # whether that dealt with its error
 
 
 @dataclass
@@ -163,13 +172,15 @@ class DurableRun:
     run_id: str
     recorded: dict[str, RecordedUnit]
     path: Callable[[], str]
-    edited: int = 0  # the last record of the program as it was before its files changed
+    versions: Versions = field(default_factory=lambda: Versions(Path(), {1: {}}))
     interrupted_tools: InterruptedTools = "rerun"
     divergence: DivergenceMode = "strict"
+    go_back: bool = False  # finished units may run again, and nobody is asked about it
     confirm: Callable[[str], bool] | None = None
     counts: UnitCounts = field(default_factory=UnitCounts)
     _occurrences: dict[tuple[str, str], int] = field(default_factory=dict)
     _in_flight: dict[tuple[str, str], int] = field(default_factory=dict)
+    _looked_up: set[str] = field(default_factory=set)  # the keys that this attempt came to
     _settled_keys: set[str] = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _seq: int = 0
@@ -188,11 +199,19 @@ class DurableRun:
     def __post_init__(self) -> None:
         self._seq = self._first = max((u.seq for u in self.recorded.values()), default=0) + 1
         self._parents.update(k for key in self.recorded for k in around(key) if k in self.recorded)
+        self._older = {unit.version for unit in self.recorded.values()} - {self.versions.now}
         self.writes = Writes()
+        gone = {key for key, unit in self.recorded.items() if self._is_gone(key, unit)}
         self.preludes = Preludes(
-            self.recorded, self.writes, asked_again=self._asks_again, conflict=self._conflict
+            self.recorded,
+            self.writes,
+            asked_again=self._asks_again,
+            conflict=self._conflict,
+            gone=gone,
         )
-        self.order = Order(self.recorded, self.preludes.place, self.edited)
+        self.order = Order(
+            self.recorded, lambda key: None if key in gone else self.preludes.place(key)
+        )
         self.steps = Steps()
 
     # Naming ----------------------------------------------------------------------------------
@@ -373,7 +392,9 @@ class DurableRun:
         # Units that run in parallel with the one that stopped the run, or were built from it
         # through a replayed unit, neither run nor replay.
         self._raise_if_stopped()
-        record = self.recorded.get(unit.key)
+        with self._lock:
+            self._looked_up.add(unit.key)
+            record = self.recorded.get(unit.key)
         if record is None or _only_failed(record):
             self._ends_replay(unit, None)
             return None
@@ -385,7 +406,11 @@ class DurableRun:
                         f"({unit.key}). The program or its inputs changed since the run started."
                     )
                 )
-            self._taint(unit, record)
+            self._run_again(
+                unit,
+                {unit.key: record, **self._after(unit, lambda after: after.seq > record.seq)},
+                f"{unit.label} is not what it was",
+            )
             return None
         if record.status == "failed" and unit.failed:
             return _REENTER if unit.reentrant and unit.key in self._parents else record
@@ -415,36 +440,93 @@ class DurableRun:
             self.preludes.void([unit.key])
             self._make_void(unit, inside)
             return None
-        if unit.astray is not None and self.divergence != "strict":
+        if unit.astray is not None:
             self._conflict(unit.astray, record.seq)
         return record
 
-    def _taint(self, unit: Unit, changed: RecordedUnit) -> None:
-        """Lenient: the unit runs live though it has a record. What was recorded after that one may
-        have been built from it, so what this attempt did not come to yet is no part of the run
-        any more."""
-        self.preludes.void_from(changed.seq)
+    def _is_gone(self, key: str, record: RecordedUnit) -> bool:
+        return self.versions.is_gone(key, record.version)
+
+    @_own_work
+    def _meets_edit(self, unit: Unit) -> None:
+        """Whether its statement was there when the units after it ran. They know nothing of it."""
+        without = {version for version in self._older if self.versions.is_new(unit.key, version)}
+        if not without:
+            return
+        own = self.recorded.get(unit.key)
+        since = own.seq if own is not None and own.digest == unit.digest else 0
+        self._run_again(
+            unit,
+            self._after(unit, lambda record: record.version in without and record.seq > since),
+            f"{unit.label} was changed or added since the steps after it ran",
+        )
+
+    def _run_again(self, unit: Unit, after: dict[str, RecordedUnit], why: str) -> None:
+        """What was recorded after the unit may have been built from it, or without it, so it is no
+        part of the run any more."""
+        if not after:
+            return
+        if self.divergence == "strict":
+            raise self.stop(Divergence(f"{why}. {_LENIENT}"))
+        message = f"{why}. These had finished, and run again then: {_listed(after)}"
+        if not self._may_repeat(after, message):
+            raise self.stop(Divergence(f"{message}. {_GO_BACK}"))
+        print(f"kedi-durable: warning: {message}", file=sys.stderr, flush=True)
+        keys = [*after, *self._approvals_of(after)]
+        with self._lock:  # (what this attempt looked up meanwhile stays: it goes on with that)
+            keys = [key for key in keys if key == unit.key or key not in self._looked_up]
+            self._forget(unit, keys)
+        self.preludes.forget(keys)
+        self.order.drop(keys)
+
+    def _approvals_of(self, calls: Iterable[str]) -> list[str]:
+        """The approvals of these tool calls: each covers one run of its call."""
+        asked = {f"approval:{key.partition(':')[2]}" for key in calls if key.startswith("tool:")}
+        return [key for key in self.recorded if key.rpartition("#")[0] in asked] if asked else []
+
+    def _after(self, unit: Unit, may: Callable[[RecordedUnit], bool]) -> dict[str, RecordedUnit]:
+        """What earlier attempts finished that comes after the unit in the program, and that this
+        one has not looked up. What runs in a unit that it has goes on beside this one."""
         with self._lock:
-            after = [
-                key
-                for key, record in self.recorded.items()
-                if changed.seq <= record.seq < self._first and key not in self._settled_keys
-            ]
-        self._forgotten(unit, after)
+            recorded, came = list(self.recorded.items()), set(self._looked_up)
+        return {
+            key: record
+            for key, record in recorded
+            if record.status != "started"
+            and record.seq < self._first
+            and may(record)
+            and key not in came
+            and not any(outer in came and not within(unit.key, outer) for outer in around(key))
+            and self._is_after(key, record, unit.key)
+        }
+
+    def _is_after(self, key: str, record: RecordedUnit, other: str) -> bool:
+        before = self.versions.comes_before(key, record.version, other)
+        if before is None:  # in two calls: of one answer, or of two that came one after the other
+            keys = zip((*around(key), key), (*around(other), other), strict=False)
+            one, two = next(pair for pair in keys if pair[0] != pair[1])
+            return self.order.over(two) <= self.order.began(one)
+        return not before
+
+    def _may_repeat(self, again: Mapping[str, RecordedUnit], message: str) -> bool:
+        """Whether these finished units may run again. Nobody is asked about those that do no harm."""
+        if self.go_back or all(_is_harmless(unit) for unit in again.values()):
+            return True
+        return self.divergence == "lenient" and self._agreed(f"{message}. Go on?")
 
     def _conflict(self, message: str, record: int | None) -> NoReturn:
         """A value cannot be what the records and this attempt both say. The ones from ``record``
-        on are those that do not fit: a lenient run goes back to before them."""
+        on are those that do not fit: the run can go back to before them (:meth:`goes_back`)."""
         again = self._ended_since(record)
         if _in_a_turn(again):
             message += ". No run goes back past a harness's turn, which keeps what it did"
         if record is None or not again or _in_a_turn(again):
             raise self.stop(Divergence(message))
-        if self.divergence == "lenient":
-            raise self.stop(GoesBack(message, record))
         raise self.stop(
             Divergence(
-                f"{message}. With --lenient the run goes back to before that: {_run(again.values())}"
+                f"{message}. The run can go back to before that, and then does again what had "
+                f"finished since: {_listed(again)}. {_GO_BACK}",
+                misfit=(record, message),
             )
         )
 
@@ -456,23 +538,21 @@ class DurableRun:
         return {k: unit for k, unit in units if unit.seq >= record and unit.status != "started"}
 
     def goes_back(self) -> bool:
-        """A lenient run that stopped at records that do not fit starts over without them. Returns
-        whether it does; otherwise the stop stands."""
-        back = self._stopped
-        if not isinstance(back, GoesBack):
+        """A run that stopped at records that do not fit starts over without them, if what it then
+        does again may run again. Returns whether it does; otherwise the stop stands."""
+        if not isinstance(self._stopped, Divergence) or self._stopped.misfit is None:
             return False
+        record, why = self._stopped.misfit
         with self._idle:  # a line that still runs would do its work beside its next run
             if not self._idle.wait_for(lambda: not self._at_work, LAST_LINES):
                 return False
-        again = self._ended_since(back.record)  # with those that ended since the stop
+        again = self._ended_since(record)  # with those that ended since the stop
         if not again or _in_a_turn(again):
             return False
-        message = f"{back}. Going back to before that: {_run(again.values())}"
-        calls = any(unit.kind == "tool" for unit in again.values())
-        if calls and self.interrupted_tools == "ask" and not self._agreed(f"{message}; go back?"):
-            print("kedi-durable: not going back: nobody agreed to it", file=sys.stderr, flush=True)
+        message = f"{why}. Going back to before that does again: {_listed(again)}"
+        if not self._may_repeat(again, message):
             return False
-        self.journal.go_back(self.run_id, back.record).result()
+        self.journal.go_back(self.run_id, record, self._approvals_of(again)).result()
         print(f"kedi-durable: warning: {message}", file=sys.stderr, flush=True)
         return True
 
@@ -547,8 +627,17 @@ class DurableRun:
                 file=sys.stderr,
                 flush=True,
             )
-        self._taint(unit, self.recorded[_wait_of(unit)])
-        await self._akept(self._record(unit, "done", payload))
+        wait = _wait_of(unit)
+        since = self.recorded[wait].seq
+        self._forgotten(unit, [wait])
+        try:
+            self._run_again(
+                unit,
+                self._after(unit, lambda record: record.seq > since),
+                f"{unit.label} needs no approval any more",
+            )
+        finally:  # it has run, whatever becomes of the others
+            await self._akept(self._record(unit, "done", payload))
         self.counts.live += 1
         return payload
 
@@ -589,10 +678,13 @@ class DurableRun:
     def _forgotten(self, unit: Unit, keys: list[str]) -> None:
         """Forget these records, on disk in one transaction with the next one of ``unit``."""
         with self._lock:
-            for key in keys:
-                self.recorded.pop(key, None)
-            self._void.setdefault(unit.key, []).extend(keys)
+            self._forget(unit, keys)
         self.order.drop(keys)
+
+    def _forget(self, unit: Unit, keys: list[str]) -> None:
+        for key in keys:
+            self.recorded.pop(key, None)
+        self._void.setdefault(unit.key, []).extend(keys)
 
     def _only_replays(self, unit: Unit) -> bool:
         """Whether the unit is inside a finished call that runs again to replay, where nothing runs
@@ -758,7 +850,16 @@ class DurableRun:
                     else:
                         began = start.began if start and start.status == "started" else None
                     record = RecordedUnit(
-                        unit.kind, status, unit.digest, said, unit.label, self._seq, did, began
+                        unit.kind,
+                        status,
+                        unit.digest,
+                        said,
+                        unit.label,
+                        self._seq,
+                        did,
+                        began,
+                        self.versions.now,
+                        unit.risk,
                     )
                     self._seq += 1
                     self.recorded[unit.key] = record
@@ -887,8 +988,8 @@ class DurableRun:
         before that would answer for what those requests never did."""
         try:
             value = code()
-        except Exception:
-            self.end_requests(unit)
+        except Exception as error:
+            self.end_requests(unit, error)
             raise
         self.end_requests(unit)
         return value
@@ -902,9 +1003,9 @@ class DurableRun:
         await self._aend_requests(unit)
         return value
 
-    def end_requests(self, unit: Unit) -> None:
+    def end_requests(self, unit: Unit, raised: Exception | None = None) -> None:
         for request in unit.requests:  # there can be more of them by then
-            with self._ends(unit, request), suppress(CancelledError):
+            with self._ends(unit, request, raised), suppress(CancelledError):
                 request.exception()
 
     async def _aend_requests(self, unit: Unit) -> None:
@@ -915,9 +1016,12 @@ class DurableRun:
                 _ = ended.cancelled() or ended.exception()  # it is read from the request itself
 
     @contextmanager
-    def _ends(self, unit: Unit, request: Future[Any]) -> Iterator[None]:
+    def _ends(
+        self, unit: Unit, request: Future[Any], raised: Exception | None = None
+    ) -> Iterator[None]:
         """The body waits for a request the unit made. If it failed the run stops, as a plain one
-        does at its end, and the next start makes it again: the unit is not over without it."""
+        does at its end, and the next start makes it again: the unit is not over without it. Not if
+        the program's Python dealt with the error, or hands it on (``raised``) to what may."""
         try:
             with waiting(request):
                 yield
@@ -936,6 +1040,8 @@ class DurableRun:
                 RequestFailed(f"a request that {unit.label} made was cancelled")
             ) from None
         if isinstance(error, Exception):
+            if unit.kind == "python" and (error in causes(raised) or unit.caught(error)):
+                return
             raise self.stop(RequestFailed(f"a request that {unit.label} made failed", error))
         if error is not None:
             raise error
@@ -955,6 +1061,7 @@ class DurableRun:
         """Run or replay ``unit``. ``waits``: the errors by which a call says, before it does
         anything, that it needs an approval first. ``goes_on``: whether the work of a turn that
         failed goes on outside Kedi, so the next attempt can follow it."""
+        self._meets_edit(unit)
         if waits and self._waited(unit):
             try:
                 return await self._ask_first(unit, call)
@@ -1023,6 +1130,7 @@ class DurableRun:
         *,
         failure: Callable[[Exception], Any] | None = None,
     ) -> Any:
+        self._meets_edit(unit)
         failed = True
         try:
             began = self.order.begins(unit)
@@ -1086,11 +1194,55 @@ def _wait_of(call: Unit) -> str:
     return f"wait:{call.key.partition(':')[2]}"
 
 
-def _run(units: Collection[RecordedUnit]) -> str:
-    """Words for finished units that run again."""
-    calls = ", ".join(unit.label for unit in units if unit.kind == "tool")
-    among = f" ({calls} among them)" if calls else ""
-    return f"{len(units)} finished step{'s run' if len(units) > 1 else ' runs'} again{among}"
+_LENIENT = (
+    "With --lenient (divergence='lenient') the run goes on, and Kedi asks before it runs a finished "
+    "step again"
+)
+
+
+_GO_BACK = (
+    "Look at what that did. If it may happen twice, add --go-back (go_back=True). With --lenient "
+    "on a terminal, Kedi asks you instead"
+)
+
+
+def _is_harmless(unit: RecordedUnit) -> bool:
+    """Whether the unit does nothing to the world that it would do twice. (What failed runs again
+    at every start.)"""
+    return (
+        unit.status != "done"
+        or unit.kind in ("model", "text", "approval", "wait")
+        or unit.risk == "read_only"
+    )
+
+
+def _listed(units: Mapping[str, RecordedUnit]) -> str:
+    """The units among these that are done, in words: first what each of them was that did
+    something."""
+    ended = {key: unit for key, unit in units.items() if unit.status == "done"}
+    did = _counted(
+        unit.label
+        for key, unit in ended.items()
+        if not _is_harmless(unit) and not any(outer in ended for outer in around(key))
+    )
+    calls = _counted(
+        unit.label for unit in ended.values() if unit.kind == "tool" and _is_harmless(unit)
+    )
+    asked = sum(unit.kind == "model" for unit in ended.values())
+    more = [f"and {len(did) - _NAMED} more"] if len(did) > _NAMED else []
+    requests = [f"{asked} model request{'s' * (asked > 1)}"] if asked else []
+    return "; ".join([*did[:_NAMED], *more, *calls[:_NAMED], *requests]) or "nothing of note"
+
+
+_NAMED = 10
+"""How many finished steps a question names."""
+
+
+def _counted(labels: Iterable[str]) -> list[str]:
+    return [
+        label if times == 1 else f"{label} ({times} times)"
+        for label, times in Counter(labels).items()
+    ]
 
 
 def _in_a_turn(keys: Iterable[str]) -> bool:

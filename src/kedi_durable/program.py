@@ -13,7 +13,6 @@ What a run cannot record yet is refused here, before its first request.
 from __future__ import annotations
 
 import ast
-import hashlib
 import importlib.util
 import os
 import textwrap
@@ -22,6 +21,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from dataclasses import fields, is_dataclass
 from importlib.machinery import ModuleSpec, PathFinder
+from importlib.util import decode_source
 from itertools import accumulate
 from pathlib import Path
 from typing import Any, cast
@@ -31,8 +31,9 @@ from .objects import is_installed
 
 
 def program_files(path: Path) -> dict[str, str]:
-    """Each file the program is made of, by its path from the program's folder, with the digest of
-    what it holds. A run stops here when a Kedi file uses something that is not durable yet."""
+    """Each file the program is made of, by its path from the program's folder, with its text; the
+    program is the first. A run stops here when a Kedi file uses something that is not durable
+    yet."""
     programs = _programs(path)
     kedi = _beside(path, programs)
     for file, program in programs.items():
@@ -41,10 +42,17 @@ def program_files(path: Path) -> dict[str, str]:
     for file, program in parsed.items():
         refuse_unsupported(file, program)
     code = [text for program in parsed.values() for text in _code(program)]
-    return {
-        os.path.relpath(file, path.parent): hashlib.sha256(file.read_bytes()).hexdigest()[:24]
-        for file in [*kedi, *_python_files(code, path.parent)]
-    }
+    files = [*kedi, *_python_files(code, path.parent)]
+    return {os.path.relpath(file, path.parent): _text(file) for file in files}
+
+
+def _text(file: Path) -> str:
+    """What the file says, as Kedi and Python read it."""
+    raw = file.read_bytes()
+    try:
+        return decode_source(raw) if file.suffix == ".py" else file.read_text(encoding="utf-8")
+    except (SyntaxError, UnicodeDecodeError):
+        return raw.decode("latin-1")
 
 
 # Kedi files --------------------------------------------------------------------------------------

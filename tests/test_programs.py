@@ -141,7 +141,7 @@ def _not_finished(journal: Path, run_id: str) -> None:
         for run in store.runs():
             if run.run_id == run_id:
                 store.claim_run(
-                    run_id, program="", files=run.files, identity=run.identity, policy=run.policy
+                    run_id, program="", files="{}", identity=run.identity, policy=run.policy
                 )
                 store.release_run(run_id, status="running")
 
