@@ -8,8 +8,8 @@ again, and the program continues live from where it stopped.
 **Status: beta.** A run that was cut ends as it would have, or it stops and says what it cannot go on
 with. What it does not cover is refused by name
 ([Not durable yet](#not-durable-yet)). The tests cut their programs at each record and start them
-again, with what a program reads changed in between, on Linux and macOS with Python 3.11 to 3.14.
-Scripted models and agents stand for the real ones there. Codex's own App Server, an ACP agent, an
+again, with what a program reads changed in between: on Linux with Python 3.11 to 3.14 for every
+change, and on macOS before a release. Scripted models and agents stand for the real ones there. Codex's own App Server, an ACP agent, an
 A2A agent and a JSON-RPC bridge also went on after the power was cut inside a turn, with a local
 endpoint in the model's place. Real models, and Claude Code itself, were last tried on an earlier
 state of this code.
