@@ -52,6 +52,9 @@ class ClaudeAgentOptions:
     resume_session_at: str | None = None
     output_format: Any = None
     hooks: Any = None
+    cwd: Any = None
+    env: Any = None
+    setting_sources: Any = None
     include_partial_messages: bool = False
 
 
