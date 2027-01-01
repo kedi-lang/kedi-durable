@@ -175,10 +175,11 @@ MAP = """
 > loop [x]: `{over}`:
   [y] << about <x>
 > map:
-  `send(y)`
   `out.append(y)`
 = `out`
 """
+"""(Nothing is sent: the body of a map can start while the others still ask, so a cut at a request
+could come in the middle of one.)"""
 ORDERS = {
     "a_set": "set('abcdef')",
     "a_frozenset": "frozenset('abcdef')",
@@ -194,20 +195,19 @@ ORDERS = {
 
 @pytest.mark.parametrize("shape", [LOOP, MAP], ids=["loop", "map"])
 @pytest.mark.parametrize("over", ORDERS.values(), ids=ORDERS.keys())
-@item(1)
 def test_a_loop_goes_over_the_same_items_in_the_same_order(
     folder: Callable[..., Folder], shape: str, over: str
 ) -> None:
     block = 'LETTERS = set("abcdef")\nSTOCK = {"apples": 3, "pears": 0, "plums": 7}'
-    goes_on(folder(program(block, shape.format(over=over))))
+    goes_on(folder(program(block, shape.format(over=over))), first=2)  # the first is `out`
 
 
 @pytest.mark.parametrize(
     "over",
     [
         "rows",
-        pytest.param("enumerate(rows)", marks=item(1)),
-        pytest.param("iter(rows)", marks=item(1)),
+        "enumerate(rows)",
+        "iter(rows)",
     ],
 )
 def test_a_loop_meets_what_its_body_adds(folder: Callable[..., Folder], over: str) -> None:

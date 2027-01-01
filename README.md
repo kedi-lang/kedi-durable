@@ -337,6 +337,12 @@ refused. Finish your runs before you upgrade, and start with a new journal file 
   - A program that runs inside another (one the prelude compiled and a line runs) and changes a
     value of its own prelude stops the run, in the first attempt too. So does one in which calls
     made at the same time change what one of its bindings holds.
+- **What a loop goes over** is recorded as the loop starts, so a resume meets the same items in the
+  same order: of a set or of `stock.items()` the items, as the loop took them, and of
+  `enumerate(rows)`, `zip(names, ages)` or `reversed(rows)` how to make that again over the same
+  lists. What the body adds to such a list is met too, as in a plain run. A generator
+  (`Path("inbox").glob("*.txt")`) cannot be recorded, and stops the run: give the loop a list
+  (`sorted(...)`).
 - **How units are named:** by the Kedi statement that made them, and by the loop iteration they ran
   in, so two statements that send the same request keep their own answers, and iterations in
   flight at once keep theirs. A statement is named by its text, by the statements around it (a

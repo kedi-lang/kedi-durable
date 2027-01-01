@@ -35,6 +35,7 @@ from . import bindings, codec
 from .engine import DurableRun, ReplayedFailure, current_unit
 from .errors import Divergence, DurableError
 from .known import Answer
+from .loops import items_of
 from .naming import (
     INSIDE,
     around,
@@ -1354,7 +1355,7 @@ class DurableHook:
                 _restorable(run, unit),
                 run.steps.code(unit.key),
             ):
-                live.append(run.whole(unit, execute))
+                live.append(items_of(python.frames, run.whole(unit, execute)))
             with _stopping(run):
                 return watched[0].record(unit.label, live[0])
 
