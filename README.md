@@ -277,6 +277,20 @@ refused. Finish your runs before you upgrade, and start with a new journal file 
     of the first start.
   - Of a value of more than 16 MiB the run records a fingerprint. If a resume makes another one it
     stops and names it; `--lenient` goes on with the new one.
+- **The prelude writes no file:** it runs on every attempt, so a line of it that opens a file for
+  writing would empty what the run put there. The run stops before that happens, and names the line:
+  move it to a line of the program, which runs once. The same goes for removing or renaming a file,
+  for a function that the prelude calls, and for the program's own Python files as they are
+  imported. A folder may be made (`Path("out").mkdir(exist_ok=True)`), and a library may write its
+  log, its cache or its database.
+- **Values that are used up** stop the run before its first request, by name: a generator or another
+  iterator, a file that was not read to its end, a `csv.reader`, a queue, a database in memory. No
+  record can say how far the run came with one, and a resume would start it from the beginning. Keep
+  the data itself, or make the value in the line that uses it. A connection is fine, and so are
+  `itertools.count`, an `asyncio.Queue` and a `collections.deque`, which are recorded.
+- **Random numbers:** a resume goes on where the module `random` was, so a program that set a seed
+  draws what it would have drawn. So does a generator of the prelude (`DICE = random.Random(42)`).
+  NumPy's global generator is not recorded; one of the prelude is (`numpy.random.default_rng(42)`).
 - **The prelude's values:** what the program does to a list that the prelude defines is recorded with
   the unit that did it: a Python line, a tool, a hook's or an approval's handler, a harness's turn
   (its own tools' hooks and approvals). A resume puts the value in the state each unit left it in, as
@@ -566,10 +580,7 @@ Known gaps:
   JSON-RPC bridge the turn is sent again, so there it is recorded.)
 - **What Python keeps to itself:** what an installed Python module holds, a function's cache, and
   what a function keeps that only a list or an object holds (`HANDLERS = {"add": counter()}`). A
-  resume starts from what the program makes again. That goes for the module
-  `random` too, whose functions (`random.choice`) share one generator: after `random.seed(42)` in
-  the prelude, a resume draws the first numbers again. A generator the prelude makes
-  (`DICE = random.Random(42)`) goes on where it was.
+  resume starts from what the program makes again.
 - **Cost:** a Python line looks at the values its code reaches, and a tool, a hook's handlers and an
   approval handler at all that the program binds and its prelude holds. A line that reads a table
   of 200,000 numbers takes about 15 ms more for it, with a table of 20,000 rows of five values about

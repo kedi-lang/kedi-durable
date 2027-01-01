@@ -449,7 +449,6 @@ def test_lines_that_had_ended_do_not_run_again(folder: Callable[..., Folder], at
         'Path("old").unlink(missing_ok=True)',
     ],
 )
-@item(7)
 def test_a_block_that_writes_is_refused_at_the_first_start(
     folder: Callable[..., Folder], line: str
 ) -> None:
@@ -458,7 +457,8 @@ def test_a_block_that_writes_is_refused_at_the_first_start(
         files={"report": "as it was", "old": "as it was"},
     )
     first = made.start()
-    assert first.error is not None and "program.kedi:7" in first.error, first.error
+    assert 'program.kedi", line 6' in (first.error or ""), first.error
+    assert "Move it to a line of the program" in (first.error or "")
     assert (first.sent, first.asked) == ([], [])
     assert (made.path / "report").read_text() == (made.path / "old").read_text() == "as it was"
 
@@ -486,7 +486,6 @@ def test_a_block_may_still(folder: Callable[..., Folder], line: str) -> None:
     ],
     ids=["a_generator", "an_open_file", "a_queue"],
 )
-@item(8)
 def test_a_value_no_record_can_hold_is_refused_at_the_first_start(
     folder: Callable[..., Folder], line: str
 ) -> None:
@@ -507,7 +506,6 @@ def test_a_value_no_record_can_hold_is_refused_at_the_first_start(
         pytest.param(
             "import random\nrandom.seed(3)\ndraw = lambda: random.randint(0, 9999)",
             id="random",
-            marks=item(8),
         ),
         pytest.param(
             "import random\nDICE = random.Random(3)\ndraw = lambda: DICE.randint(0, 9999)",

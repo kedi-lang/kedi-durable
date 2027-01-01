@@ -63,13 +63,14 @@ from typing import Any, NoReturn
 
 from . import codec
 from .contents import BUSY, OPAQUE, Look, atom, lasting, look
-from .errors import Unrecordable
+from .errors import DurableError, Unrecordable
 from .first import First, Start, listed
+from .fleeting import fleeting
 from .known import Answer, Given, Known, Lost, can_be_named
 from .naming import around, within
 from .objects import ATOMS, comes_in_parts, is_definition, is_same_view, writes_itself
 from .own_files import PYTHON, OwnModule
-from .reach import GONE, Line, Name, Values, adopted_name, is_adopted, part, put, said
+from .reach import GONE, Line, Name, Values, adopted_name, defines, is_adopted, part, put, said
 from .store import RecordedUnit
 from .tables import Assembly
 from .writes import Writes
@@ -206,9 +207,12 @@ class Preludes:
             began = self._now.modules.keys()
             before = {name: replace(held) for name, held in self._held.items()}, self._known.copy()
             looks = self._meets(modules, nested=nested)
-            if nested or self._first is None:
+            if nested:
                 return {}
             starting = self._now.modules.keys() - began  # (one being imported has no prelude yet)
+            self._check_fleeting({n: found for n, found in looks.items() if n[0] in starting})
+            if self._first is None:
+                return {}
             known = {n: owner for n, owner in self._now.modules.items() if n not in self._nested}
             self._first.starts(known, starting, self._sharing, late=bool(self._running))
             looks = self._as_first_made(self._first, before, modules, looks)
@@ -216,6 +220,24 @@ class Preludes:
             for name in looks:
                 self._held[name].pinned = self._held[name].pinned or name[0] in starting
             return made
+
+    def _check_fleeting(self, looks: Mapping[Name, Look]) -> None:
+        """A value that is used up, and that no record can hold, would start from the beginning."""
+        for name, found in looks.items():
+            if found.mark is not OPAQUE:
+                continue
+            owner = self._module(name[0])
+            what = fleeting(
+                self._value(name),
+                lambda item: look(item, owner, codec.Own()).mark is not OPAQUE,
+                partial(defines, name[0]),
+            )
+            if what is not None:
+                raise DurableError(
+                    f"{self._said(name)} is or holds {what}. No record can say how far the run "
+                    "came with it, so a run that goes on would start it from the beginning. Keep "
+                    "the data itself (a list, a file), or make it in the line that uses it up"
+                )
 
     def _as_first_made(
         self,

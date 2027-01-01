@@ -36,6 +36,7 @@ from typing import Any
 
 from . import locks
 
+_PAUSES = random.Random()  # (the program draws from the module's own)
 SCHEMA_VERSION = 21
 
 _SCHEMA = """
@@ -82,6 +83,7 @@ CREATE TABLE units (
     version INTEGER NOT NULL,
     risk TEXT,
     reads BLOB,
+    chance BLOB,
     PRIMARY KEY (run_id, key)
 );
 CREATE TABLE inventories (
@@ -129,6 +131,7 @@ class RecordedUnit:
     version: int = 1  # of the program that made it
     risk: str | None = None  # a tool's declared risk, when Kedi passes it
     reads: bytes | None = None  # what the values that it names held (reads.Reads)
+    chance: bytes | None = None  # what `random` draws after it (chance.Chance)
 
 
 @dataclass(frozen=True)
@@ -231,7 +234,7 @@ class Journal:
                     raise JournalBusy(
                         f"{self.path} is in use by other processes: {error}. Start the run again"
                     ) from error
-                time.sleep(random.uniform(0.005, 0.05))
+                time.sleep(_PAUSES.uniform(0.005, 0.05))
             except BaseException:
                 db.close()
                 raise
@@ -558,7 +561,7 @@ class Journal:
         def op(db: sqlite3.Connection) -> None:
             _delete(db, run_id, forget)
             db.execute(
-                f"INSERT OR REPLACE INTO units VALUES ({', '.join('?' * 14)})",
+                f"INSERT OR REPLACE INTO units VALUES ({', '.join('?' * 15)})",
                 (
                     run_id,
                     key,
@@ -574,6 +577,7 @@ class Journal:
                     unit.version,
                     unit.risk,
                     unit.reads,
+                    unit.chance,
                 ),
             )
             db.executemany(
@@ -629,7 +633,7 @@ def _units(db: sqlite3.Connection, run_id: str) -> dict[str, RecordedUnit]:
         key: RecordedUnit(*unit)
         for key, *unit in db.execute(
             "SELECT key, kind, status, digest, payload, label, seq, prelude, began, version, risk, "
-            "reads FROM units WHERE run_id = ? ORDER BY seq",
+            "reads, chance FROM units WHERE run_id = ? ORDER BY seq",
             (run_id,),
         )
     }

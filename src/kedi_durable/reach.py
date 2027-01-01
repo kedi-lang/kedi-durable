@@ -70,9 +70,9 @@ class Line:
 
 class Values:
     """The preludes' values at one moment. ``modules``: the runtime of each Kedi module (the main
-    program is one) by its name, and the program's own Python files. ``known``: names that had a value before. ``shown``: the values
-    that hold an object, by its id: code that reaches the object reaches all of them. ``adopted``:
-    the values of bindings among them."""
+    program is one) by its name, and the program's own Python files. ``known``: names that had a
+    value before. ``shown``: the values that hold an object, by its id: code that reaches the object
+    reaches all of them. ``adopted``: the values of bindings among them."""
 
     def __init__(
         self,
@@ -114,7 +114,7 @@ class Values:
         """What the last of ``owners`` keeps, if the module defines it: a function, a class, or a
         class or a function inside that one."""
         owner = owners[-1]
-        if not isinstance(owner, (type, FunctionType)) or not _defines(module, owner):
+        if not isinstance(owner, (type, FunctionType)) or not defines(module, owner):
             return
         if any(owner is outer for outer in owners[:-1]):
             return  # a function that closes over itself
@@ -173,7 +173,7 @@ class Values:
         return found
 
 
-def _defines(module: str, item: Any) -> bool:
+def defines(module: str, item: Any) -> bool:
     """Whether a class or a function is one that this module defines."""
     if module.startswith(PYTHON):
         return item.__module__ == module.removeprefix(PYTHON)

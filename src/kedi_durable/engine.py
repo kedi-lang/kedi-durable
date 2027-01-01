@@ -49,6 +49,7 @@ was cut.
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import threading
 from collections import Counter
@@ -60,11 +61,13 @@ from dataclasses import dataclass, field, replace
 from functools import partial, wraps
 from importlib import import_module
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Literal, NoReturn, cast
 
 from kedi.caught_errors import causes
 from kedi.engine import EndlessWaitError, waiting
 
+from .chance import Chance
 from .errors import (
     ConcurrentRepeat,
     Divergence,
@@ -177,6 +180,7 @@ class DurableRun:
     path: Callable[[], str]
     versions: Versions = field(default_factory=lambda: Versions(Path(), {1: {}}))
     first: First | None = None
+    chance: Chance = field(default_factory=lambda: Chance(()))
     interrupted_tools: InterruptedTools = "rerun"
     divergence: DivergenceMode = "strict"
     go_back: bool = False  # finished units may run again, and nobody is asked about it
@@ -219,13 +223,31 @@ class DurableRun:
         )
         self.steps = Steps()
 
+    def refuses(self, file: str, line: int, does: str) -> DurableError:
+        """The error for what a prelude, or a Python file of the program (``file``), writes."""
+        who = os.path.basename(file) if file else "the prelude"
+        return self.stop(
+            DurableError(
+                f"{who} {does}, in line {line}. It runs again whenever the run goes on, and would "
+                "do that again. Move it to a line of the program, which runs once"
+            )
+        )
+
+    def imported(self, module: ModuleType) -> None:
+        """A Python file of the program has run."""
+        self._has_run(OwnModule(module), nested=False)
+
     def started(self, runtime: Any, *, nested: bool) -> None:
-        """A program starts, its preludes have run. Or a Python file of it was imported, and has."""
+        """A program starts, its preludes have run."""
+        if self.first is not None and not nested:
+            for module in self.first.late():
+                with suppress(ImportError):  # the line that imported it may do so again
+                    import_module(module)
+        self._has_run(runtime, nested=nested)
+
+    def _has_run(self, runtime: Any, *, nested: bool) -> None:
+        self._raise_if_stopped()
         try:
-            if self.first is not None and not isinstance(runtime, OwnModule) and not nested:
-                for module in self.first.late():
-                    with suppress(ImportError):  # the line that imported it may do so again
-                        import_module(module)
             made = self.preludes.started(runtime, nested=nested)
         except DurableError as error:
             raise self.stop(error) from error.__cause__
@@ -712,10 +734,17 @@ class DurableRun:
         record = self.recorded.get(unit.key)
         return record is not None and record.digest == unit.digest
 
+    def _restore(self, unit: Unit) -> None:
+        """What is not in the program's bindings is as the unit's record has it."""
+        self.preludes.restore(unit.key, unit.given)
+        record = self.recorded.get(unit.key)
+        if record is not None:
+            self.chance.goes_on(record.seq, record.chance)
+
     def _ends_replay(self, unit: Unit, payload: str | bytes | None) -> None:
         """A finished call that replays ran no further than its finished units."""
         if self._only_replays(unit):
-            self.preludes.restore(unit.key, unit.given)
+            self._restore(unit)
             if payload is not None:
                 unit.again()
             raise ReplayedFailure(
@@ -730,7 +759,7 @@ class DurableRun:
         what one of them wrote is missing from the program."""
         if self._stopped is not None:
             return
-        self.preludes.restore(unit.key)
+        self._restore(unit)
         if self.divergence != "strict":
             return
         for key, record in list(self.recorded.items()):
@@ -824,7 +853,7 @@ class DurableRun:
     @_own_work
     def _replayed(self, unit: Unit) -> None:
         """The unit's record answers for it."""
-        self.preludes.restore(unit.key, unit.given)
+        self._restore(unit)
         unit.again()
         self.counts.replayed += 1
 
@@ -867,6 +896,7 @@ class DurableRun:
                         began: int | None = self._seq
                     else:
                         began = start.began if start and start.status == "started" else None
+                    ended = status != "started"
                     record = RecordedUnit(
                         unit.kind,
                         status,
@@ -878,11 +908,11 @@ class DurableRun:
                         began,
                         self.versions.now,
                         unit.risk,
+                        chance=self.chance.drawn() if ended and unit.effectful else None,
                     )
                     self._seq += 1
                     self.recorded[unit.key] = record
                     # What the unit did to the artifact inventories goes to disk with its record.
-                    ended = status != "started"
                     changed = self.artifacts.changes() if ended and self.artifacts else ()
                     future = self.journal.put_unit(
                         self.run_id,

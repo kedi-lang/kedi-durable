@@ -22,15 +22,17 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from ._version import __version__
+from .chance import Chance
 from .engine import DivergenceMode, DurableRun, InterruptedTools, UnitCounts
 from .errors import DurableError, RequestFailed
 from .first import First
 from .inventories import Inventories, run_directory
 from .naming import digest_of
-from .own_files import OwnModule, told
+from .own_files import told
 from .program import program_files
 from .seam import activate, attach, deactivate, detach, install
 from .sites import Versions, kedi_files
+from .start_writes import refused
 from .store import Journal, RunInfo
 
 DEFAULT_JOURNAL = Path(".kedi") / "durable.sqlite"
@@ -235,6 +237,7 @@ def _open(
             store.made(run_id),
             lenient=divergence == "lenient",
         ),
+        chance=Chance(programs[version].values()),
         interrupted_tools=policy,
         divergence=divergence,
         go_back=go_back,
@@ -256,7 +259,7 @@ def _recorded(store: Journal, durable: DurableRun, program: Callable[[], str]) -
     status, result, error = "failed", None, None
     files = durable.first.python if durable.first else set()
     try:
-        with told(files, lambda module: durable.started(OwnModule(module), nested=False)):
+        with refused(files, durable.refuses), told(files, durable.imported):
             result = program()
         durable.ended()
         status = "finished"
