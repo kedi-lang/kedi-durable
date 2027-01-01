@@ -241,8 +241,8 @@ def _count_records(said: dict[str, Any], dies_at: int | None) -> None:
         written = put(self, run_id, key, unit, *rest, **how)
         if unit.status != "started":
             said["records"] = number = next(ended)
-            if number == dies_at:
-                written.add_done_callback(lambda _: os._exit(DIED))
+            if number == dies_at:  # it is there, and nobody was told so yet
+                setattr(written, "set_result", lambda _: os._exit(DIED))
         return written
 
     Journal.put_unit = put_unit

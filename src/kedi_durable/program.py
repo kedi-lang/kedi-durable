@@ -16,10 +16,10 @@ import ast
 import hashlib
 import importlib.util
 import os
-import re
 import textwrap
 import warnings
 from collections.abc import Iterable, Iterator
+from contextlib import suppress
 from dataclasses import fields, is_dataclass
 from importlib.machinery import ModuleSpec, PathFinder
 from itertools import accumulate
@@ -35,11 +35,12 @@ def program_files(path: Path) -> dict[str, str]:
     what it holds. A run stops here when a Kedi file uses something that is not durable yet."""
     programs = _programs(path)
     kedi = _beside(path, programs)
-    for file in kedi:
-        refuse_unsupported(file, file.read_text(encoding="utf-8"))
     for file, program in programs.items():
         _refuse_generation(file, program)
-    code = [text for program in programs.values() for text in _code(program)]
+    parsed = {**programs, **_generated(programs)}
+    for file, program in parsed.items():
+        refuse_unsupported(file, program)
+    code = [text for program in parsed.values() for text in _code(program)]
     return {
         os.path.relpath(file, path.parent): hashlib.sha256(file.read_bytes()).hexdigest()[:24]
         for file in [*kedi, *_python_files(code, path.parent)]
@@ -75,6 +76,18 @@ def _programs(path: Path) -> dict[Path, Any]:
     return found
 
 
+def _generated(programs: Iterable[Path]) -> dict[Path, Any]:
+    """What ``> auto:`` made for them, parsed."""
+    from kedi.lang.parser import parse_program
+
+    files = [program.with_suffix(".cache.kedi") for program in programs]
+    return {
+        file: parse_program(file.read_text(encoding="utf-8"), source_path=str(file))
+        for file in files
+        if file.exists()
+    }
+
+
 def _beside(path: Path, programs: Iterable[Path]) -> list[Path]:
     """The Kedi files: ``programs``, and what Kedi keeps beside each."""
     files = [
@@ -88,37 +101,78 @@ def _beside(path: Path, programs: Iterable[Path]) -> list[Path]:
 
 # What is not durable yet -------------------------------------------------------------------------
 
-_NOT_DURABLE_SOURCE = (
-    (re.compile(r"^[ \t]*> session\b", re.MULTILINE), "a `> session`"),
-    (re.compile(r"\bStream\["), "a streamed output (`Stream[...]`)"),
-    (re.compile(r"^[ \t]*early_fields:[ \t]*enabled\b", re.MULTILINE), "`early_fields: enabled`"),
-    (re.compile(r"^[ \t]*realtime:[ \t]*enabled\b", re.MULTILINE), "`realtime: enabled`"),
-    (re.compile(r"^[ \t]*> subagent:", re.MULTILINE), "a `> subagent:`"),
-    (re.compile(r"^[ \t]*> task\b", re.MULTILINE), "a `> task`"),
-    (re.compile(r"\[[A-Za-z_]\w*[ \t]+@[A-Za-z_]"), "a tool capture (`[x @tool]`)"),
-    (re.compile(r":[ \t]*Audio[ \t]*\]"), "an `Audio` output"),
-    (
-        re.compile(r"^[ \t]*> codemode:(?![ \t]*disabled[ \t]*$)", re.MULTILINE),
-        "code mode (`> codemode:`), whose cells keep variables a resume cannot restore",
-    ),
-    (
-        # Any value but `disabled`, a computed one too: native is the only other public mode.
-        re.compile(r"^[ \t]*compaction_mode:(?![ \t]*disabled[ \t]*$)", re.MULTILINE),
-        "native compaction (`compaction_mode:`), whose provider requests no record holds",
-    ),
-)
+_OFF = "disabled"
+_SETTINGS = {"early_fields": "`early_fields: enabled`", "realtime": "`realtime: enabled`"}
 
 
-def refuse_unsupported(path: Path, text: str) -> None:
-    """Stop before the first request when the program uses something that is not durable yet."""
-    for pattern, what in _NOT_DURABLE_SOURCE:
-        match = pattern.search(text)
-        if match:
-            line = text.count("\n", 0, match.start()) + 1
-            raise DurableError(
-                f"{path.name}:{line} uses {what}, which is not durable yet; "
-                "run the program without durability"
-            )
+def refuse_unsupported(path: Path, program: Any) -> None:
+    """Stop before the first request when the program uses something that is not durable yet. That
+    is told from the parsed program: a prompt, a comment or a string can name anything."""
+    found = [
+        (node.loc.start_line, what) for node in _nodes(program) if (what := _not_durable(node))
+    ]
+    if found:
+        line, what = min(found)
+        raise DurableError(
+            f"{path.name}:{line} uses {what}, which is not durable yet; run the program without "
+            "durability"
+        )
+
+
+def _not_durable(node: Any) -> str | None:
+    from kedi.lang import ast as kedi
+
+    match node:
+        case kedi.SessionStmt():
+            return "a `> session`"
+        case kedi.TaskStmt() | kedi.TaskGroupStmt():
+            return "a `> task`"
+        case kedi.ProfileSubagentEntry():
+            return "a `> subagent:`"
+        case kedi.CodeModeDirectiveStmt(enabled=True) | kedi.ProfileCodeModeEntry(enabled=True):
+            return "code mode (`> codemode:`), whose cells keep variables a resume cannot restore"
+        case kedi.SettingsField(name=name, plain_value="enabled") if name in _SETTINGS:
+            return _SETTINGS[name]
+        case kedi.SettingsField(name="compaction_mode", plain_value=mode) if mode != _OFF:
+            # A computed one too: native is the only other public mode.
+            return "native compaction (`compaction_mode:`), whose provider requests no record holds"
+        case kedi.OutputSegment(tools=[_, *_]) | kedi.RawInvokeStmt(tools=[_, *_]):
+            return "a tool capture (`[x @tool]`)"
+        case kedi.OutputSegment() | kedi.RawInvokeStmt() if "Audio" in _type_names(node.type_expr):
+            return "an `Audio` output"
+    types = (getattr(node, name, None) for name in ("type_expr", "return_type_expr"))
+    if any("Stream" in _type_names(expr) for expr in types):
+        return "a streamed output (`Stream[...]`)"
+    return None
+
+
+def _type_names(expr: Any) -> set[str]:
+    """The names in a type: those of Kedi's own syntax, and of a Python one in backticks."""
+    names = set()
+    for node in _nodes(expr):
+        names.add(getattr(node, "name", ""))
+        code = getattr(node, "code", None)
+        if code:
+            with suppress(SyntaxError):
+                tree = ast.parse(code, mode="eval")
+                names |= {found.id for found in ast.walk(tree) if isinstance(found, ast.Name)}
+    return names
+
+
+def _nodes(tree: Any) -> Iterator[Any]:
+    """The parts of a parsed program, each once, from its top down."""
+    seen: set[int] = set()
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (list, tuple)):
+            pending += reversed(node)
+        elif isinstance(node, dict):
+            pending += reversed(node.values())
+        elif is_dataclass(node) and id(node) not in seen:
+            seen.add(id(node))
+            yield node
+            pending += [getattr(node, field.name) for field in reversed(fields(node))]
 
 
 def _refuse_generation(path: Path, program: Any) -> None:
@@ -145,20 +199,12 @@ _KEDI = frozenset({"kedi", "kedi_durable"})
 """A run records their versions (``runner.versions``), also when they run from a checkout."""
 
 
-def _code(node: Any) -> Iterator[str]:
+def _code(program: Any) -> Iterator[str]:
     """The Python in a parsed program: its prelude, blocks and lines, wherever they stand."""
-    if isinstance(node, (list, tuple)):
-        for item in node:
-            yield from _code(item)
-    elif isinstance(node, dict):
-        yield from _code(list(node.values()))
-    elif is_dataclass(node):
-        for field in fields(node):
-            value = getattr(node, field.name)
-            if isinstance(value, str) and field.name in ("prelude", "code"):
-                yield value
-            else:
-                yield from _code(value)
+    for node in _nodes(program):
+        for name in ("prelude", "code"):
+            if isinstance(code := getattr(node, name, None), str):
+                yield code
 
 
 def _python_files(code: Iterable[str], folder: Path) -> list[Path]:

@@ -28,7 +28,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -131,6 +131,20 @@ def owner_only(path: Path, mode: int) -> None:
         path.chmod(mode)
 
 
+def _keep_out_of_git(journal: Path) -> None:
+    """A commit of everything beside the program must not take the journal. Only Kedi's own folder
+    is told so: a journal somewhere else stands where its user wants it."""
+    if journal.parent.name != ".kedi":
+        return
+    ignored, line = journal.with_name(".gitignore"), f"/{journal.name}*"
+    with suppress(OSError):
+        rules = ignored.read_text(encoding="utf-8") if ignored.exists() else ""
+        if line in rules.splitlines() or "*" in rules.splitlines():
+            return
+        with ignored.open("a", encoding="utf-8") as out:
+            out.write(f"{chr(10) * (not rules.endswith(chr(10)) and bool(rules))}{line}\n")
+
+
 def file_name(run_id: str) -> str:
     """A name for the run's own files. A run id is told by its hash as well as its text: a disk may
     take ``Job`` and ``job`` for one name, and an id need not be a file name at all."""
@@ -159,6 +173,7 @@ class Journal:
     def __init__(self, path: str | os.PathLike[str], *, fullfsync: bool = True) -> None:
         self.path = Path(path).absolute()  # the program may change directory
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        _keep_out_of_git(self.path)
         with suppress(FileExistsError):
             self.path.touch(mode=0o600, exist_ok=False)
         for suffix in ("", "-wal", "-shm"):  # SQLite gives the two it makes the journal's mode
@@ -292,7 +307,7 @@ class Journal:
         self._queue.put(_STOP)
         self._thread.join()
         for run_id in [*self._held]:
-            self._let_go(run_id)
+            self.leave(run_id)
 
     def __enter__(self) -> Journal:
         return self
@@ -301,6 +316,24 @@ class Journal:
         self.close()
 
     # Runs -----------------------------------------------------------------------------------
+
+    def take(self, run_id: str) -> RunInfo | None:
+        """Keep ``run_id`` for this process, until it is released or left. Returns the run as it
+        stands in the journal (None: there is none). Raises :class:`RunInUse` when it goes on
+        somewhere else."""
+        for _ in range(10):
+            if run_id not in self._held:
+                lock = locks.take(self._lock_of(run_id))
+                if lock is None:
+                    time.sleep(0.02)  # one that asks for the run's state holds it for a moment
+                    continue
+                self._held[run_id] = lock
+            return next((run for run in self.runs() if run.run_id == run_id), None)
+        raise RunInUse(self._in_use(run_id))
+
+    def leave(self, run_id: str) -> None:
+        """Let others have the run, which stays as it is."""
+        locks.give_back(self._lock_of(run_id), self._held.pop(run_id))
 
     def claim_run(
         self,
@@ -312,21 +345,12 @@ class Journal:
         policy: str,
         artifact_lifetime: str | None = None,
     ) -> tuple[RunInfo | None, dict[str, RecordedUnit]]:
-        """Take ownership of ``run_id`` for this process and load what it recorded.
+        """Note that ``run_id`` runs in this process, and load what it recorded.
 
         Returns the run as it was before this call (None for a new run) and its recorded units.
         Raises :class:`RunInUse` when the run goes on somewhere else.
         """
-        for _ in range(10):
-            if run_id in self._held:
-                break
-            lock = locks.take(self._lock_of(run_id))
-            if lock is not None:
-                self._held[run_id] = lock
-            else:
-                time.sleep(0.02)  # one that asks for the run's state holds it for a moment
-        else:
-            raise RunInUse(self._in_use(run_id))
+        self.take(run_id)
         pid, host, now = os.getpid(), socket.gethostname(), time.time()
 
         def op(db: sqlite3.Connection) -> tuple[RunInfo | None, dict[str, RecordedUnit]]:
@@ -364,9 +388,6 @@ class Journal:
         folder.mkdir(mode=0o700, exist_ok=True)
         return folder / f"{file_name(run_id)}.lock"
 
-    def _let_go(self, run_id: str) -> None:
-        locks.give_back(self._lock_of(run_id), self._held.pop(run_id))
-
     def _in_use(self, run_id: str) -> str:
         run = next((run for run in self.runs() if run.run_id == run_id), None)
         if run is None or run.owner_pid is None:
@@ -399,7 +420,26 @@ class Journal:
 
         self.submit(op).result()
         if run_id in self._held:
-            self._let_go(run_id)
+            self.leave(run_id)
+
+    def forget(self, run_id: str) -> int:
+        """Take a run that does not go on out of the journal. Returns how many steps it had. The
+        file is written anew without them, if no other process is at work on it."""
+        self.take(run_id)
+
+        def op(db: sqlite3.Connection) -> int:
+            steps = db.execute("DELETE FROM units WHERE run_id = ?", (run_id,)).rowcount
+            db.execute("DELETE FROM inventories WHERE run_id = ?", (run_id,))
+            db.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+            return steps
+
+        try:
+            steps = self.submit(op).result()
+        finally:
+            self.leave(run_id)
+        with closing(sqlite3.connect(self.path)) as db, suppress(sqlite3.OperationalError):
+            db.execute("VACUUM")
+        return steps
 
     def update_files(self, run_id: str, *, files: str, edited: int) -> Future[None]:
         def op(db: sqlite3.Connection) -> None:

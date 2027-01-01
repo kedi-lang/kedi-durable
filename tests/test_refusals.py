@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from kedi.errors import KediExecutionError
+from kedi.lang.parser import parse_program
 
 from kedi_durable import seam
 from kedi_durable.engine import DurableError, DurableRun
@@ -10,18 +12,24 @@ from kedi_durable.program import program_files, refuse_unsupported
 from kedi_durable.runner import ProgramChanged, run
 from kedi_durable.store import Journal
 
+HELPER = "> profile: helper:\n  > instructions: Be brief.\n"
+
 
 @pytest.mark.parametrize(
     ("source", "what"),
     [
-        ("> session [chat]: helper:\n  > close\n", "> session"),
+        (f"{HELPER}> session [chat]: helper:\n  >> Greet the user.\n> close: chat\n", "> session"),
         ("[s: Stream[str]] << Tell a story\n= <s>\n", "Stream["),
         ("> settings:\n  early_fields: enabled\n[a] << hi\n", "early_fields"),
         ("> settings:\n  realtime: enabled\n", "realtime"),
         ("> profile: lead:\n    > subagent: helper\n", "> subagent:"),
-        ("> task [t]: helper:\n  Look it up.\n", "> task"),
+        (f"{HELPER}> task [t]: helper:\n    >> The issue is [x: str].\n", "> task"),
         ("> use: get_weather\n>> The forecast is [weather @get_weather].\n", "tool capture"),
         ("[speech: Audio] << Say hello\n= <speech>\n", "Audio"),
+        (">> Say [speech: list[Audio]].\n", "Audio"),
+        (">> Tell [s: `Stream[str]`].\n", "Stream["),
+        ("@f(x: str) -> Stream[str]:\n  = <x>\n", "Stream["),
+        ("[a @get_weather] << hi\n", "tool capture"),
         ("> history:\n    enabled: true\n    compaction_mode: native\n", "native compaction"),
         ("> history:\n    enabled: true\n    compaction_mode: `MODE`\n", "native compaction"),
         ("> profile: coder:\n    > codemode: enabled\n", "code mode"),
@@ -32,7 +40,7 @@ def test_programs_using_what_is_not_durable_are_refused_before_any_request(
     source: str, what: str
 ) -> None:
     with pytest.raises(DurableError, match="not durable yet") as info:
-        refuse_unsupported(Path("p.kedi"), source)
+        refuse_unsupported(Path("p.kedi"), parse_program(source))
     assert what in str(info.value)
 
 
@@ -45,12 +53,21 @@ def test_programs_using_what_is_not_durable_are_refused_before_any_request(
         "> approval: deny\n[a] << hi\n",
         "> codemode: disabled\n[a] << hi\n",
         "> history:\n    enabled: true\n    compaction_mode: disabled\n",
+        # Names that a prompt, a comment or Python only mentions.
+        "# > task or Stream[str]\n[a] << What is a \\> session?\n= `'Stream[str]'`\n",
+        "~Clip(sound: Audio)\n@f(x: Audio) -> str:\n  = `'a'`\n",
         # Approval handlers, judges, hooks and guards: their decisions are recorded.
-        "> approval: `approve`\n> hooks:\n    pre_tool_use: `check`\n> guards:\n    x: y\n",
+        "> approval: `approve`\n> hooks:\n    pre_tool_use: `check`\n> guards:\n    pre_tool_use: kind\n",
     ],
 )
 def test_a_plain_program_passes(source: str) -> None:
-    refuse_unsupported(Path("p.kedi"), source)
+    refuse_unsupported(Path("p.kedi"), parse_program(source))
+
+
+def test_the_first_line_that_is_not_durable_is_named() -> None:
+    source = "[a] << hi\n> codemode: enabled\n> settings:\n  realtime: enabled\n"
+    with pytest.raises(DurableError, match=r"p\.kedi:2 uses code mode"):
+        refuse_unsupported(Path("p.kedi"), parse_program(source))
 
 
 def test_an_imported_module_is_checked_and_is_part_of_the_program(tmp_path: Path) -> None:
@@ -184,17 +201,27 @@ def test_a_resume_with_other_package_versions_stops_unless_lenient(
 ) -> None:
     """A run's records hold objects of Kedi, Pydantic and the adapter: another version of one
     stops a strict resume and warns on a lenient one. A run recorded before versions were noted
-    names them as unknown."""
+    names them as unknown. The result of a finished run is read by any version."""
     from kedi_durable import runner
 
     program = tmp_path / "p.kedi"
-    program.write_text("= done\n")
+    program.write_text("```\nimport os\n```\n`os.environ['READY']`\n= done\n")
     journal = tmp_path / "j.sqlite"
     real = runner.versions()
     assert {"kedi", "pydantic", "pydantic-ai-slim", "langchain-core", "kedi-durable"} <= set(real)
     monkeypatch.setattr(runner, "versions", lambda: {**real, "kedi": "0.0.0"})
-    assert run(program, run_id="r", journal=journal).result == "done"
+    for run_id in ("r", "ended"):
+        with pytest.raises(KediExecutionError, match="READY"):
+            run(program, run_id=run_id, journal=journal)
+    monkeypatch.setenv("READY", "1")
+    assert run(program, run_id="ended", journal=journal).result == "done"
     monkeypatch.setattr(runner, "versions", lambda: real)
+    with Journal(journal, fullfsync=False) as store:
+        before = store.runs()
+        assert run(program, run_id="ended", journal=store).result == "done"
+        with pytest.raises(runner.RunChanged):
+            run(program, run_id="r", journal=store)
+        assert store.runs() == before  # neither start ran, and neither left a trace
     with pytest.raises(runner.RunChanged, match=rf"kedi 0\.0\.0 \(now {real['kedi']}\)"):
         run(program, run_id="r", journal=journal)
     lenient = run(program, run_id="r", journal=journal, divergence="lenient")
@@ -202,7 +229,9 @@ def test_a_resume_with_other_package_versions_stops_unless_lenient(
     assert "started with kedi 0.0.0" in capsys.readouterr().err
 
     monkeypatch.setattr(runner, "versions", dict)
-    assert run(program, run_id="old", journal=journal).result == "done"
+    monkeypatch.delenv("READY")
+    with pytest.raises(KediExecutionError, match="READY"):
+        run(program, run_id="old", journal=journal)
     monkeypatch.setattr(runner, "versions", lambda: real)
     with pytest.raises(runner.RunChanged, match=r"kedi unknown \(now "):
         run(program, run_id="old", journal=journal)

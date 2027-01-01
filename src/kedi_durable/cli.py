@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import secrets
 import shlex
+import shutil
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -17,7 +18,8 @@ from typing import Any
 import click
 
 from .errors import DurableError
-from .runner import DEFAULT_JOURNAL, run
+from .inventories import run_directory
+from .runner import DEFAULT_JOURNAL, Begun, run
 from .store import Journal, JournalError, RunInfo
 
 
@@ -36,11 +38,15 @@ def run_cli(
     again = shlex.join(["kedi", *(typed if run_id else _with_run_id(typed, name))])
     running = finished = False
 
-    def started(resumed: bool) -> None:
+    def started(begun: Begun) -> None:
         nonlocal running
+        if not quiet:
+            click.echo(_says(name, begun), err=True)
+        if begun.status == "finished":
+            return
         running = True
         if run_id is None:
-            click.echo(f"Durable run {name}. If it stops, continue it with:\n  {again}", err=True)
+            click.echo(f"If it stops, continue it with:\n  {again}", err=True)
         # Once Kedi has said what went wrong.
         click.get_current_context().call_on_close(
             lambda: finished or click.echo(f"Continue the run with:\n  {again}", err=True)
@@ -59,13 +65,23 @@ def run_cli(
             raise  # the program's: Kedi shows where
         raise click.ClickException(str(error)) from error
     finished = True
-    if outcome.resumed and not quiet:
+    if outcome.resumed and running and not quiet:
         counts = outcome.counts
         line = f"Continued {name}: {counts.replayed} steps replayed, {counts.live} live"
         if counts.rerun_interrupted:
             line += f" ({counts.rerun_interrupted} interrupted before)"
         click.echo(line, err=True)
     return outcome.result
+
+
+def _says(name: str, begun: Begun) -> str:
+    """Whether the name was the right one, before anything runs: a typo in it makes a new run."""
+    state = {
+        "new": "is new",
+        "goes on": f"goes on after {begun.steps} finished step{'s' * (begun.steps != 1)}",
+        "finished": "has finished already, and this is its result",
+    }[begun.status]
+    return f"Durable run {name} {state}. Journal: {begun.journal}"
 
 
 def _new_run_id(source: str) -> str:
@@ -83,18 +99,19 @@ def _with_run_id(typed: Sequence[str], run_id: str) -> list[str]:
 
 @click.command("kedi durable")
 @click.option("--list", "list_runs", is_flag=True, help="List the runs in the journal.")
-@click.option("--show", "run_id", metavar="RUN-ID", help="Show one run and its steps.")
+@click.option("--show", metavar="RUN-ID", help="Show one run and its steps.")
+@click.option("--forget", metavar="RUN-ID", help="Delete one run, its steps and its artifacts.")
 @click.pass_obj
-def _inspect(journal: Path, *, list_runs: bool, run_id: str | None) -> None:
+def _inspect(journal: Path, *, list_runs: bool, show: str | None, forget: str | None) -> None:
     """Look at the journal of durable runs."""
-    if list_runs == (run_id is not None):
-        raise click.UsageError("Give one of --list and --show RUN-ID.")
+    if [list_runs, show is not None, forget is not None].count(True) != 1:
+        raise click.UsageError("Give one of --list, --show RUN-ID and --forget RUN-ID.")
     if not journal.is_file():
         raise click.ClickException(f"There is no journal at {journal}.")
     try:
         with Journal(journal) as store:
-            runs = store.runs()
-            if run_id is None:
+            runs, run_id = store.runs(), show or forget
+            if list_runs:
                 _table(
                     ("RUN", "STATUS", "UPDATED", "PROGRAM"),
                     [(r.run_id, store.state(r), _time(r.updated_at), r.program) for r in runs],
@@ -103,10 +120,15 @@ def _inspect(journal: Path, *, list_runs: bool, run_id: str | None) -> None:
             info = next((r for r in runs if r.run_id == run_id), None)
             if info is None:
                 raise click.ClickException(f"{journal} has no run {run_id!r}.")
+            if forget is not None:
+                steps = store.forget(info.run_id)
+                shutil.rmtree(run_directory(store.path, info.run_id), ignore_errors=True)
+                click.echo(f"Deleted the run {info.run_id} and its {steps} steps.")
+                return
             _show(info, store.state(info))
             _table(
                 ("STATUS", "STEP", "WHAT"),
-                [(u.status, u.kind, u.label) for u in store.units(run_id).values()],
+                [(u.status, u.kind, u.label) for u in store.units(info.run_id).values()],
             )
     except JournalError as error:
         raise click.ClickException(str(error)) from error

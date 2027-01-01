@@ -29,6 +29,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 import kedi_durable
+from kedi_durable.store import Journal
 
 PROGRAMS = sorted((Path(__file__).parent / "programs").glob("*.kedi"))
 PARALLEL = [path for path in PROGRAMS if path.stem.startswith("tools_")]
@@ -123,6 +124,7 @@ def durable(program: Path, folder: Path, script: Script) -> Callable[..., str]:
         if run_id is None:
             return app.run_program_cli(str(program), adapter="pydantic", model=None, mode=mode)[1]
         journal = folder / "journal.sqlite"
+        _not_finished(journal, run_id)
         try:
             return str(kedi_durable.run(program, run_id=run_id, journal=journal, mode=mode).result)
         except (Cut, KediExecutionError) as error:
@@ -131,6 +133,17 @@ def durable(program: Path, folder: Path, script: Script) -> Callable[..., str]:
             return "cut"
 
     return run
+
+
+def _not_finished(journal: Path, run_id: str) -> None:
+    """As if the process had died as the run ended: a finished run only gives its result."""
+    with Journal(journal, fullfsync=False) as store:
+        for run in store.runs():
+            if run.run_id == run_id:
+                store.claim_run(
+                    run_id, program="", files=run.files, identity=run.identity, policy=run.policy
+                )
+                store.release_run(run_id, status="running")
 
 
 def same_as_plain(program: Path, folder: Path, script: Script, *, last_only: bool = False) -> None:

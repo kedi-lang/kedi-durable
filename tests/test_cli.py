@@ -59,7 +59,8 @@ def test_a_cut_run_continues_with_the_command_it_printed(folder: Path) -> None:
     ]
     run_id = again[3]
     assert re.fullmatch(r"steps-\d{8}-\d{6}-[0-9a-f]{4}", run_id)
-    assert run_id in cut.stderr.split("continue it with:")[0]
+    journal = folder.resolve() / ".kedi" / "durable.sqlite"
+    assert cut.stderr.startswith(f"Durable run {run_id} is new. Journal: {journal}\n")
 
     listed = kedi(folder, "durable", "--list").stdout.splitlines()
     assert listed[0].split() == ["RUN", "STATUS", "UPDATED", "PROGRAM"]
@@ -70,12 +71,21 @@ def test_a_cut_run_continues_with_the_command_it_printed(folder: Path) -> None:
     assert resumed.stderr.splitlines()[-1] == (
         f"Continued {run_id}: 2 steps replayed, 3 live (1 interrupted before)"
     )
+    assert resumed.stderr.startswith(
+        f"Durable run {run_id} goes on after 2 finished steps. Journal: {journal}\n"
+    )
     assert "continue it with" not in resumed.stderr
     shown = kedi(folder, "durable", "--show", run_id).stdout
-    assert re.search(r"^status +finished$", shown, re.M)
-    assert re.search(r"^done +python +Python at line 14 ", shown, re.M), shown
+    assert re.search(r"^status +finished$", shown, re.MULTILINE)
+    assert re.search(r"^done +python +Python at line 14 ", shown, re.MULTILINE), shown
     assert "error" not in shown
     # Finished: the same command answers from the journal, and `--quiet` says nothing.
+    ended = kedi(folder, *again, CUT="1")
+    assert (ended.returncode, ended.stdout, ended.stderr) == (
+        0,
+        "New York\n",
+        f"Durable run {run_id} has finished already, and this is its result. Journal: {journal}\n",
+    )
     whole = kedi(folder, *again, "--quiet", CUT="1")
     assert (whole.returncode, whole.stdout, whole.stderr) == (0, "New York\n", "")
 
@@ -86,7 +96,7 @@ def test_a_failed_run_says_how_to_continue_after_its_error(folder: Path) -> None
     error, hint = failed.stderr.split("Continue the run with:")
     assert "no network" in error and hint.strip() == "kedi steps.kedi --durable --run-id r1"
     shown = kedi(folder, "durable", "--show", "r1").stdout
-    assert re.search(r"^status +failed$", shown, re.M) and "no network" in shown
+    assert re.search(r"^status +failed$", shown, re.MULTILINE) and "no network" in shown
     assert kedi(folder, "steps.kedi", "--durable", "--run-id", "r1").returncode == 0
 
 
@@ -118,7 +128,9 @@ def test_a_run_is_continued_as_it_was_started(folder: Path) -> None:
     changed = kedi(folder, *run)
     assert changed.returncode == 1 and "pass --lenient" in changed.stderr
     assert re.search(
-        r"^r1 +failed ", kedi(folder, "durable", "--list", "--journal", "j.sqlite").stdout, re.M
+        r"^r1 +failed ",
+        kedi(folder, "durable", "--list", "--journal", "j.sqlite").stdout,
+        re.MULTILINE,
     )
     assert kedi(folder, *run, "--lenient").returncode == 0
 
@@ -130,10 +142,69 @@ def test_kedi_durable_says_what_it_cannot_show(folder: Path) -> None:
     assert kedi(folder, "steps.kedi", "--durable", "--run-id", "r1").returncode == 0
     unknown = kedi(folder, "durable", "--show", "r2")
     assert unknown.returncode == 1 and "has no run 'r2'" in unknown.stderr
-    for wrong in ([], ["--list", "--show", "r1"]):
+    for wrong in ([], ["--list", "--show", "r1"], ["--show", "r1", "--forget", "r1"]):
         neither = kedi(folder, "durable", *wrong)
-        assert neither.returncode == 2 and "Give one of --list and --show RUN-ID" in neither.stderr
+        assert neither.returncode == 2 and "Give one of --list, --show RUN-ID" in neither.stderr
     assert "--show RUN-ID" in kedi(folder, "durable", "--help").stdout
     (folder / "old.sqlite").write_text("not a journal")
     broken = kedi(folder, "durable", "--list", "--journal", "old.sqlite")
     assert broken.returncode == 1 and "old.sqlite" in broken.stderr
+
+
+def test_a_run_can_be_forgotten_with_all_it_held(folder: Path) -> None:
+    for city in ("Oslo", "Paris"):
+        kedi(folder, "steps.kedi", "--durable", "--run-id", city, "--city", f"secret-{city}")
+    kept = folder / ".kedi" / "durable.sqlite-artifacts"
+    for made in kept.glob("*"):
+        (made / "note").write_text("an artifact")
+    gone = kedi(folder, "durable", "--forget", "Oslo")
+    assert (gone.returncode, gone.stdout) == (0, "Deleted the run Oslo and its 5 steps.\n")
+    listed = kedi(folder, "durable", "--list").stdout
+    assert "Oslo" not in listed and "Paris" in listed
+    left = b"".join(path.read_bytes() for path in (folder / ".kedi").rglob("*") if path.is_file())
+    assert b"secret-Oslo" not in left and b"secret-Paris" in left
+    assert [path.name.partition("-")[0] for path in kept.glob("*")] in ([], ["Paris"])
+    again = kedi(folder, "durable", "--forget", "Oslo")
+    assert again.returncode == 1 and "has no run 'Oslo'" in again.stderr
+
+
+def test_a_run_that_goes_on_is_not_forgotten(folder: Path) -> None:
+    (folder / "steps.kedi").write_text(
+        "```\nimport pathlib, time\ndef wait():\n    pathlib.Path('here').touch()\n"
+        "    while not pathlib.Path('go').exists():\n        time.sleep(0.01)\n```\n"
+        "`wait()`\n= done\n"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", "from kedi.cli import main; main()", "steps.kedi", "--durable"]
+        + ["--run-id", "r1"],
+        cwd=folder,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(SRC), os.environ["PYTHONPATH"]])},
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ) as running:
+        while not (folder / "here").exists():
+            assert running.poll() is None
+        refused = kedi(folder, "durable", "--forget", "r1")
+        assert refused.returncode == 1 and "is running in process" in refused.stderr
+        (folder / "go").touch()
+    assert kedi(folder, "durable", "--forget", "r1").returncode == 0
+
+
+def test_a_commit_of_the_folder_leaves_the_journal_out(folder: Path) -> None:
+    def staged() -> set[str]:
+        said = subprocess.run(
+            ["git", "add", "--dry-run", "."], cwd=folder, capture_output=True, text=True, check=True
+        )
+        return set(re.findall(r"add '(.+)'", said.stdout))
+
+    subprocess.run(["git", "init", "--quiet"], cwd=folder, check=True)
+    (folder / ".kedi").mkdir()
+    (folder / ".kedi" / ".gitignore").write_text("mine")  # with no line end
+    kedi(folder, "steps.kedi", "--durable", CUT="1")
+    kedi(folder, "steps.kedi", "--durable")
+    (folder / ".kedi" / "subagents.json").write_text("{}")
+    assert staged() == {"steps.kedi", ".kedi/.gitignore", ".kedi/subagents.json"}
+    assert (folder / ".kedi" / ".gitignore").read_text() == "mine\n/durable.sqlite*\n"
+    # A journal that stands somewhere else is where its user wants it.
+    kedi(folder, "steps.kedi", "--durable", "--journal", "runs/j.sqlite")
+    assert "runs/j.sqlite" in staged()

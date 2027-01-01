@@ -151,13 +151,13 @@ def test_a_secret_from_the_environment_is_the_new_one_and_no_record_holds_it(
 [x] << one
 `send(x)`
 [y] << two
-`send(len(HEADERS["key"]))`
+`send(f"{y} {len(HEADERS['key'])}")`
 = <x> <y>
 """
     made = folder(program(block, body))
     assert made.start(dies_at=2, env={"KEY": "first-secret"}).died
     again = made.start(seed=seed, env={"KEY": "the-second-secret"})
-    assert (again.result, again.sent) == ("ok: one ok: two", ["ok: one", "24"]), again.error
+    assert (again.result, again.sent) == ("ok: one ok: two", ["ok: one", "ok: two 24"]), again.error
     kept = [path for path in (made.path / ".kedi").rglob("*") if path.is_file()]
     journal = b"".join(path.read_bytes() for path in kept)
     assert b"first-secret" not in journal and b"the-second-secret" not in journal
@@ -178,7 +178,7 @@ MAP = """
 > loop [x]: `{over}`:
   [y] << about <x>
 > map:
-  `send(x)`
+  `send(y)`
   `out.append(y)`
 = `out`
 """
@@ -217,8 +217,8 @@ def test_a_loop_meets_what_its_body_adds(folder: Callable[..., Folder], over: st
     body = f"""
 [rows: list[int]] = `[1, 2]`
 > loop [x]: `{over}`:
-  `send(x)`
   [y] << about <x>
+  `send(y)`
   `rows.append(len(rows) + 1) if len(rows) < 4 else None`
 = `rows`
 """
@@ -255,7 +255,7 @@ def test_a_function_goes_on_with_what_it_kept(
     body = """
 `send(add("Ankara"))`
 [x] << one
-`send(add("Oslo"))`
+`send(add(x))`
 [y] << two
 = `add("Izmir")`
 """
@@ -350,7 +350,7 @@ TYPO = program(
 [n: int] = `0`
 > loop [i]: `range(LIMIT)`:
   [x] << mail <i>
-  `send(i)`
+  `send(x)`
   `n += 1`
 = `jsn.dumps(n)`
 """,
@@ -380,7 +380,9 @@ def test_a_mended_program_does_not_do_again_what_it_did(
     assert "NameError" in (made.start().error or "")
     made.program = mend(made.program)
     again = made.start(divergence="lenient")
-    assert (again.result, again.sent, again.asked) == ("2", ["0", "1"], []), again.stderr
+    assert (again.result, again.sent, again.asked) == ("2", ["ok: mail 0", "ok: mail 1"], []), (
+        again.stderr
+    )
 
 
 @item(2)
@@ -391,16 +393,17 @@ def test_a_line_of_the_block_that_was_changed_counts(folder: Callable[..., Folde
         """
 > loop [row]: `FIRST`:
   [x] << hello <row>
-  `send(row)`
+  `send(x)`
 = `jsn.dumps(len(FIRST))`
 """,
     )
     made = folder(source, files=files)
-    assert made.start().sent == ["ada", "ben"]
+    assert made.start().sent == ["ok: hello ada", "ok: hello ben"]
     arrives(made)  # the rows of the first start hold; the new limit does too
     made.program = source.replace("LIMIT = 2", "LIMIT = 4").replace("jsn.dumps", "str")
     again = made.start(divergence="lenient")
-    assert (again.result, again.sent) == ("4", ["ada", "ben", "cem", "dan"]), again.stderr
+    sent = [f"ok: hello {name}" for name in ("ada", "ben", "cem", "dan")]
+    assert (again.result, again.sent) == ("4", sent), again.stderr
 
 
 @item(5)
@@ -412,8 +415,8 @@ def test_nothing_finished_runs_again_before_somebody_says_so(
     made.start()
     made.program = TYPO.replace("mail <i>", "letter <i>").replace("jsn.dumps(n)", "str(n)")
     again = made.start(divergence="lenient")
-    assert again.sent == ["0", "1"], "it sent the mails again, and asked nobody"
-    assert "send(i)" in (again.error or "")
+    assert again.sent == ["ok: mail 0", "ok: mail 1"], "it sent others too, and asked nobody"
+    assert "send(x)" in (again.error or "")
 
 
 @item(29)
@@ -529,30 +532,26 @@ def test_a_value_no_record_can_hold_is_refused_at_the_first_start(
     ],
 )
 def test_what_a_program_draws_from_goes_on(folder: Callable[..., Folder], line: str) -> None:
-    body = "`send(draw())`\n[x] << one\n`send(draw())`\n[y] << two\n= `draw()`"
+    body = "`send(draw())`\n[x] << one\n`send(f'{x} {draw()}')`\n[y] << two\n= `f'{y} {draw()}'`"
     goes_on(folder(program(line, body)))
 
 
 # What the program says, and what it holds ---------------------------------------------------------
 
 
-@item(9)
-def test_every_start_says_what_it_is(folder: Callable[..., Folder]) -> None:
+def test_a_run_that_has_finished_gives_its_result_and_runs_nothing(
+    folder: Callable[..., Folder],
+) -> None:
     made = folder(program('print("the block ran")', "[x] << one\n`send(x)`\n[y] << two\n= <y>"))
-    journal = str(made.path / ".kedi" / "durable.sqlite")
-    first = made.start(dies_at=2)
-    assert "run 'run' is new" in first.stderr and journal in first.stderr
-    again = made.start()
-    assert "run 'run' goes on" in again.stderr and journal in again.stderr
+    assert "the block ran" in made.start(dies_at=2).stdout
+    assert "the block ran" in made.start().stdout
     ended = made.start()
-    assert "run 'run' has finished" in ended.stderr and journal in ended.stderr
-    assert (ended.result, "the block ran" in ended.stdout) == ("ok: two", False)
+    assert (ended.result, ended.stdout, ended.asked) == ("ok: two", "", [])
 
 
 @pytest.mark.parametrize(
-    "line", ["# Stream[str] docs", "`'Stream[str]'`", "[x] << what is Stream[str]?"]
+    "line", ["# Stream[str] docs", "`'> session'`", "[x] << what is a \\> task?"]
 )
-@item(14)
 def test_a_name_that_is_only_mentioned_refuses_nothing(
     folder: Callable[..., Folder], line: str
 ) -> None:

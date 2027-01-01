@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from ._version import __version__
 from .engine import DivergenceMode, DurableRun, InterruptedTools, UnitCounts
@@ -45,6 +45,15 @@ class ProgramChanged(DurableError):
 class RunChanged(DurableError):
     """A resume asked for another adapter, model, mode or arguments than the run started with,
     or runs with other versions of the packages its records hold objects of."""
+
+
+@dataclass(frozen=True)
+class Begun:
+    """What a start found in the journal."""
+
+    status: Literal["new", "goes on", "finished"]
+    journal: Path
+    steps: int  # that had ended by then
 
 
 @dataclass(frozen=True)
@@ -105,7 +114,8 @@ def _check_resume(
     before: RunInfo, files: dict[str, str], identity: dict[str, Any], divergence: DivergenceMode
 ) -> None:
     """A run's records answer the run it started as. A lenient resume reads them with other
-    package versions, and runs what changed in the program live."""
+    package versions, and runs what changed in the program live. The result of a run that has
+    finished is read by any version."""
     wrote = json.loads(before.identity)
     changed = [
         f"other {name}"
@@ -125,6 +135,8 @@ def _check_resume(
         for name, now in identity["versions"].items()
         if wrote_with.get(name) != now
     )
+    if _has_finished(before, files):
+        return
     if moved and divergence == "strict":
         raise RunChanged(
             f"run {before.run_id!r} started with {moved}. Its records hold objects those versions "
@@ -148,6 +160,10 @@ def _check_resume(
         )
 
 
+def _has_finished(before: RunInfo, files: dict[str, str]) -> bool:
+    return before.status == "finished" and json.loads(before.files) == files
+
+
 def _open(
     store: Journal,
     run_id: str,
@@ -158,10 +174,21 @@ def _open(
     divergence: DivergenceMode,
     lifetime: str | None,
     confirm: Callable[[str], bool] | None,
-) -> tuple[DurableRun, bool]:
-    """Claim the run in the journal, with what it recorded; and whether it is resumed."""
+) -> tuple[DurableRun | None, RunInfo | None]:
+    """Claim the run in the journal, with what it recorded (None: it has finished); and the run as
+    it was before. A start that does not run the program changes nothing there."""
     policy, edited = interrupted_tools or "rerun", 0
-    before, recorded = store.claim_run(
+    before = store.take(run_id)
+    if before is not None:
+        try:
+            _check_resume(before, files, identity, divergence)
+        except DurableError:
+            store.leave(run_id)
+            raise
+        if _has_finished(before, files):
+            store.leave(run_id)
+            return None, before
+    _, recorded = store.claim_run(
         run_id,
         program=str(path),
         files=json.dumps(files, sort_keys=True),
@@ -170,14 +197,6 @@ def _open(
         artifact_lifetime=lifetime,
     )
     if before is not None:
-        try:
-            _check_resume(before, files, identity, divergence)
-        except DurableError:
-            # A resume that stops before it runs changes nothing.
-            store.release_run(
-                run_id, status=before.status, result=before.result, error=before.error
-            )
-            raise
         edited = before.edited
         if json.loads(before.files) != files:
             edited = max((unit.seq for unit in recorded.values()), default=0)
@@ -206,7 +225,7 @@ def _open(
             "default" if lifetime is None else "keep" if lifetime == "keep" else float(lifetime),
         ),
     )
-    return durable, before is not None
+    return durable, before
 
 
 def _recorded(store: Journal, durable: DurableRun, program: Callable[[], str]) -> str | None:
@@ -238,6 +257,13 @@ def _recorded(store: Journal, durable: DurableRun, program: Callable[[], str]) -
             store.release_run(durable.run_id, status=status, result=result, error=error)
 
 
+def _begun(store: Journal, durable: DurableRun | None, before: RunInfo | None) -> Begun:
+    if durable is None:
+        return Begun("finished", store.path, 0)
+    ended = sum(unit.status == "done" for unit in durable.recorded.values())
+    return Begun("new" if before is None else "goes on", store.path, ended)
+
+
 def run(
     source: str | os.PathLike[str],
     *,
@@ -253,9 +279,10 @@ def run(
     confirm: Callable[[str], bool] | None = None,
     keep_artifacts: bool = False,
     artifact_expiry: str | float | None = None,
-    started: Callable[[bool], None] | None = None,
+    started: Callable[[Begun], None] | None = None,
 ) -> Outcome:
-    """Run ``source`` under ``run_id``, resuming it if the journal already has that run.
+    """Run ``source`` under ``run_id``, resuming it if the journal already has that run. One that
+    has finished does not run again: its result is in the journal.
 
     ``interrupted_tools`` defaults to the policy the run recorded when it started (``rerun`` for a
     new run); passing it on a resume replaces the recorded policy.
@@ -267,7 +294,7 @@ def run(
     passed on a resume replaces it.
 
     ``forms`` are the forms the program's groups run in (``kedi --forms``). ``started`` is called
-    once, just before the program runs, with whether the run is resumed.
+    once, before the program runs, with what the journal has of the run.
     """
     if interrupted_tools not in (None, "rerun", "ask"):
         raise ValueError("interrupted_tools must be 'rerun' or 'ask'")
@@ -296,7 +323,7 @@ def run(
     store = owned or cast(Journal, journal)
     try:
         while True:
-            durable, resumed = _open(
+            durable, before = _open(
                 store,
                 run_id,
                 path,
@@ -308,11 +335,13 @@ def run(
                 confirm,
             )
             if started is not None:
-                started(resumed)
+                started(_begun(store, durable, before))
                 started = None
+            if durable is None:
+                return Outcome(run_id, (before and before.result) or "", True, UnitCounts())
             result = _recorded(store, durable, program)
             if result is not None:
-                return Outcome(run_id, result, resumed, durable.counts)
+                return Outcome(run_id, result, before is not None, durable.counts)
     finally:
         if owned is not None:
             owned.close()

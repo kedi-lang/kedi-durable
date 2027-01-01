@@ -28,15 +28,19 @@ uv run kedi durable --help
 kedi report.kedi --durable --city Ankara
 ```
 
-Kedi names the run and says, on standard error, how to continue it:
+Every start says on standard error which run it is, whether that one is new, and where the journal
+is:
 
 ```text
-Durable run report-20261223-091502-3fa2. If it stops, continue it with:
+Durable run report-20261223-091502-3fa2 is new. Journal: /home/ada/reports/.kedi/durable.sqlite
+If it stops, continue it with:
   kedi report.kedi --durable --run-id report-20261223-091502-3fa2 --city Ankara
 ```
 
 Standard output carries the program's result only. `--run-id ID` gives a run a name of your own;
-the name of a recorded run continues that run. It continues as it was started: with the same
+the name of a recorded run continues that run (`goes on after 12 finished steps`). One that has
+finished runs nothing again: it prints the result in the journal and says so. So a job that runs
+every night needs a name for each night. A run continues as it was started: with the same
 program, arguments, adapter, model, mode and forms, or it stops and says what differs. Start it
 from the same folder: the journal is looked for there, the program's relative paths begin there,
 and a cut turn of Codex or Claude goes on in the folder it ran in. The run does not record that
@@ -60,7 +64,11 @@ Look at the journal:
 ```sh
 kedi durable --list
 kedi durable --show report-20261223-091502-3fa2
+kedi durable --forget report-20261223-091502-3fa2
 ```
+
+`--forget` deletes a run, its steps and its artifacts. The journal holds what the run read and
+made in the clear, and Kedi keeps it out of Git with a `.gitignore` in `.kedi/`.
 
 A run is `running`, `finished`, `failed`, `interrupted` (Ctrl-C), or `stopped`: its process died.
 
@@ -79,7 +87,7 @@ print(outcome.result)
 ```
 
 The journal is one SQLite file. Its schema is version 20: a journal an older kedi-durable wrote is
-refused, so use a new journal file.
+refused. Finish your runs before you upgrade, and start with a new journal file then.
 
 ## What is recorded
 
