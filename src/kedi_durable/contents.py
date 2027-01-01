@@ -222,6 +222,13 @@ def atom(value: Any) -> tuple[type, Any]:
     return type(value), repr(value) if isinstance(value, (float, complex)) else value
 
 
+def lasting(mark: Any) -> bytes | None:
+    """A mark that tells the state in another process too. None: there is none (a function)."""
+    if type(mark) is tuple and mark[0] in ATOMS:
+        return hashlib.sha256(repr(mark).encode()).digest()
+    return mark if isinstance(mark, bytes) else None
+
+
 def state(value: Any, runtime: Any, own: Own = NOTHING) -> str | None:
     """The fingerprint of what ``value`` holds now, to tell on replay whether a binding is in the
     state a unit found it in. None when that cannot be told."""

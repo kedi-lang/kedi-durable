@@ -261,13 +261,33 @@ refused. Finish your runs before you upgrade, and start with a new journal file 
   private to an imported module) is refused the same way. So is a value of a class that pickle
   writes and cannot load again: the first object of a class with a pickling of its own is loaded
   back once to tell. A journal holds pickles: load only journals you wrote.
-- **The prelude's values:** the prelude runs again on every attempt, so a list it defines starts
-  empty again. What the program does to such a value is recorded with the unit that did it: a
-  Python line, a tool, a hook's or an approval's handler, a harness's turn (its own tools' hooks
-  and approvals). A resume puts the value in the state each unit left it in, as it comes to the
-  units, so it ends as it would have without the crash. The same goes for what a class or a
-  function of the prelude keeps in an attribute, and for the preludes of the modules the program
-  imports.
+- **The data the program begins with:** the prelude runs again on every attempt, and could read a
+  file that changed since, the clock, or pick at random. So the run records what it made at the first
+  start. A resume puts that back, and says so when the prelude made something else.
+  - After an edit, what the changed lines of the prelude make is new, with all that is made from it.
+    The rest stays as it was.
+  - **Values from the environment** are new on every start, and no record holds them:
+    `KEY = os.environ["KEY"]`, a header with the key in it. Data that was loaded with a key is
+    recorded, and the key is not. What is made from a variable that is no secret (`CITY`) is new when
+    that says something else. A secret is told by its variable's name (`API_KEY`, `DB_PASSWORD`), or
+    by a user and password in a URL; a prelude value that holds its text is not recorded either.
+    (What a step returns is, whatever it holds: see *Secrets*.)
+  - What no record can hold (a connection, a client) is made by every attempt. The line that makes it
+    runs again if it reads something that was put back: `sqlite3.connect(f"{RUN}.db")` opens the file
+    of the first start.
+  - Of a value of more than 16 MiB the run records a fingerprint. If a resume makes another one it
+    stops and names it; `--lenient` goes on with the new one.
+- **The prelude's values:** what the program does to a list that the prelude defines is recorded with
+  the unit that did it: a Python line, a tool, a hook's or an approval's handler, a harness's turn
+  (its own tools' hooks and approvals). A resume puts the value in the state each unit left it in, as
+  it comes to the units, so it ends as it would have without the crash. The same goes for what a
+  class or a function of the prelude keeps: in an attribute, in a variable that it closes over (a
+  counter with `nonlocal`), in the default of a parameter (`def add(x, seen=[])`).
+- **The preludes of imported modules, and the program's own Python files,** are all treated like
+  that: a list in `notes.py`, a counter of it. Its own are the files that an edit of counts as one of
+  the program: those beside it, on `PYTHONPATH`, or of an editable install. A file that a line imports
+  first, in the middle of a run, is imported at the start of a resume.
+- **Objects in the prelude's values:**
   - A prelude value that holds another one still holds that object after a resume, and so does a
     binding that is one (`` [log: Any] = `LOG` ``) or a method of one (`` `STORE.note` ``). One
     that nothing can change (a run's id, a date) keeps the first attempt's value in a binding.
@@ -285,8 +305,8 @@ refused. Finish your runs before you upgrade, and start with a new journal file 
     one call finished and the other was cut. A tool whose code cannot reach the value does not
     count. The same goes for a list in a binding that Python lines change at the same time.
   - What code can reach is told from the names in it and the objects it holds; `globals()`,
-    `eval` and `exec` reach everything. A change by another way (through a Python module that was
-    given the prelude's list) is found only when a tool, a handler or a turn ends, and is not told
+    `eval` and `exec` reach everything. A change by another way (through a library that was given
+    the prelude's list) is found only when a tool, a handler or a turn ends, and is not told
     apart from the work of those that run at that moment: after a crash it can be missing, or
     there twice.
   - A record holds the whole value, so a log of a thousand lines is written a thousand times.
@@ -505,7 +525,7 @@ Known gaps:
     `read_only`). Otherwise the stop's message names what would, and the run goes back with
     `--go-back`, or once you say yes with `--lenient` on a terminal. All of more than 800 such
     stops of generated programs came out as an uncut run does.
-    - The program starts over in the same process, so an imported Python module keeps what the lines
+    - The program starts over in the same process, so an installed Python module keeps what the lines
       before the stop did to it.
     - A run does not go back past a harness turn (Codex, Claude, ACP, A2A), or past a call that ran in
       one: the harness keeps what its turn did. It stops there, and says so.
@@ -515,8 +535,7 @@ Known gaps:
   - An object that cannot get its recorded contents in place (an iterator), and that something
     else holds, stops the resume.
   - Not told: a tuple or a `frozenset` can be another one after a resume, with the same objects in
-    it. An object that only a function's default or closure still holds keeps what it was made
-    with.
+    it.
 - **Secrets:** the journal holds what units recorded, in the clear: a model's answers, tool
   results, and the values Python computed, a directive's value included (a computed
   `extra_headers` with a key in it). So only you can open it: a run closes the journal, SQLite's
@@ -545,8 +564,9 @@ Known gaps:
   run when it is for one of the harness's own tools, and on Claude for a Kedi tool too: after a
   crash the harness goes on with that turn, and does not make the finished steps again. (On a
   JSON-RPC bridge the turn is sent again, so there it is recorded.)
-- **What Python keeps to itself:** what an imported Python module holds, a closure's variables, a
-  function's cache. A resume starts from what the program makes again. That goes for the module
+- **What Python keeps to itself:** what an installed Python module holds, a function's cache, and
+  what a function keeps that only a list or an object holds (`HANDLERS = {"add": counter()}`). A
+  resume starts from what the program makes again. That goes for the module
   `random` too, whose functions (`random.choice`) share one generator: after `random.seed(42)` in
   the prelude, a resume draws the first numbers again. A generator the prelude makes
   (`DICE = random.Random(42)`) goes on where it was.

@@ -470,7 +470,7 @@ class DurableHook:
         self._runtime = runtime
         run = self._active()
         if run is not None:
-            run.preludes.started(runtime, nested=current_unit() is not None)
+            run.started(runtime, nested=current_unit() is not None)
 
     def run_finished(self, runtime: Any, error: BaseException | None) -> None:
         self._programs.remove(runtime)
@@ -1323,7 +1323,7 @@ class DurableHook:
             """Its turn has come: the bindings, and the preludes' values, are as those before it
             left them."""
             names = bindings.settled_inputs(python) if waited else inputs
-            unit.code = Line(runtime, python.names(), names)
+            unit.code = Line(runtime, python.names(), names, python.code)
             record = run.recorded.get(unit.key)
             if record is not None and record.payload is not None:
                 late = run.order.is_late(unit.key)
@@ -1339,7 +1339,7 @@ class DurableHook:
                 unit.astray = replay.astray(run, unit.label)
 
         def runs() -> None:
-            unit.code = Line(runtime, python.names(), python.bindings())
+            unit.code = Line(runtime, python.names(), python.bindings(), python.code)
 
         unit.begins, unit.comes, unit.runs = begins, comes, runs
         live: list[Any] = []

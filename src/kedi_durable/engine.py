@@ -58,6 +58,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial, wraps
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Literal, NoReturn, cast
 
@@ -72,9 +73,11 @@ from .errors import (
     RequestFailed,
     UnknownOutcome,
 )
+from .first import First
 from .known import Answer
 from .naming import INSIDE, around, within
 from .order import Order
+from .own_files import OwnModule
 from .prelude import Preludes
 from .sites import Versions
 from .steps import Steps
@@ -173,6 +176,7 @@ class DurableRun:
     recorded: dict[str, RecordedUnit]
     path: Callable[[], str]
     versions: Versions = field(default_factory=lambda: Versions(Path(), {1: {}}))
+    first: First | None = None
     interrupted_tools: InterruptedTools = "rerun"
     divergence: DivergenceMode = "strict"
     go_back: bool = False  # finished units may run again, and nobody is asked about it
@@ -208,11 +212,25 @@ class DurableRun:
             asked_again=self._asks_again,
             conflict=self._conflict,
             gone=gone,
+            first=self.first,
         )
         self.order = Order(
             self.recorded, lambda key: None if key in gone else self.preludes.place(key)
         )
         self.steps = Steps()
+
+    def started(self, runtime: Any, *, nested: bool) -> None:
+        """A program starts, its preludes have run. Or a Python file of it was imported, and has."""
+        try:
+            if self.first is not None and not isinstance(runtime, OwnModule) and not nested:
+                for module in self.first.late():
+                    with suppress(ImportError):  # the line that imported it may do so again
+                        import_module(module)
+            made = self.preludes.started(runtime, nested=nested)
+        except DurableError as error:
+            raise self.stop(error) from error.__cause__
+        if made:  # before anything that is built on it
+            self._kept(self.journal.put_made(self.run_id, self.versions.now, made))
 
     # Naming ----------------------------------------------------------------------------------
 

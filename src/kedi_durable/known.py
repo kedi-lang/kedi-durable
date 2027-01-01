@@ -23,6 +23,7 @@ resume gives these contents to the objects it has, and makes those that it does 
 
 from __future__ import annotations
 
+import copy
 import pickle
 from collections.abc import Callable, Iterable, Mapping, Set
 from dataclasses import dataclass
@@ -115,6 +116,14 @@ class Known:
         self._made: dict[Name, Any] = {}  # the values as the preludes made them
         self._first: dict[Name, list[tuple[int, Any]]] = {}  # and what was in them
         self._looked_into: set[str] = set()  # see `look_up`
+
+    def copy(self) -> Known:
+        """The same, which goes on by itself."""
+        other = copy.copy(self)
+        for name, value in vars(self).items():
+            if type(value) in (dict, set):
+                setattr(other, name, value.copy())
+        return other
 
     def recorded(self, key: str, seq: int) -> None:
         self._units[seq] = key

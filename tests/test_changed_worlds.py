@@ -55,7 +55,6 @@ def arrives(folder: Folder) -> None:
 = <n> files
 """,
             id="files_it_takes_away",
-            marks=item(2),
         ),
         pytest.param(
             'from pathlib import Path\nFILES = sorted(Path("inbox").glob("*.txt"))',
@@ -70,7 +69,6 @@ def arrives(folder: Folder) -> None:
 = <n> files
 """,
             id="files_a_binding_holds",
-            marks=item(2),
         ),
         pytest.param(
             'ROWS = open("rows.csv").read().split()',
@@ -83,7 +81,6 @@ def arrives(folder: Folder) -> None:
 = <n> mails
 """,
             id="rows_of_a_table",
-            marks=item(2),
         ),
         pytest.param(
             'CITY = open("city").read()\nBOOK = {"city": CITY, "seen": []}\nSEEN = BOOK["seen"]',
@@ -95,7 +92,6 @@ def arrives(folder: Folder) -> None:
 = `f"{BOOK} {SEEN is BOOK['seen']}"`
 """,
             id="values_that_share_an_object",
-            marks=item(2),
         ),
     ],
 )
@@ -119,12 +115,12 @@ def test_what_a_line_read_stays_as_it_was(folder: Callable[..., Folder]) -> None
     goes_on(folder(program("from pathlib import Path", body), files=INBOX), arrives, first=2)
 
 
-@item(2)
 def test_chance_and_the_clock_are_those_of_the_first_start(folder: Callable[..., Folder]) -> None:
     block = """
 import random, time, uuid
 PICKED = random.sample(range(1000), 3)
 NAME = f"{time.time_ns()}-{uuid.uuid4().hex}"
+print(NAME, PICKED)
 """
     body = """
 > loop [i]: `PICKED`:
@@ -135,11 +131,12 @@ NAME = f"{time.time_ns()}-{uuid.uuid4().hex}"
     made = folder(program(block, body))
     for step in range(1, 8):
         cut = made.copy(f"cut-{step}")
-        assert cut.start(dies_at=step).died
-        began = cut.sent
-        again = cut.start()
-        name, picked = (again.result or " ").split(" ", 1)
-        assert again.sent == [f"{name} {i} ok: about {i}" for i in eval(picked)], began
+        began = cut.start(dies_at=step)
+        again = cut.start(seed=2)
+        assert began.died and (again.result, again.error) == (began.stdout.strip(), None)
+        name, picked = began.stdout.strip().split(" ", 1)
+        assert again.sent == [f"{name} {i} ok: about {i}" for i in eval(picked)]
+        assert "made another NAME and PICKED" in again.stderr
 
 
 @pytest.mark.parametrize("seed", [1, 2])
@@ -246,11 +243,8 @@ def test_a_loop_meets_what_its_body_adds(folder: Callable[..., Folder], over: st
 )
 @pytest.mark.parametrize("where", ["module", "block"])
 def test_a_function_goes_on_with_what_it_kept(
-    folder: Callable[..., Folder], notes: str, where: str, request: pytest.FixtureRequest
+    folder: Callable[..., Folder], notes: str, where: str
 ) -> None:
-    kept_by_name = "a_list" in request.node.name or "a_global" in request.node.name
-    if where == "module" or not kept_by_name:
-        request.applymarker(item(3))
     block = "from notes import add" if where == "module" else notes
     body = """
 `send(add("Ankara"))`
@@ -382,7 +376,6 @@ def test_a_mended_program_does_not_do_again_what_it_did(
     )
 
 
-@item(2)
 def test_a_line_of_the_block_that_was_changed_counts(folder: Callable[..., Folder]) -> None:
     files = {"rows.csv": "ada\nben\ncem\ndan\n"}
     source = program(

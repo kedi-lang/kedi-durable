@@ -51,25 +51,27 @@ Not seen: a value pickle cannot write from the start (a connection, a lock), and
 
 from __future__ import annotations
 
-import hashlib
 import pickle
 import threading
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Iterator, Mapping, Set
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from math import inf
 from operator import attrgetter
 from typing import Any, NoReturn
 
 from . import codec
-from .contents import BUSY, OPAQUE, Look, atom, look
+from .contents import BUSY, OPAQUE, Look, atom, lasting, look
 from .errors import Unrecordable
+from .first import First, Start, listed
 from .known import Answer, Given, Known, Lost, can_be_named
 from .naming import around, within
 from .objects import ATOMS, comes_in_parts, is_definition, is_same_view, writes_itself
-from .reach import GONE, Line, Name, Values, adopted_name, is_adopted
+from .own_files import PYTHON, OwnModule
+from .reach import GONE, Line, Name, Values, adopted_name, is_adopted, part, put, said
 from .store import RecordedUnit
+from .tables import Assembly
 from .writes import Writes
 
 
@@ -155,11 +157,13 @@ class Preludes:
         asked_again: Callable[[str], bool],
         conflict: Callable[[str, int | None], NoReturn],
         gone: Set[str] = frozenset(),
+        first: First | None = None,
     ) -> None:
         self.lock = threading.RLock()
         self._recorded = recorded
         self._writes = writes
         self._conflict = conflict
+        self._first = first
         self._modules: dict[str, Any] = {}  # each module's runtime
         self._main = ""  # the program, among them
         self._nested: set[str] = set()  # those of a program that a unit runs
@@ -167,7 +171,7 @@ class Preludes:
         self._adopted: dict[Name, Any] = {}  # the values of bindings, see `_adopt`
         self._own = codec.NOTHING, codec.NOTHING.names  # and the names it was made of
         self._held: dict[Name, _Held] = {}
-        self._known = Known(recorded, lambda module: self._now.modules[module])
+        self._known = Known(recorded, self._module)
         self._restoring: dict[int, Any] = {}  # handlers that are told of recorded answers
         self._running: dict[str, _Running] = {}  # and those that were cancelled
         # What earlier attempts recorded, and this one has not undone:
@@ -183,18 +187,105 @@ class Preludes:
         self._changed_before: dict[str, dict[Name, bytes | None]] = {}
         self._load(asked_again, gone)
 
-    def started(self, runtime: Any, *, nested: bool = False) -> None:
+    def started(self, runtime: Any, *, nested: bool = False) -> dict[str, bytes]:
         """A program starts: its prelude has run, and those of its modules (a module's own code
-        runs when it is imported, before the program does). ``nested``: a unit of the run runs it,
-        and no record holds what it does to its own preludes, so a change of that stops the run."""
+        runs when it is imported, before the program does). Or a Python file of the program has run
+        (an :class:`~kedi_durable.own_files.OwnModule`). ``nested``: a unit of the run runs it,
+        and no record holds what it does to its own preludes, so a change of that stops the run.
+
+        What they made is put back as the first start made it. Returns that for the journal, by
+        module, where it does not have it yet."""
         with self.lock:
             modules = {runtime.module_name: runtime, **runtime._module_runtimes}
             if nested:
                 modules = {f"{id(runtime)}>{name}": owner for name, owner in modules.items()}
                 self._nested.update(modules)
-            else:
+            elif not isinstance(runtime, OwnModule):
                 self._main = runtime.module_name
             self._modules.update(modules)
+            began = self._now.modules.keys()
+            before = {name: replace(held) for name, held in self._held.items()}, self._known.copy()
+            looks = self._meets(modules, nested=nested)
+            if nested or self._first is None:
+                return {}
+            starting = self._now.modules.keys() - began  # (one being imported has no prelude yet)
+            known = {n: owner for n, owner in self._now.modules.items() if n not in self._nested}
+            self._first.starts(known, starting, self._sharing, late=bool(self._running))
+            looks = self._as_first_made(self._first, before, modules, looks)
+            made = self._first.record(self._start(looks))
+            for name in looks:
+                self._held[name].pinned = self._held[name].pinned or name[0] in starting
+            return made
+
+    def _as_first_made(
+        self,
+        first: First,
+        before: tuple[dict[Name, _Held], Known],
+        modules: dict[str, Any],
+        looks: dict[Name, Look],
+    ) -> dict[Name, Look]:
+        """``before``: what was known before these preludes ran."""
+
+        def meets() -> dict[Name, Look]:
+            held, known = before
+            self._held, self._known = {n: replace(each) for n, each in held.items()}, known.copy()
+            return self._meets(modules)
+
+        others = first.differing(self._start(looks))
+        large = first.too_large(others)
+        if large and not first.lenient:
+            self._conflict(
+                f"the prelude's {listed(map(repr, large))} changed since the first start, and the "
+                "journal does not keep a value of that size to give it back. Let the program read "
+                "the same data again, or go on with this data (--lenient)",
+                None,
+            )
+        others &= first.tables().keys()
+        if not others:
+            return looks
+        first.tell(others)
+        self._gives_first(first)
+        lines = first.again(others)
+        if lines:
+            first.run(lines)
+            if first.differing(self._start(meets())):
+                self._gives_first(first)
+        return meets()
+
+    def _start(self, looks: dict[Name, Look]) -> Start:
+        own = codec.Own(self._known.names, self._known.defined)
+        return Start(self._now.now, looks, own, self._module)
+
+    def _module(self, name: str) -> Any:
+        """The owner of a module's values."""
+        found = self._now.modules.get(name)
+        if found is None:
+            self._conflict(
+                f"a record holds values of {_called(name)}, which this attempt did not import", None
+            )
+        return found
+
+    def _sharing(self, names: Set[Name]) -> set[Name]:
+        """The values that hold an object together with one of these."""
+        shown = self._known.shown
+        mine = (name for name in self._held if (name[0], name[1].partition(".")[0]) in names)
+        return {o for name in mine for i in self._known.showing(name) for o in shown[i]}
+
+    def _gives_first(self, first: First) -> None:
+        """The values are what the first start made, in the objects of this one."""
+        tables = first.tables()
+        assembly = Assembly(self._known.there, self._known.look_up, {})
+        try:
+            for name, found in tables.items():
+                assembly.add(found, self._modules[name[0]])
+            for name, (value, _) in zip(tables, assembly.put_together()):
+                self._stand(name, value)
+        except Unrecordable as error:
+            self._conflict(f"what the prelude made first cannot be given back: {error}", None)
+
+    def _meets(self, modules: dict[str, Any], *, nested: bool = False) -> dict[Name, Look]:
+        """The values that the preludes of these modules made."""
+        with self.lock:
             self._look()
             now = {name: v for name, v in self._now.now.items() if name[0] in modules}
             new = {name: v for name, v in now.items() if v is not self._as_held(name).value}
@@ -213,6 +304,7 @@ class Preludes:
                 self._held[name].seen(found)
                 if name in new:
                     self._held[name].first = found.mark
+            return looks
 
     # The values as they are -------------------------------------------------------------------
 
@@ -455,7 +547,7 @@ class Preludes:
         again = not any(outer.startswith("turn:") for outer in around)
         return {
             name: _Found(
-                _lasting(found.mark),
+                lasting(found.mark),
                 self._known.fresh(found) if again else {},
                 self._is_aside(name, found),
             )
@@ -759,10 +851,10 @@ class Preludes:
             self._ended[unit.key] = place
         else:
             self._ended.pop(unit.key, None)
-        marks = {n: None if found[n].renewed else _lasting(found[n].mark) for n in said}
+        marks = {n: None if found[n].renewed else lasting(found[n].mark) for n in said}
         self._changed_before[unit.key] = {name: marks[name] for name in changed}
         whole = {
-            name: (*did, marks[name], bool(dumped[name][1]), _lasting(self._held[name].aside))
+            name: (*did, marks[name], bool(dumped[name][1]), lasting(self._held[name].aside))
             for name, did in said.items()
         }
         names = {**fresh, **self._known.names}
@@ -804,7 +896,7 @@ class Preludes:
         first, name = min(after)
         ended, tops = self._ended.get(unit.key, 0), self._tops()
         if ended < first and all(self._order(other) < ended for other in names):
-            left = {name: _lasting(self._look_into(name, tops).mark) for _, name in after}
+            left = {name: lasting(self._look_into(name, tops).mark) for _, name in after}
             if all(mark is not None and mark == before.get(name) for name, mark in left.items()):
                 return ended
         self._conflict(
@@ -876,7 +968,7 @@ class Preludes:
         for name, (mark, names) in begun.items():
             found = self._look_at(name, self._tops())
             fresh = self._known.fresh(found)
-            if _lasting(found.mark) != mark and self._are_bound(fresh, around):
+            if lasting(found.mark) != mark and self._are_bound(fresh, around):
                 self._conflict(
                     f"{self._said(name)} holds an object of the program's bindings, and not what "
                     f"it held when {self._label(key)} came to it in an earlier attempt: which "
@@ -911,7 +1003,7 @@ class Preludes:
 
     def _is_as_made(self, name: Name, state: _State) -> bool:
         """Whether the state is only what the prelude made of the value, in this attempt too."""
-        return state.how == "pinned" and state.mark == _lasting(self._as_held(name).first)
+        return state.how == "pinned" and state.mark == lasting(self._as_held(name).first)
 
     def _catch_up(self, key: str, reached: Iterable[Name]) -> None:
         """Give the values that a unit can reach the states of the units that ran beside it."""
@@ -936,7 +1028,7 @@ class Preludes:
         for name in [name for name, state in due.items() if self._is_as_made(name, state)]:
             held, state = self._as_held(name), due[name]
             if held.mark == held.first:
-                if state.aside != _lasting(held.aside):
+                if state.aside != lasting(held.aside):
                     continue  # the prelude made something else of what is left out, this time
                 held.order = state.order
             due = {other: state for other, state in due.items() if other != name}
@@ -1055,7 +1147,7 @@ class Preludes:
                 )
 
     def _is_back(self, name: Name, recorded: bytes | None, now: Look, tops: codec.Own) -> bool:
-        if recorded is None or _lasting(now.mark) == recorded:
+        if recorded is None or lasting(now.mark) == recorded:
             return True
         if self._look_into(name, tops).mark != now.mark:
             return True  # its class writes it otherwise every time
@@ -1171,8 +1263,10 @@ class Preludes:
     def _said(self, name: Name) -> str:
         module, key = name
         key, adopted, _ = key.partition("#")
+        if module.startswith(PYTHON):
+            return f"{said(key)!r} of {_called(module)}"
         whose = "the program's" if adopted else "the prelude's"
-        return f"{whose} {key!r}" + ("" if module == self._main else f" (of {module})")
+        return f"{whose} {said(key)!r}" + ("" if module == self._main else f" (of {module})")
 
     def _origin(self, reference: codec.Reference) -> str:
         record, place, _ = reference
@@ -1183,6 +1277,10 @@ class Preludes:
     def _label(self, key: str) -> str:
         record = self._recorded.get(key)
         return key if record is None else record.label
+
+
+def _called(module: str) -> str:
+    return f"the module {module.removeprefix(PYTHON)}"
 
 
 _Changes = dict[Name, tuple[str, tuple[str, ...], tuple[str, ...]]]
@@ -1205,13 +1303,6 @@ def _is_named(value: Any) -> bool:
     return value is not GONE and can_be_named(value)
 
 
-def _lasting(mark: Any) -> bytes | None:
-    """A mark that tells the state in another process too. None: there is none (a function)."""
-    if type(mark) is tuple and mark[0] in ATOMS:
-        return hashlib.sha256(repr(mark).encode()).digest()
-    return mark if isinstance(mark, bytes) else None
-
-
 def _differs(before: Any, was: Any, now: Any, mark: Any) -> bool:
     """Whether a value (``before``, marked ``was``) is another now."""
     if mark == was and (now is before or _fixed(now)):
@@ -1230,9 +1321,6 @@ def _set(modules: Mapping[str, Any], name: Name, value: Any) -> None:
             dict.__setitem__(namespace, owner, value)
         return
     keeper = dict.get(namespace, owner)
-    for nested in path[:-1]:
-        keeper = getattr(keeper, nested)
-    if value is GONE:
-        delattr(keeper, path[-1])
-    else:
-        setattr(keeper, path[-1], value)
+    for step in path[:-1]:
+        keeper = part(keeper, step)
+    put(keeper, path[-1], value)

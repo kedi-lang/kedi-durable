@@ -27,7 +27,7 @@ import sqlite3
 import threading
 import time
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import closing, suppress
 from dataclasses import dataclass
@@ -60,6 +60,13 @@ CREATE TABLE programs (
     files BLOB NOT NULL,
     PRIMARY KEY (run_id, version)
 );
+CREATE TABLE made (
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    module TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    made BLOB NOT NULL,
+    PRIMARY KEY (run_id, module)
+);
 CREATE TABLE units (
     run_id TEXT NOT NULL REFERENCES runs(run_id),
     key TEXT NOT NULL,
@@ -87,6 +94,9 @@ CREATE TABLE inventories (
 """
 """``programs`` holds the program as it was when a step was recorded: its files with their text. A
 program that is edited while a run is open has another version after that.
+
+Table ``made`` has what the prelude of each of its modules made at the first start, and the version
+that made it (:mod:`kedi_durable.first`).
 
 ``inventories`` holds what an artifact inventory became by a finished unit, written with that
 unit's record (its ``seq``): its records, and the history events since its previous row."""
@@ -442,6 +452,7 @@ class Journal:
         def op(db: sqlite3.Connection) -> int:
             steps = db.execute("DELETE FROM units WHERE run_id = ?", (run_id,)).rowcount
             db.execute("DELETE FROM inventories WHERE run_id = ?", (run_id,))
+            db.execute("DELETE FROM made WHERE run_id = ?", (run_id,))
             db.execute("DELETE FROM programs WHERE run_id = ?", (run_id,))
             db.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
             return steps
@@ -472,16 +483,30 @@ class Journal:
         return None if row is None else row[0]
 
     def add_program(self, run_id: str, version: int, files: str) -> Future[None]:
-        """The run goes on with another version of its program. Those that made none of its records
-        are of no use any more."""
+        """The run goes on with another version of its program. Those that made none of its records,
+        and nothing that the preludes go on with, are of no use any more."""
 
         def op(db: sqlite3.Connection) -> None:
             db.execute(
                 "DELETE FROM programs WHERE run_id = ? AND version NOT IN "
-                "(SELECT version FROM units WHERE run_id = ?)",
-                (run_id, run_id),
+                "(SELECT version FROM units WHERE run_id = ? "
+                "UNION SELECT version FROM made WHERE run_id = ?)",
+                (run_id, run_id, run_id),
             )
             _add_program(db, run_id, version, files)
+
+        return self.submit(op)
+
+    def made(self, run_id: str) -> dict[str, bytes]:
+        """What the preludes made first, by module."""
+        made = "SELECT module, made FROM made WHERE run_id = ?"
+        return self.submit(lambda db: dict(db.execute(made, (run_id,)).fetchall())).result()
+
+    def put_made(self, run_id: str, version: int, made: Mapping[str, bytes]) -> Future[None]:
+        rows = [(run_id, module, version, each) for module, each in made.items()]
+
+        def op(db: sqlite3.Connection) -> None:
+            db.executemany("INSERT OR REPLACE INTO made VALUES (?, ?, ?, ?)", rows)
 
         return self.submit(op)
 
