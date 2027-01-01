@@ -18,7 +18,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
@@ -245,21 +247,36 @@ def _start(ask: dict[str, Any]) -> None:
 
 
 def _count_records(said: dict[str, Any], dies_at: int | None) -> None:
-    from kedi_durable.store import Journal, RecordedUnit
+    from kedi_durable import store
 
-    put, ended = Journal.put_unit, count(1)
+    put, ended, here = store.Journal.put_unit, count(1), threading.local()
+
+    class Written(Future[Any]):
+        """Dies when the record is there, before anybody is told so. It knows that from its start:
+        the writer can be done with the record before ``put_unit`` has returned."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.dies = getattr(here, "dies", False)
+
+        def set_result(self, result: Any) -> None:
+            if self.dies:
+                os._exit(DIED)
+            super().set_result(result)
 
     def put_unit(
-        self: Journal, run_id: str, key: str, unit: RecordedUnit, *rest: Any, **how: Any
+        self: store.Journal, run_id: str, key: str, unit: store.RecordedUnit, *rest: Any, **how: Any
     ) -> Any:
-        written = put(self, run_id, key, unit, *rest, **how)
         if unit.status != "started":
             said["records"] = number = next(ended)
-            if number == dies_at:  # it is there, and nobody was told so yet
-                setattr(written, "set_result", lambda _: os._exit(DIED))
-        return written
+            here.dies = number == dies_at
+        try:
+            return put(self, run_id, key, unit, *rest, **how)
+        finally:
+            here.dies = False
 
-    Journal.put_unit = put_unit
+    setattr(store, "Future", Written)
+    setattr(store.Journal, "put_unit", put_unit)
 
 
 def _answers(script: str, fails: list[str]) -> list[str]:
